@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-04
+
 - Queue workers and workflow handlers got a null payload above 64 KiB: a
   claim returns such payloads as a reference, and the SDK never read it.
   `claimDue`, `reclaim` and the async worker claim now read every omitted
