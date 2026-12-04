@@ -169,6 +169,41 @@ try (QueueWorkerSession session = worker.openSession(job -> sendEmail(job))) {
 
 A session permits one active `runOnce` call, reuses its executor across calls, and drains an active batch for up to 30 seconds on `close()`. Use `close(Duration)` for an explicit bound. Timeout cancellation and Java interruption are best effort; FerricStore lease and fencing tokens remain the authority that rejects stale completion after ownership changes. The SDK does not create a background scheduler, Reactor runtime, or global thread pool.
 
+## Large Payloads
+
+Payloads up to the request limit work like small ones. Reads return a payload
+inline up to 64 KiB and the server keeps larger ones on disk; a claim fetches
+those by reference in one extra request per batch, so queue workers and
+workflow handlers always get the whole payload:
+
+```java
+com.ferricstore.Queue docs = new QueueClient(client).queue("index-documents");
+
+// About 500 KB of text.
+docs.enqueue("doc-1", Map.of("name", "handbook.txt", "body", handbookText));
+
+docs.worker("indexer-1").runOnce(job -> {
+    Map<?, ?> doc = (Map<?, ?>) job.payload(); // the whole document
+    return Map.of("words", ((String) doc.get("body")).split(" ").length);
+});
+```
+
+Outside a worker, a read names a large payload's reference in `payloadRef()`
+(with `payloadSize()` and `payloadOmitted()` when the read asked for the
+payload), and `valueMGet` reads it:
+
+```java
+FlowRecord record = client.get("doc-1", null);
+if (record.payload() == null && record.payloadRef() != null) {
+    Object doc = client.valueMGet(List.of(record.payloadRef()), 16L * 1024 * 1024).get(0);
+}
+```
+
+A claim that sets `payloadMaxBytes` keeps its limit, and larger payloads stay
+omitted. Keep data beyond the request limit in object storage and pass a
+reference. `LargePayloadsExample` is the complete program: a queue, a
+two-state workflow and a read by reference.
+
 ## Explicit Workflow
 
 ```java
@@ -465,6 +500,7 @@ Compile-checked examples live under `ferricstore-examples/src/main/java/com/ferr
 - `SignalsExample`
 - `ValueRefsExample`
 - `StoreUsageExample`
+- `LargePayloadsExample`
 
 ## Development
 
