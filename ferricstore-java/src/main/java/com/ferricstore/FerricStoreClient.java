@@ -743,7 +743,15 @@ public final class FerricStoreClient implements AutoCloseable {
         appendEntries(cmd, "ATTRIBUTE", options.attributes());
         appendEntries(cmd, "STATE_META", options.stateMeta());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
-        return Resp.optionalRecord(command(cmd), codec);
+        FlowRecord record = Resp.optionalRecord(command(cmd), codec);
+        // The caller sent the payload: a record that left it out gets it back.
+        if (record != null
+                && record.payloadOmitted()
+                && record.payload() == null
+                && options.payload() != null) {
+            return record.withPayload(options.payload());
+        }
+        return record;
     }
 
     public Map<String, Object> valuePut(
@@ -828,12 +836,17 @@ public final class FerricStoreClient implements AutoCloseable {
 
     public List<FlowRecord> claimDue(ClaimDueOptions options) {
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", options);
-        return Resp.records(command(cmd), codec);
+        return OmittedPayloads.hydrate(
+                Resp.records(command(cmd), codec), options, codec, this::command);
     }
 
     CompletableFuture<List<FlowRecord>> claimDueAsyncForWorker(ClaimDueOptions options) {
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", options);
-        return AsyncFutures.map(commandAsync(cmd), response -> Resp.records(response, codec));
+        return AsyncFutures.map(commandAsync(cmd), response -> Resp.records(response, codec))
+                .thenCompose(
+                        records ->
+                                OmittedPayloads.hydrateAsync(
+                                        records, options, codec, this::commandAsync));
     }
 
     public List<ClaimedItem> claimJobs(ClaimDueOptions options) {
@@ -843,7 +856,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     public List<FlowRecord> reclaim(ClaimDueOptions options) {
         List<Object> cmd = reclaimCommand(options);
-        return Resp.records(command(cmd), codec);
+        return OmittedPayloads.hydrate(
+                Resp.records(command(cmd), codec), options, codec, this::command);
     }
 
     public List<ClaimedItem> reclaimJobs(ClaimDueOptions options) {

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Queue workers and workflow handlers got a null payload above 64 KiB: a
+  claim returns such payloads as a reference, and the SDK never read it.
+  `claimDue`, `reclaim` and the async worker claim now read every omitted
+  payload in one `FLOW.VALUE.MGET` per batch, so `job.payload()` and
+  `ctx.payload()` are whole; a claim that sets `payloadMaxBytes` keeps its
+  limit. `startAndClaim` gives back the payload its caller sent.
+- `FlowRecord.payloadRef()`, `payloadSize()`, `payloadOmitted()` and
+  `withPayload(Object)`: a read that leaves a payload out reports where it is
+  and how big it is.
+- `LargePayloadsExample` and a README section on large payloads.
+
 ## 0.4.0 - 2026-11-09
 
 - Add `WaitForChildrenOutcome` (`Outcomes.waitForChildren` and

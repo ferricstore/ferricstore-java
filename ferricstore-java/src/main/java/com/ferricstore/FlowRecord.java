@@ -112,6 +112,59 @@ public record FlowRecord(
         return type.cast(payload);
     }
 
+    /**
+     * Where the payload is, for {@link FerricStoreClient#valueMGet(java.util.List, Long)}. Reads
+     * report it beside a payload too large to return inline; {@code null} when the read did not.
+     */
+    public String payloadRef() {
+        return Resp.optionalString(raw.get("payload_ref"));
+    }
+
+    /** The payload's size in bytes, or {@code null} when the read did not report it. */
+    public Long payloadSize() {
+        return raw.get("payload_size") instanceof Number size ? size.longValue() : null;
+    }
+
+    /**
+     * Whether the payload exceeded the read's inline limit (64 KiB, or the read's payload limit)
+     * and the record names it by {@link #payloadRef()} instead. Claims and {@code startAndClaim}
+     * fill such payloads themselves unless the caller set {@code payloadMaxBytes}.
+     */
+    public boolean payloadOmitted() {
+        Object omitted = raw.get("payload_omitted");
+        if (omitted instanceof Boolean flag) {
+            return flag;
+        }
+        if (omitted instanceof Number number) {
+            return number.longValue() != 0;
+        }
+        return "true".equals(Resp.optionalString(omitted));
+    }
+
+    /** This record with {@code payload} in place of its own. */
+    public FlowRecord withPayload(Object payload) {
+        return new FlowRecord(
+                id,
+                type,
+                state,
+                partitionKey,
+                payload,
+                error,
+                failureReason,
+                maxActiveMs,
+                leaseToken,
+                fencingToken,
+                version,
+                parentFlowId,
+                rootFlowId,
+                correlationId,
+                values,
+                valueRefs,
+                attributes,
+                stateMeta,
+                raw);
+    }
+
     /** Returns the logical workflow state for an actively claimed flow. */
     @Override
     public String runState() {
