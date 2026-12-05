@@ -54,17 +54,17 @@
     <jacoco.skip>false</jacoco.skip>
     <jacoco.line.minimum>0.75</jacoco.line.minimum>
     <jacoco.branch.minimum>0.50</jacoco.branch.minimum>
-    <spring-boot.version>4.1.2</spring-boot.version>
+    <spring-boot.version>4.2.0</spring-boot.version>
     <spring-statemachine.version>4.0.2</spring-statemachine.version>
     <maven-checkstyle-plugin.version>3.6.0</maven-checkstyle-plugin.version>
-    <checkstyle.version>14.4.0</checkstyle.version>
+    <checkstyle.version>14.5.0</checkstyle.version>
     <maven-pmd-plugin.version>3.28.0</maven-pmd-plugin.version>
     <spotbugs-maven-plugin.version>4.10.5.0</spotbugs-maven-plugin.version>
     <maven-enforcer-plugin.version>3.7.0</maven-enforcer-plugin.version>
-    <spotless-maven-plugin.version>3.11.0</spotless-maven-plugin.version>
+    <spotless-maven-plugin.version>3.12.0</spotless-maven-plugin.version>
     <google-java-format.version>1.36.1</google-java-format.version>
-    <plexus-compiler-javac-errorprone.version>2.18.0</plexus-compiler-javac-errorprone.version>
-    <error-prone.version>2.52.0</error-prone.version>
+    <plexus-compiler-javac-errorprone.version>2.18.1</plexus-compiler-javac-errorprone.version>
+    <error-prone.version>2.53.0</error-prone.version>
     <spotbugs.skip>false</spotbugs.skip>
   </properties>
 
