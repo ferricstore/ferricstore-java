@@ -27,11 +27,62 @@ public record ClaimDueOptions(
         Long valueMaxBytes,
         boolean jobOnly,
         boolean includeState,
-        boolean includeAttributes) {
+        boolean includeAttributes,
+        /** Fork group of the arm to claim (FerricStore 0.12.25+); set with forkArm. */
+        String forkGroup,
+        /** Fork arm to claim; set with forkGroup. */
+        String forkArm) {
     public ClaimDueOptions {
         states = ImmutableCopies.list(states);
         partitionKeys = ImmutableCopies.list(partitionKeys);
         values = ImmutableCopies.list(values);
+    }
+
+    /** Options without a fork arm, as before fork claims existed. */
+    public ClaimDueOptions(
+            String type,
+            String state,
+            List<String> states,
+            String worker,
+            String partitionKey,
+            List<String> partitionKeys,
+            long leaseMs,
+            int limit,
+            long nowMs,
+            Long blockMs,
+            Long priority,
+            Boolean reclaimExpired,
+            Long reclaimRatio,
+            Boolean payload,
+            Long payloadMaxBytes,
+            List<String> values,
+            Long valueMaxBytes,
+            boolean jobOnly,
+            boolean includeState,
+            boolean includeAttributes) {
+        this(
+                type,
+                state,
+                states,
+                worker,
+                partitionKey,
+                partitionKeys,
+                leaseMs,
+                limit,
+                nowMs,
+                blockMs,
+                priority,
+                reclaimExpired,
+                reclaimRatio,
+                payload,
+                payloadMaxBytes,
+                values,
+                valueMaxBytes,
+                jobOnly,
+                includeState,
+                includeAttributes,
+                null,
+                null);
     }
 
     public static Builder builder(String type, String worker) {
@@ -59,6 +110,8 @@ public record ClaimDueOptions(
         private boolean jobOnly;
         private boolean includeState;
         private boolean includeAttributes;
+        private String forkGroup;
+        private String forkArm;
 
         private Builder(String type, String worker) {
             this.type = type;
@@ -171,6 +224,16 @@ public record ClaimDueOptions(
             return this;
         }
 
+        /**
+         * Claims one arm of a fork group (FerricStore 0.12.25+). Fork claims take the group's
+         * partition, so they cannot set a partition key.
+         */
+        public Builder fork(String group, String arm) {
+            this.forkGroup = group;
+            this.forkArm = arm;
+            return this;
+        }
+
         public ClaimDueOptions build() {
             return new ClaimDueOptions(
                     type,
@@ -192,7 +255,9 @@ public record ClaimDueOptions(
                     valueMaxBytes,
                     jobOnly,
                     includeState,
-                    includeAttributes);
+                    includeAttributes,
+                    forkGroup,
+                    forkArm);
         }
     }
 }

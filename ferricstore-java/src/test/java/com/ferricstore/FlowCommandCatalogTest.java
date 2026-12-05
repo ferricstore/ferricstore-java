@@ -78,6 +78,8 @@ final class FlowCommandCatalogTest {
                     "FLOW.LIMIT.RELEASE",
                     "FLOW.LIMIT.GET",
                     "FLOW.LIMIT.LIST");
+    private static final Set<String> OSS_0_12_25_FLOW_COMMANDS =
+            Set.of("FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL");
 
     @Test
     void catalogExactlyMatchesTheOss0119FlowSurface() {
@@ -86,8 +88,16 @@ final class FlowCommandCatalogTest {
                         .map(FlowCommand::wireName)
                         .collect(Collectors.toUnmodifiableSet());
 
-        assertEquals(67, actual.size());
-        assertEquals(OSS_0_11_9_FLOW_COMMANDS, actual);
+        Set<String> expected =
+                java.util.stream.Stream.concat(
+                                OSS_0_11_9_FLOW_COMMANDS.stream(),
+                                OSS_0_12_25_FLOW_COMMANDS.stream())
+                        .collect(Collectors.toUnmodifiableSet());
+        assertEquals(70, actual.size());
+        assertEquals(expected, actual);
+        assertEquals(0x0259, FlowCommand.FORK.nativeOpcode().orElseThrow());
+        assertEquals(0x025A, FlowCommand.FORK_GET.nativeOpcode().orElseThrow());
+        assertEquals(0x025B, FlowCommand.FORK_CANCEL.nativeOpcode().orElseThrow());
         assertEquals(0x0231, FlowCommand.QUERY.nativeOpcode().orElseThrow());
         assertTrue(FlowCommand.QUERY_INDEXES.nativeOpcode().isEmpty());
     }
