@@ -22,8 +22,8 @@ Releases are published to Maven Central from GitHub Actions when a version tag i
 4. Create an unsigned annotated tag:
 
    ```bash
-   git tag -a v0.5.0 -m "Java SDK 0.5.0"
-   git push origin v0.5.0
+   git tag -a v0.6.0 -m "Java SDK 0.6.0"
+   git push origin v0.6.0
    ```
 
    The tag intentionally does not carry a GPG signature. GitHub Actions signs

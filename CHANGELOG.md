@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-05
+
 - Flow forks (FerricStore 0.12.25+): `client.flowForks().fork(id, toEvent, group, arm,
   options)` copies a Flow as it stood at a history event into isolated runs of a
   fork group's arm; `get(group)` summarizes a group by arm and `cancel(group,
