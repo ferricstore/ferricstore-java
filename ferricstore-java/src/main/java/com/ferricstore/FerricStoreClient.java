@@ -49,6 +49,7 @@ public final class FerricStoreClient implements AutoCloseable {
     private final FlowInsights flowInsights;
     private final FlowSchedules flowSchedules;
     private final FlowGovernance flowGovernance;
+    private final FlowForks flowForks;
 
     private FerricStoreClient(CommandExecutor executor, AutoCloseable closeable, Codec codec) {
         this.executor = executor;
@@ -74,6 +75,7 @@ public final class FerricStoreClient implements AutoCloseable {
         this.flowInsights = new FlowInsights(executor);
         this.flowSchedules = new FlowSchedules(executor);
         this.flowGovernance = new FlowGovernance(executor);
+        this.flowForks = new FlowForks(executor);
     }
 
     public static FerricStoreClient connect(String ferricUri) {
@@ -507,6 +509,11 @@ public final class FerricStoreClient implements AutoCloseable {
 
     public FlowGovernance flowGovernance() {
         return flowGovernance;
+    }
+
+    /** Flow forks: FLOW.FORK, FLOW.FORK.GET and FLOW.FORK.CANCEL (FerricStore 0.12.25+). */
+    public FlowForks flowForks() {
+        return flowForks;
     }
 
     public FerricStoreTransaction transaction() {
@@ -1680,6 +1687,7 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         appendBool(cmd, "RECLAIM_EXPIRED", options.reclaimExpired());
         append(cmd, "RECLAIM_RATIO", options.reclaimRatio());
+        FlowForks.appendForkLane(cmd, options);
         return cmd;
     }
 
@@ -1966,7 +1974,9 @@ public final class FerricStoreClient implements AutoCloseable {
                 options.valueMaxBytes(),
                 true,
                 options.includeState(),
-                options.includeAttributes());
+                options.includeAttributes(),
+                options.forkGroup(),
+                options.forkArm());
     }
 
     private static String compactReturnMode(ClaimDueOptions options, boolean includeStateAllowed) {

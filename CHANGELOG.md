@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Flow forks (FerricStore 0.12.25+): `client.flowForks().fork(id, toEvent, group, arm,
+  options)` copies a Flow as it stood at a history event into isolated runs of a
+  fork group's arm; `get(group)` summarizes a group by arm and `cancel(group,
+  reason)` closes it. `ClaimDueOptions.builder(...).fork(group, arm)` claims one
+  arm (not with a partition). `FlowCommand` gains FORK, FORK_GET and
+  FORK_CANCEL (0x0259-0x025B). `ClaimDueOptions` gains `forkGroup` and
+  `forkArm`; the previous canonical constructor stays.
+
 ## 0.5.0 - 2026-12-04
 
 - Queue workers and workflow handlers got a null payload above 64 KiB: a

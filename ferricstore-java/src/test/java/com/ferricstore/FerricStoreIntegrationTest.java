@@ -26,6 +26,9 @@ import org.junit.jupiter.api.Test;
 
 final class FerricStoreIntegrationTest {
     private static final long QUERY_TIMEOUT_MS = 5_000;
+    // Commands added in FerricStore 0.12.25; the older images this suite runs against lack them.
+    private static final java.util.Set<FlowCommand> ADDED_IN_SERVER_0_12_25 =
+            java.util.EnumSet.of(FlowCommand.FORK, FlowCommand.FORK_GET, FlowCommand.FORK_CANCEL);
 
     @Test
     void homogeneousFlowCreatePipelinePreservesAbsentAndBinaryPayloads() {
@@ -441,7 +444,11 @@ final class FerricStoreIntegrationTest {
                     client.command(command);
                 } catch (FerricStoreException error) {
                     String message = String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT);
-                    if (message.contains("unknown command")
+                    boolean unknown = message.contains("unknown command");
+                    if (unknown && ADDED_IN_SERVER_0_12_25.contains(command)) {
+                        continue;
+                    }
+                    if (unknown
                             || message.contains("unsupported over stateless http")
                             || message.contains("unsupported_command")) {
                         rejected.add(command.wireName() + ": " + error.getMessage());
