@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-12
+
 - `FerricStoreClient.completeAndClaim` / `completeAndClaimAsync` (`CompleteAndClaimOptions`,
   `CompleteAndClaimResult`, `CompleteItemFailure`, `CompleteItemsException`,
   `FlowCompleteAndClaimUnsupportedException`): completes claimed jobs and claims the next batch in
