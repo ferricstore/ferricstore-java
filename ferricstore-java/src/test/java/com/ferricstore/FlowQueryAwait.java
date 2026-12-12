@@ -21,7 +21,7 @@ final class FlowQueryAwait {
         return until(records, current -> !current.isEmpty(), timeoutMs);
     }
 
-    private static List<FlowRecord> until(
+    static List<FlowRecord> until(
             Supplier<List<FlowRecord>> records, Predicate<List<FlowRecord>> done, long timeoutMs) {
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
         List<FlowRecord> current;

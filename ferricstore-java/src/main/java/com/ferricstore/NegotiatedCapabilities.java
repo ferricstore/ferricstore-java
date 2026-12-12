@@ -14,4 +14,9 @@ public record NegotiatedCapabilities(
         compactResponseCodecs =
                 Collections.unmodifiableMap(new LinkedHashMap<>(compactResponseCodecs));
     }
+
+    /** Returns whether the server declared {@code codec} for {@code opcode} in HELLO. */
+    public boolean supportsCompactCodec(int opcode, String codec) {
+        return codec != null && codec.equals(compactResponseCodecs.get(opcode));
+    }
 }

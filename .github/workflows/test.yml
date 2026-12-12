@@ -87,7 +87,7 @@ jobs:
       - run: scripts/wait-for-ferricstore.sh
       - run: >-
           mvn -B -pl ferricstore-java,ferricstore-examples -am
-          -Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,FanoutExampleIntegrationTest
+          -Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,FanoutExampleIntegrationTest,FlowPushAndCompactCodecsIntegrationTest
           -Dsurefire.failIfNoSpecifiedTests=false test
         env:
           FERRICSTORE_INTEGRATION: "1"

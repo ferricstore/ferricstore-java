@@ -79,6 +79,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private final ExecutorService reconnectExecutor;
     private final ScheduledExecutorService retryExecutor;
     private final AtomicLong requestIds = new AtomicLong();
+    private final AtomicLong pushSubscriptionIds = new AtomicLong();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean transportRetired = new AtomicBoolean();
@@ -87,6 +88,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             new AtomicReference<>();
     private final CountDownLatch dataWriteStarted = new CountDownLatch(1);
     private final ConcurrentHashMap<Long, PendingRequest> pending = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, FlowPushSubscription> pushSubscriptions =
+            new ConcurrentHashMap<>();
     private final Set<RetryOperation> retryOperations = ConcurrentHashMap.newKeySet();
     private final NativeResponseAssembler assembler =
             new NativeResponseAssembler(
@@ -520,13 +523,47 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         FlowCommandEncoder.Prepared structured =
                 FlowCommandEncoder.prepare(name, command.subList(1, command.size()));
         if (structured != null) {
+            if (allowCustomPayload && structured.command() == FlowCommand.VALUE_MGET) {
+                byte[] compactMget =
+                        NativeCompactFlowRequestCodec.tryEncodeValueMget(structured.payload());
+                if (compactMget != null) {
+                    return new PreparedCommand(
+                            structured.opcode(),
+                            laneId,
+                            compactMget,
+                            NativeProtocol.FLAG_CUSTOM_PAYLOAD);
+                }
+            }
             return new PreparedCommand(structured.opcode(), laneId, structured.payload(), 0);
+        }
+        PreparedCommand directGet = tryPrepareDirectFlowGet(name, command, laneId);
+        if (directGet != null) {
+            return directGet;
         }
 
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("command", name);
         payload.put("args", new ArrayList<>(command.subList(1, command.size())));
         return new PreparedCommand(NativeProtocol.OP_COMMAND_EXEC, laneId, payload, 0);
+    }
+
+    private static PreparedCommand tryPrepareDirectFlowGet(
+            String name, List<Object> command, long laneId) {
+        if (!"FLOW.GET".equals(name)) {
+            return null;
+        }
+        if (command.size() == 2) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("id", command.get(1));
+            return new PreparedCommand(NativeProtocol.OP_FLOW_GET, laneId, payload, 0);
+        }
+        if (command.size() == 4 && "PARTITION".equalsIgnoreCase(Resp.string(command.get(2)))) {
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("id", command.get(1));
+            payload.put("partition_key", command.get(3));
+            return new PreparedCommand(NativeProtocol.OP_FLOW_GET, laneId, payload, 0);
+        }
+        return null;
     }
 
     private static List<Object> requirePipelineResults(Object value, int expected) {
@@ -619,6 +656,17 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     private CompletableFuture<Object> requestWithRetryAsync(
             int opcode, long laneId, byte[] body, int flags, long deadlineNanos) {
+        return requestWithRetryAsync(
+                opcode, laneId, body, flags, deadlineNanos, NativeCompactClaimLayout.JOBS);
+    }
+
+    private CompletableFuture<Object> requestWithRetryAsync(
+            int opcode,
+            long laneId,
+            byte[] body,
+            int flags,
+            long deadlineNanos,
+            NativeCompactClaimLayout claimLayout) {
         try {
             validateRequestBody(body);
         } catch (NativeProtocolException error) {
@@ -627,7 +675,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             return AsyncFutures.failed(notSent("invalid native request body", error));
         }
         CompletableFuture<Object> result = new CompletableFuture<>();
-        RetryOperation operation = new RetryOperation(result);
+        RetryOperation operation = new RetryOperation(result, claimLayout);
         operation
                 .result()
                 .whenComplete(
@@ -656,7 +704,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             return;
         }
         CompletableFuture<NativeResponseCodec.Response> attempt =
-                requestEncodedAsync(opcode, laneId, body, flags, deadlineNanos, false);
+                requestEncodedAsync(
+                        opcode, laneId, body, flags, deadlineNanos, false, operation.claimLayout());
         result.whenComplete(
                 (ignored, failure) -> {
                     if (result.isCancelled()) {
@@ -795,6 +844,269 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
     }
 
+    List<ClaimedItem> claimJobsCompact(ClaimDueOptions options, long leaseMs, int limit) {
+        return AsyncFutures.await(
+                claimJobsCompactAsync(options, leaseMs, limit),
+                error ->
+                        new NativeProtocolException(
+                                "native compact claim was interrupted after sending; outcome is unknown",
+                                error));
+    }
+
+    CompletableFuture<List<ClaimedItem>> claimJobsCompactAsync(
+            ClaimDueOptions options, long leaseMs, int limit) {
+        byte[] body;
+        NativeCompactClaimLayout layout;
+        long laneId;
+        Duration timeout = requestTimeout;
+        try {
+            body = NativeCompactFlowRequestCodec.encodeClaimDue(options, leaseMs, limit);
+            layout =
+                    NativeCompactClaimLayout.fromOptions(
+                            options.includeState(), options.includeAttributes());
+            laneId = laneForRoute(options.worker());
+            if (options.blockMs() != null && options.blockMs() > 0) {
+                long minMs = Math.addExact(options.blockMs(), 5_000L);
+                if (minMs > timeout.toMillis()) {
+                    timeout = Duration.ofMillis(minMs);
+                }
+            }
+        } catch (RuntimeException failure) {
+            return AsyncFutures.failed(notSent("failed to prepare compact claim", failure));
+        }
+        return AsyncFutures.map(
+                requestWithRetryAsync(
+                        NativeProtocol.OP_FLOW_CLAIM_DUE,
+                        laneId,
+                        body,
+                        NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                        deadlineAfter(timeout),
+                        layout),
+                Resp::claimedItems);
+    }
+
+    boolean supportsCompleteAndClaim() {
+        return negotiatedCapabilities()
+                .supportsCompactCodec(
+                        NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM, "flow_complete_and_claim_v1");
+    }
+
+    boolean supportsPushDelivery() {
+        return negotiatedCapabilities()
+                .supportsCompactCodec(NativeProtocol.OP_FLOW_PUSH_BATCH, "flow_push_batch_v1");
+    }
+
+    CompletableFuture<NativeCompactFlowCodec.DecodedCompleteAndClaim> completeAndClaimAsync(
+            CompleteManyOptions complete,
+            long effectiveNowMs,
+            ClaimDueOptions claim,
+            long leaseMs,
+            int limit) {
+        byte[] body;
+        NativeCompactClaimLayout layout;
+        long laneId;
+        Duration timeout = requestTimeout;
+        try {
+            byte[] completeBody =
+                    NativeCompactFlowRequestCodec.encodeCompleteManyCompact(
+                            complete, effectiveNowMs);
+            byte[] claimBody = NativeCompactFlowRequestCodec.encodeClaimDue(claim, leaseMs, limit);
+            body = NativeCompactFlowRequestCodec.encodeCompleteAndClaim(completeBody, claimBody);
+            layout =
+                    NativeCompactClaimLayout.fromOptions(
+                            claim.includeState(), claim.includeAttributes());
+            laneId = laneForRoute(claim.worker());
+            if (claim.blockMs() != null && claim.blockMs() > 0) {
+                long minMs = Math.addExact(claim.blockMs(), 5_000L);
+                if (minMs > timeout.toMillis()) {
+                    timeout = Duration.ofMillis(minMs);
+                }
+            }
+        } catch (RuntimeException failure) {
+            return AsyncFutures.failed(
+                    notSent("failed to prepare compact complete_and_claim", failure));
+        }
+        CompletableFuture<NativeResponseCodec.Response> responseFuture =
+                requestEncodedAsync(
+                        NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM,
+                        laneId,
+                        body,
+                        NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                        deadlineAfter(timeout),
+                        false,
+                        layout);
+        return AsyncFutures.map(
+                responseFuture,
+                response -> {
+                    Object value = NativeResponseCodec.requireOk(response);
+                    if (value instanceof NativeCompactFlowCodec.DecodedCompleteAndClaim decoded) {
+                        return decoded;
+                    }
+                    throw new NativeProtocolException(
+                            "unexpected non-compact reply for FLOW.COMPLETE_AND_CLAIM");
+                });
+    }
+
+    FlowPushSubscription openPushSubscription(PushSubscriptionOptions options) {
+        Objects.requireNonNull(options, "options");
+        if (closed.get()) {
+            throw NativeProtocolException.notSent("native connection is closed");
+        }
+        if (draining.get()) {
+            NativeExecutor next =
+                    AsyncFutures.await(
+                            replacementAsync(),
+                            error ->
+                                    NativeProtocolException.notSent(
+                                            "interrupted waiting for replacement connection",
+                                            error));
+            return next.openPushSubscription(options);
+        }
+        if (!supportsPushDelivery()) {
+            throw new FlowPushUnsupportedException(
+                    "FerricStore server does not advertise flow_push_batch_v1");
+        }
+        ClaimDueOptions claim = options.claim();
+        long leaseMs = claim.leaseMs() == 0 ? 30_000L : claim.leaseMs();
+        byte[] claimBody =
+                NativeCompactFlowRequestCodec.encodeClaimDue(claim, leaseMs, options.maxBatch());
+        long subscriptionId = nextPushSubscriptionId();
+        long laneId = laneForRoute(claim.worker());
+        NativeCompactClaimLayout layout =
+                NativeCompactClaimLayout.fromOptions(
+                        claim.includeState(), claim.includeAttributes());
+        FlowPushSubscription subscription =
+                new FlowPushSubscription(this, subscriptionId, laneId, layout);
+        pushSubscriptions.put(subscriptionId, subscription);
+        byte[] body =
+                NativeCompactFlowRequestCodec.encodePushSubscribe(
+                        subscriptionId, options.initialCredits(), options.maxBatch(), claimBody);
+        try {
+            NativeResponseCodec.Response response =
+                    AsyncFutures.await(
+                            requestEncodedAsync(
+                                    NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE,
+                                    laneId,
+                                    body,
+                                    NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                                    deadlineAfter(requestTimeout),
+                                    false,
+                                    layout),
+                            error ->
+                                    new NativeProtocolException(
+                                            "native push subscribe was interrupted after sending",
+                                            error));
+            NativeResponseCodec.requireOk(response);
+            return subscription;
+        } catch (RuntimeException failure) {
+            pushSubscriptions.remove(subscriptionId, subscription);
+            subscription.end(failure);
+            throw failure;
+        }
+    }
+
+    void sendPushCredit(long subscriptionId, long laneId, int grantCredits) {
+        byte[] body = NativeCompactFlowRequestCodec.encodePushCredit(subscriptionId, grantCredits);
+        sendNoReply(
+                NativeProtocol.OP_FLOW_PUSH_CREDIT,
+                laneId,
+                body,
+                NativeProtocol.FLAG_CUSTOM_PAYLOAD | NativeProtocol.FLAG_NO_REPLY);
+    }
+
+    void removePushSubscription(long subscriptionId, FlowPushSubscription subscription) {
+        pushSubscriptions.remove(subscriptionId, subscription);
+    }
+
+    void sendPushUnsubscribeBestEffort(long subscriptionId, long laneId) {
+        if (closed.get() || draining.get() || transportRetired.get()) {
+            return;
+        }
+        byte[] body = NativeCompactFlowRequestCodec.encodePushUnsubscribe(subscriptionId);
+        try {
+            CompletableFuture<NativeResponseCodec.Response> future =
+                    requestEncodedAsync(
+                            NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE,
+                            laneId,
+                            body,
+                            NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                            deadlineAfter(Duration.ofSeconds(2)),
+                            false,
+                            NativeCompactClaimLayout.JOBS);
+            AsyncFutures.await(
+                    future,
+                    error ->
+                            new NativeProtocolException(
+                                    "native push unsubscribe interrupted", error));
+        } catch (RuntimeException ignored) {
+            // Best-effort cleanup on close: connection teardown already cancels server-side subs.
+        }
+    }
+
+    private void sendNoReply(int opcode, long laneId, byte[] body, int flags) {
+        if (closed.get() || draining.get() || transportRetired.get()) {
+            throw NativeProtocolException.notSent("native connection is closed");
+        }
+        validateRequestBody(body);
+        long requestId = nextRequestId();
+        try {
+            writeExecutor.execute(
+                    () -> {
+                        try {
+                            synchronized (writeLock) {
+                                if (closed.get() || draining.get() || transportRetired.get()) {
+                                    return;
+                                }
+                                NativeFrame.writeRequest(
+                                        output, laneId, opcode, requestId, flags, body);
+                                output.flush();
+                            }
+                        } catch (IOException error) {
+                            failTransport(uncertainOutcome(error));
+                        }
+                    });
+        } catch (RejectedExecutionException error) {
+            throw NativeProtocolException.notSent("native connection is closed", error);
+        }
+    }
+
+    private void handlePushBatch(NativeResponseAssembler.Assembled assembled) {
+        if ((assembled.flags() & NativeProtocol.FLAG_CUSTOM_PAYLOAD) == 0) {
+            failTransport(unsupportedCustomPayload(assembled));
+            return;
+        }
+        long subscriptionId = NativeCompactFlowCodec.peekPushSubscriptionId(assembled.body());
+        FlowPushSubscription subscription = pushSubscriptions.get(subscriptionId);
+        if (subscription == null) {
+            return;
+        }
+        NativeCompactFlowCodec.DecodedPushBatch batch =
+                NativeCompactFlowCodec.decodePushBatch(assembled.body(), subscription.layout());
+        if (batch.terminated() != null) {
+            pushSubscriptions.remove(subscriptionId, subscription);
+            Map<String, Object> errorMap = new LinkedHashMap<>();
+            errorMap.put("code", "error");
+            errorMap.put("message", batch.terminated().message());
+            subscription.end(new NativeServerException(batch.terminated().status(), errorMap));
+            return;
+        }
+        subscription.deliver(batch.jobs());
+    }
+
+    private void endPushSubscriptions(RuntimeException cause) {
+        pushSubscriptions.forEach(
+                (subscriptionId, subscription) -> {
+                    if (pushSubscriptions.remove(subscriptionId, subscription)) {
+                        subscription.end(cause);
+                    }
+                });
+    }
+
+    private long nextPushSubscriptionId() {
+        return pushSubscriptionIds.updateAndGet(
+                current -> current == Long.MAX_VALUE ? 1 : current + 1);
+    }
+
     @Override
     public Object flowQuery(String query, Map<String, ?> params) {
         return AsyncFutures.await(
@@ -864,13 +1176,31 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             int flags,
             long deadlineNanos,
             boolean priorAttemptSent) {
+        return requestEncodedAsync(
+                opcode,
+                laneId,
+                body,
+                flags,
+                deadlineNanos,
+                priorAttemptSent,
+                NativeCompactClaimLayout.JOBS);
+    }
+
+    private CompletableFuture<NativeResponseCodec.Response> requestEncodedAsync(
+            int opcode,
+            long laneId,
+            byte[] body,
+            int flags,
+            long deadlineNanos,
+            boolean priorAttemptSent,
+            NativeCompactClaimLayout claimLayout) {
         if (closed.get()) {
             return AsyncFutures.failed(
                     NativeProtocolException.notSent("native connection is closed"));
         }
         if (draining.get()) {
             return requestOnReplacementAsync(
-                    opcode, laneId, body, flags, deadlineNanos, priorAttemptSent);
+                    opcode, laneId, body, flags, deadlineNanos, priorAttemptSent, claimLayout);
         }
         try {
             validateRequestBody(body);
@@ -909,7 +1239,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         new AtomicBoolean(),
                         priorAttemptSent,
                         socket,
-                        output);
+                        output,
+                        claimLayout);
         pending.put(requestId, request);
 
         wireResponse
@@ -964,7 +1295,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             byte[] body,
             int flags,
             long deadlineNanos,
-            boolean priorAttemptSent) {
+            boolean priorAttemptSent,
+            NativeCompactClaimLayout claimLayout) {
         CompletableFuture<NativeResponseCodec.Response> result = new CompletableFuture<>();
         long remaining = remainingNanos(deadlineNanos);
         if (remaining <= 0) {
@@ -1006,7 +1338,13 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                     }
                     CompletableFuture<NativeResponseCodec.Response> current =
                             next.requestEncodedAsync(
-                                    opcode, laneId, body, flags, deadlineNanos, priorAttemptSent);
+                                    opcode,
+                                    laneId,
+                                    body,
+                                    flags,
+                                    deadlineNanos,
+                                    priorAttemptSent,
+                                    claimLayout);
                     delegated.set(current);
                     if (result.isCancelled()) {
                         current.cancel(false);
@@ -1192,6 +1530,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         request.future().completeExceptionally(deliveryFailure(request, failure));
                     }
                 });
+        endPushSubscriptions(
+                new NativeProtocolException(
+                        "flow push subscription ended: its connection closed", failure));
     }
 
     private static RuntimeException deliveryFailure(
@@ -1265,7 +1606,15 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         Map<String, Object> hello = new LinkedHashMap<>();
         hello.put("compression", "none");
         hello.put("client_name", "ferricstore-java");
-        hello.put("compact_response_codecs", List.of("kv_mget_v1", "ok_list_v1", "pipeline_v1"));
+        hello.put(
+                "compact_response_codecs",
+                List.of(
+                        "kv_mget_v1",
+                        "ok_list_v1",
+                        "pipeline_v1",
+                        "flow_claim_jobs_v1",
+                        "flow_query_result_v1",
+                        "flow_record_v1"));
         Object helloValue =
                 NativeResponseCodec.requireOk(request(NativeProtocol.OP_HELLO, 0, hello));
         NegotiatedCapabilities capabilities = NativeHelloContract.parse(helloValue);
@@ -1301,6 +1650,10 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                     continue;
                 }
                 if (assembled.identity().requestId() == 0) {
+                    if (assembled.identity().opcode() == NativeProtocol.OP_FLOW_PUSH_BATCH) {
+                        handlePushBatch(assembled);
+                        continue;
+                    }
                     Object event =
                             NativeResponseCodec.requireOk(
                                     NativeResponseCodec.decode(assembled.body()));
@@ -1335,7 +1688,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         if (codec == null) {
                             throw unsupportedCustomPayload(assembled);
                         }
-                        response = NativeCompactResponseCodec.decode(codec, assembled.body());
+                        response =
+                                NativeCompactResponseCodec.decode(
+                                        codec, assembled.body(), request.claimLayout());
                     } else {
                         response = NativeResponseCodec.decode(assembled.body());
                     }
@@ -1367,6 +1722,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     private void handleGoAway() {
         if (draining.compareAndSet(false, true)) {
+            endPushSubscriptions(
+                    new NativeProtocolException(
+                            "flow push subscription ended: connection is draining after GOAWAY"));
             synchronized (writeLock) {
                 if (dedicatedSession) {
                     terminate(dedicatedGoAwayFailure());
@@ -1435,6 +1793,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         request.future().completeExceptionally(deliveryFailure(request, failure));
                     }
                 });
+        endPushSubscriptions(
+                new NativeProtocolException(
+                        "flow push subscription ended: its connection closed", failure));
         eventFailure.compareAndSet(null, failure);
         if (!events.offer(CLOSED_EVENT)) {
             events.clear();
@@ -1736,18 +2097,30 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             AtomicBoolean writeComplete,
             boolean priorAttemptSent,
             Socket connection,
-            OutputStream output) {}
+            OutputStream output,
+            NativeCompactClaimLayout claimLayout) {}
 
     private static final class RetryOperation {
         private final CompletableFuture<Object> result;
+        private final NativeCompactClaimLayout claimLayout;
         private final Set<RetryTask> scheduled = new HashSet<>();
 
         private RetryOperation(CompletableFuture<Object> result) {
+            this(result, NativeCompactClaimLayout.JOBS);
+        }
+
+        private RetryOperation(
+                CompletableFuture<Object> result, NativeCompactClaimLayout claimLayout) {
             this.result = result;
+            this.claimLayout = claimLayout;
         }
 
         private CompletableFuture<Object> result() {
             return result;
+        }
+
+        private NativeCompactClaimLayout claimLayout() {
+            return claimLayout;
         }
 
         private RetryTask addTask(Runnable action) {

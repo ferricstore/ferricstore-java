@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `FerricStoreClient.completeAndClaim` / `completeAndClaimAsync` (`CompleteAndClaimOptions`,
+  `CompleteAndClaimResult`, `CompleteItemFailure`, `CompleteItemsException`,
+  `FlowCompleteAndClaimUnsupportedException`): completes claimed jobs and claims the next batch in
+  one `FLOW.COMPLETE_AND_CLAIM` (opcode `0x025C`, codec `flow_complete_and_claim_v1`) round trip on
+  servers that advertise it (`ferricstore2` 0.2.2+), with safe local-only fallback to
+  `completeMany` + `claimJobs` on older servers (or `noFallback(true)` refusal).
+- Credit-based Flow push delivery (`FerricStoreClient.openPushSubscription`,
+  `PushSubscriptionOptions`, `FlowPushSubscription`, `FlowPushUnsupportedException`,
+  `FlowPushClosedException`): subscribes via `FLOW.PUSH.SUBSCRIBE` (`0x025D`), receives pushed job
+  batches (`0x0260`, `flow_push_batch_v1`), refills credits with `FLAG_NO_REPLY`
+  `FLOW.PUSH.CREDIT` (`0x025E`), and unsubscribes via `FLOW.PUSH.UNSUBSCRIBE` (`0x025F`).
+- Native compact Flow codecs: `HELLO` now negotiates `flow_claim_jobs_v1` (`0x80`),
+  `flow_query_result_v1` (`0xA0`), and `flow_record_v1` (`0x84`) without setting
+  `compact_flow_responses: true` (preserving full-record claims on Elixir servers) and decodes
+  server-advertised `flow_complete_and_claim_v1` (`0x8A`) and `flow_push_batch_v1` (`0x8B`);
+  `FLOW.VALUE.MGET` sends compact `0x9D`, `FLOW.GET` routes directly on opcode `0x0202`, compact
+  `claimJobs` sends `0x91`, and `FLOW.FAIL_MANY` / `FLOW.RETRY_MANY` / `FLOW.CANCEL_MANY` encode
+  compactly (`0x92`/`0x93`, `0x97`/`0x98`, `0x99`/`0x9A`).
+
 ## 0.6.0 - 2026-12-05
 
 - Flow forks (FerricStore 0.12.25+): `client.flowForks().fork(id, toEvent, group, arm,

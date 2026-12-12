@@ -857,8 +857,78 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     public List<ClaimedItem> claimJobs(ClaimDueOptions options) {
-        List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", jobOnly(options));
+        ClaimDueOptions jobOptions = jobOnly(options);
+        if (executor instanceof NativeExecutor nativeExecutor
+                && NativeCompactFlowRequestCodec.isCompactClaimEligible(jobOptions)) {
+            long leaseMs = jobOptions.leaseMs() == 0 ? 30_000L : jobOptions.leaseMs();
+            int limit = jobOptions.limit() == 0 ? 1 : jobOptions.limit();
+            return nativeExecutor.claimJobsCompact(jobOptions, leaseMs, limit);
+        }
+        List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", jobOptions);
         return Resp.claimedItems(command(cmd));
+    }
+
+    /**
+     * Completes a batch of claimed jobs and claims the next batch in one native round trip when the
+     * server advertises {@code flow_complete_and_claim_v1} and both sides fit the compact wire
+     * format; otherwise runs {@link #completeMany(CompleteManyOptions)} then {@link
+     * #claimJobs(ClaimDueOptions)} (unless {@link CompleteAndClaimOptions#noFallback()} is set).
+     *
+     * <p>The choice between fused and two-call execution is made locally before sending anything so
+     * a request the server may already have executed is never sent twice.
+     */
+    public CompleteAndClaimResult completeAndClaim(CompleteAndClaimOptions options) {
+        return AsyncFutures.await(
+                completeAndClaimAsync(options),
+                error ->
+                        new FerricStoreException(
+                                "FLOW.COMPLETE_AND_CLAIM was interrupted while waiting", error));
+    }
+
+    /** Asynchronous variant of {@link #completeAndClaim(CompleteAndClaimOptions)}. */
+    public CompletableFuture<CompleteAndClaimResult> completeAndClaimAsync(
+            CompleteAndClaimOptions options) {
+        Objects.requireNonNull(options, "options");
+        ClaimDueOptions claim = jobOnly(options.claim());
+        validateClaimForFusedOrFallback(claim);
+        CompleteManyOptions complete = options.complete();
+        if (complete != null && !complete.items().isEmpty()) {
+            validateCompleteItemsPartitions(complete);
+        }
+        if (executor instanceof NativeExecutor nativeExecutor
+                && nativeExecutor.supportsCompleteAndClaim()
+                && isCompleteManyCompactEligible(complete)
+                && NativeCompactFlowRequestCodec.isCompactClaimEligible(claim)) {
+            long effectiveNowMs =
+                    complete == null || complete.nowMs() == 0 ? nowMs() : complete.nowMs();
+            long leaseMs = claim.leaseMs() == 0 ? 30_000L : claim.leaseMs();
+            int limit = claim.limit() == 0 ? 1 : claim.limit();
+            List<ClaimedItem> requestedItems = complete == null ? List.of() : complete.items();
+            return AsyncFutures.map(
+                    nativeExecutor.completeAndClaimAsync(
+                            complete, effectiveNowMs, claim, leaseMs, limit),
+                    decoded -> toCompleteAndClaimResult(decoded, requestedItems));
+        }
+        if (options.noFallback()) {
+            return AsyncFutures.failed(
+                    new FlowCompleteAndClaimUnsupportedException(
+                            "FerricStore FLOW.COMPLETE_AND_CLAIM is unavailable for this connection"
+                                    + " or options"));
+        }
+        return completeThenClaimAsync(complete, claim);
+    }
+
+    /**
+     * Opens a credit-based push subscription (ADR-037) on a native connection whose server
+     * advertises {@code flow_push_batch_v1}.
+     */
+    public FlowPushSubscription openPushSubscription(PushSubscriptionOptions options) {
+        Objects.requireNonNull(options, "options");
+        if (!(executor instanceof NativeExecutor nativeExecutor)) {
+            throw new FlowPushUnsupportedException(
+                    "FLOW.PUSH.SUBSCRIBE requires a native TCP/TLS connection");
+        }
+        return nativeExecutor.openPushSubscription(options);
     }
 
     public List<FlowRecord> reclaim(ClaimDueOptions options) {
@@ -1041,22 +1111,7 @@ public final class FerricStoreClient implements AutoCloseable {
         if (options.items().isEmpty()) {
             return List.of();
         }
-        List<Object> cmd =
-                args(
-                        "FLOW.COMPLETE_MANY",
-                        options.partitionKey() == null ? "MIXED" : options.partitionKey());
-        appendEncoded(cmd, "RESULT", codec, options.result());
-        appendEncoded(cmd, "PAYLOAD", codec, options.payload());
-        append(cmd, "TTL", options.ttlMs());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
-        appendBool(cmd, "INDEPENDENT", options.independent());
-        appendMutationFields(cmd, options.mutationFields());
-        appendNamedValues(cmd, codec, options.values(), options.valueRefs());
-        if (options.returnOkOnSuccess()) {
-            append(cmd, "RETURN", "OK_ON_SUCCESS");
-        }
-        appendClaimedItems(cmd, options.partitionKey(), options.items());
-        return recordsOrResponse(command(cmd));
+        return recordsOrResponse(command(completeManyCommand(options)));
     }
 
     public Object transitionMany(TransitionManyOptions options) {
@@ -1949,6 +2004,182 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         return args;
     }
+
+    private static void validateClaimForFusedOrFallback(ClaimDueOptions options) {
+        rejectUnsupportedValueMaxBytes(options);
+        if (options.state() != null && !options.states().isEmpty()) {
+            throw new IllegalArgumentException("state and states are mutually exclusive");
+        }
+        if (options.partitionKey() != null && !options.partitionKeys().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "partitionKey and partitionKeys are mutually exclusive");
+        }
+    }
+
+    private static void validateCompleteItemsPartitions(CompleteManyOptions complete) {
+        if (complete.partitionKey() == null) {
+            for (ClaimedItem item : complete.items()) {
+                if (item.partitionKey() == null || item.partitionKey().isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "mixed FLOW.COMPLETE_MANY items require partitionKey");
+                }
+            }
+        }
+    }
+
+    private static boolean isCompleteManyCompactEligible(CompleteManyOptions complete) {
+        return complete == null
+                || (complete.result() == null
+                        && complete.payload() == null
+                        && complete.ttlMs() == null
+                        && complete.values().isEmpty()
+                        && complete.valueRefs().isEmpty()
+                        && FlowMutationFields.empty().equals(complete.mutationFields()));
+    }
+
+    private static CompleteAndClaimResult toCompleteAndClaimResult(
+            NativeCompactFlowCodec.DecodedCompleteAndClaim decoded,
+            List<ClaimedItem> requestedItems) {
+        RuntimeException completeError = null;
+        if (decoded.completeError() != null) {
+            completeError = toHalfException(decoded.completeError());
+        } else if (!decoded.itemErrors().isEmpty()) {
+            List<CompleteItemFailure> failures = new ArrayList<>(decoded.itemErrors().size());
+            ClaimedItem fallback = new ClaimedItem("", "", 0L, null);
+            for (NativeCompactFlowCodec.ItemError error : decoded.itemErrors()) {
+                ClaimedItem item =
+                        error.index() >= 0 && error.index() < requestedItems.size()
+                                ? requestedItems.get(error.index())
+                                : fallback;
+                failures.add(toCompleteItemFailure(item, error.message()));
+            }
+            completeError = new CompleteItemsException(failures);
+        }
+        RuntimeException claimError =
+                decoded.claimError() == null ? null : toHalfException(decoded.claimError());
+        return new CompleteAndClaimResult(
+                decoded.completedCount(), decoded.claimed(), completeError, claimError);
+    }
+
+    private static CompleteItemFailure toCompleteItemFailure(ClaimedItem item, String message) {
+        return new CompleteItemFailure(item, message);
+    }
+
+    private static RuntimeException toHalfException(
+            NativeCompactFlowCodec.ServerHalfError halfError) {
+        Map<String, Object> errorMap = new LinkedHashMap<>();
+        errorMap.put("code", "error");
+        errorMap.put("message", halfError.message());
+        return new NativeServerException(halfError.status(), errorMap);
+    }
+
+    private CompletableFuture<CompleteAndClaimResult> completeThenClaimAsync(
+            CompleteManyOptions complete, ClaimDueOptions claim) {
+        CompletableFuture<CompleteStepOutcome> completeStep;
+        if (complete == null || complete.items().isEmpty()) {
+            completeStep = CompletableFuture.completedFuture(new CompleteStepOutcome(0, null));
+        } else {
+            List<Object> completeCmd = completeManyCommand(complete);
+            int expected = complete.items().size();
+            completeStep =
+                    commandAsync(completeCmd)
+                            .handle(
+                                    (response, failure) -> {
+                                        if (failure != null) {
+                                            Throwable unwrapped = AsyncFutures.unwrap(failure);
+                                            RuntimeException runtime =
+                                                    unwrapped instanceof RuntimeException ex
+                                                            ? ex
+                                                            : new FerricStoreException(
+                                                                    "FLOW.COMPLETE_MANY failed",
+                                                                    unwrapped);
+                                            return new CompleteStepOutcome(0, runtime);
+                                        }
+                                        return parseFallbackCompleteMany(
+                                                response, complete.items(), expected);
+                                    });
+        }
+        return completeStep.thenCompose(
+                done ->
+                        claimJobsAsync(claim)
+                                .handle(
+                                        (claimed, claimFailure) -> {
+                                            if (claimFailure != null) {
+                                                Throwable unwrapped =
+                                                        AsyncFutures.unwrap(claimFailure);
+                                                RuntimeException runtime =
+                                                        unwrapped instanceof RuntimeException ex
+                                                                ? ex
+                                                                : new FerricStoreException(
+                                                                        "FLOW.CLAIM_DUE failed",
+                                                                        unwrapped);
+                                                return new CompleteAndClaimResult(
+                                                        done.completed(),
+                                                        List.of(),
+                                                        done.error(),
+                                                        runtime);
+                                            }
+                                            return new CompleteAndClaimResult(
+                                                    done.completed(), claimed, done.error(), null);
+                                        }));
+    }
+
+    private CompletableFuture<List<ClaimedItem>> claimJobsAsync(ClaimDueOptions options) {
+        ClaimDueOptions jobOptions = jobOnly(options);
+        if (executor instanceof NativeExecutor nativeExecutor
+                && NativeCompactFlowRequestCodec.isCompactClaimEligible(jobOptions)) {
+            long leaseMs = jobOptions.leaseMs() == 0 ? 30_000L : jobOptions.leaseMs();
+            int limit = jobOptions.limit() == 0 ? 1 : jobOptions.limit();
+            return nativeExecutor.claimJobsCompactAsync(jobOptions, leaseMs, limit);
+        }
+        List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", jobOptions);
+        return AsyncFutures.map(commandAsync(cmd), Resp::claimedItems);
+    }
+
+    private List<Object> completeManyCommand(CompleteManyOptions options) {
+        List<Object> cmd =
+                args(
+                        "FLOW.COMPLETE_MANY",
+                        options.partitionKey() == null ? "MIXED" : options.partitionKey());
+        appendEncoded(cmd, "RESULT", codec, options.result());
+        appendEncoded(cmd, "PAYLOAD", codec, options.payload());
+        append(cmd, "TTL", options.ttlMs());
+        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        appendBool(cmd, "INDEPENDENT", options.independent());
+        appendMutationFields(cmd, options.mutationFields());
+        appendNamedValues(cmd, codec, options.values(), options.valueRefs());
+        if (options.returnOkOnSuccess()) {
+            append(cmd, "RETURN", "OK_ON_SUCCESS");
+        }
+        appendClaimedItems(cmd, options.partitionKey(), options.items());
+        return cmd;
+    }
+
+    @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
+    private static CompleteStepOutcome parseFallbackCompleteMany(
+            Object response, List<ClaimedItem> items, int expected) {
+        if (!(response instanceof List<?> outcomes)) {
+            return new CompleteStepOutcome(expected, null);
+        }
+        int ok = 0;
+        List<CompleteItemFailure> failures = new ArrayList<>();
+        for (int index = 0; index < outcomes.size(); index++) {
+            Object entry = outcomes.get(index);
+            if (entry instanceof List<?> pair
+                    && pair.size() == 2
+                    && "error".equalsIgnoreCase(Resp.string(pair.get(0)))) {
+                ClaimedItem item =
+                        index < items.size() ? items.get(index) : new ClaimedItem("", "", 0L, null);
+                failures.add(new CompleteItemFailure(item, Resp.string(pair.get(1))));
+            } else {
+                ok++;
+            }
+        }
+        return new CompleteStepOutcome(
+                ok, failures.isEmpty() ? null : new CompleteItemsException(failures));
+    }
+
+    private record CompleteStepOutcome(int completed, RuntimeException error) {}
 
     private static ClaimDueOptions jobOnly(ClaimDueOptions options) {
         if (options.jobOnly()) {

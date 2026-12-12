@@ -7,6 +7,7 @@ final class NativeProtocol {
     static final int HEADER_BYTES = 24;
 
     static final int FLAG_CUSTOM_PAYLOAD = 0x02;
+    static final int FLAG_NO_REPLY = 0x10;
     static final int FLAG_MORE_CHUNKS = 0x20;
 
     static final int OP_HELLO = 0x0001;
@@ -16,8 +17,16 @@ final class NativeProtocol {
     static final int OP_PIPELINE = 0x000E;
     static final int OP_EVENT = 0x0010;
     static final int OP_COMMAND_EXEC = 0x0100;
+    static final int OP_FLOW_GET = 0x0202;
+    static final int OP_FLOW_CLAIM_DUE = 0x0203;
+    static final int OP_FLOW_VALUE_MGET = 0x020C;
     static final int OP_FLOW_CREATE_MANY = 0x020F;
     static final int OP_FLOW_QUERY = 0x0231;
+    static final int OP_FLOW_COMPLETE_AND_CLAIM = 0x025C;
+    static final int OP_FLOW_PUSH_SUBSCRIBE = 0x025D;
+    static final int OP_FLOW_PUSH_CREDIT = 0x025E;
+    static final int OP_FLOW_PUSH_UNSUBSCRIBE = 0x025F;
+    static final int OP_FLOW_PUSH_BATCH = 0x0260;
 
     static final int STATUS_OK = 0;
     static final int STATUS_ERROR = 1;

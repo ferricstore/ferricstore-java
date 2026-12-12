@@ -63,7 +63,13 @@ final class NativeExecutorTest {
                                 try (Socket socket = server.accept()) {
                                     NativeFrame hello = readRequest(socket);
                                     assertEquals(
-                                            List.of("kv_mget_v1", "ok_list_v1", "pipeline_v1"),
+                                            List.of(
+                                                    "kv_mget_v1",
+                                                    "ok_list_v1",
+                                                    "pipeline_v1",
+                                                    "flow_claim_jobs_v1",
+                                                    "flow_query_result_v1",
+                                                    "flow_record_v1"),
                                             list(map(hello.body()).get("compact_response_codecs"))
                                                     .stream()
                                                     .map(NativeExecutorTest::text)
@@ -2043,13 +2049,20 @@ final class NativeExecutorTest {
 
                                     NativeFrame mget = readRequest(socket);
                                     assertEquals(0x020C, mget.identity().opcode());
-                                    Map<String, Object> payload = map(mget.body());
-                                    assertEquals(
-                                            List.of("ref-a", "ref-b", "ref-missing"),
-                                            list(payload.get("refs")).stream()
-                                                    .map(NativeExecutorTest::text)
-                                                    .toList());
-                                    assertEquals(1024L, payload.get("max_bytes"));
+                                    assertEquals(NativeProtocol.FLAG_CUSTOM_PAYLOAD, mget.flags());
+                                    ByteBuffer mgetBody =
+                                            ByteBuffer.wrap(mget.body())
+                                                    .order(ByteOrder.BIG_ENDIAN);
+                                    assertEquals(0x9D, Byte.toUnsignedInt(mgetBody.get()));
+                                    assertEquals(1024L, mgetBody.getLong());
+                                    assertEquals(3, mgetBody.getInt());
+                                    List<String> refs =
+                                            List.of(
+                                                    readLengthPrefixedUtf8(mgetBody),
+                                                    readLengthPrefixedUtf8(mgetBody),
+                                                    readLengthPrefixedUtf8(mgetBody));
+                                    assertEquals(List.of("ref-a", "ref-b", "ref-missing"), refs);
+                                    assertFalse(mgetBody.hasRemaining());
                                     writeRawResponse(
                                             socket,
                                             mget.identity(),
@@ -2950,6 +2963,12 @@ final class NativeExecutorTest {
             Thread.yield();
         }
         return condition.getAsBoolean();
+    }
+
+    private static String readLengthPrefixedUtf8(ByteBuffer buffer) {
+        byte[] bytes = new byte[buffer.getInt()];
+        buffer.get(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static final class RecordingScheduledExecutor extends ScheduledThreadPoolExecutor {

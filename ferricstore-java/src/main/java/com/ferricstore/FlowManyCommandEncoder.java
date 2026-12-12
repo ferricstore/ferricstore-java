@@ -40,7 +40,7 @@ final class FlowManyCommandEncoder {
         if (command == FlowCommand.TRANSITION_MANY) {
             return transitionMany(command, arguments);
         }
-        if (command == FlowCommand.FAIL_MANY) {
+        if (command == FlowCommand.FAIL_MANY || command == FlowCommand.RETRY_MANY) {
             return claimedMany(command, arguments);
         }
         if (command == FlowCommand.CANCEL_MANY) {
