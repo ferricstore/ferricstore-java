@@ -9,6 +9,10 @@ import java.util.Set;
 final class NativeFlowManyCodec {
     private static final int COMPLETE_MANY = 0x92;
     private static final int COMPLETE_MANY_OK = 0x93;
+    private static final int RETRY_MANY = 0x97;
+    private static final int RETRY_MANY_OK = 0x98;
+    private static final int CANCEL_MANY = 0x99;
+    private static final int CANCEL_MANY_OK = 0x9A;
     private static final int TRANSITION_MANY = 0x9B;
     private static final int TRANSITION_MANY_OK = 0x9C;
     private static final int MAX_BYTES = 64 * 1024 * 1024;
@@ -18,6 +22,8 @@ final class NativeFlowManyCodec {
     private static final Object INVALID_BINARY = new Object();
     private static final Set<String> COMPLETE_FIELDS =
             Set.of("partition_key", "now_ms", "independent", "items", "return");
+    private static final Set<String> RETRY_FIELDS =
+            Set.of("partition_key", "now_ms", "run_at_ms", "independent", "items", "return");
     private static final Set<String> TRANSITION_FIELDS =
             Set.of(
                     "partition_key",
@@ -36,7 +42,9 @@ final class NativeFlowManyCodec {
             return null;
         }
         return switch (prepared.command()) {
-            case COMPLETE_MANY -> completeMany(prepared.payload());
+            case COMPLETE_MANY, FAIL_MANY -> completeMany(prepared.payload());
+            case RETRY_MANY -> retryMany(prepared.payload());
+            case CANCEL_MANY -> cancelMany(prepared.payload());
             case TRANSITION_MANY -> transitionMany(prepared.payload());
             default -> null;
         };
@@ -53,7 +61,43 @@ final class NativeFlowManyCodec {
         if (nowMs == null || items == null || marker == null || partition == INVALID_BINARY) {
             return null;
         }
-        long size = 1L + optionalBinarySize(partition) + Long.BYTES + 1 + Integer.BYTES;
+        return encodeLeasedMany(marker, partition, nowMs, null, payload.get("independent"), items);
+    }
+
+    private static Encoded retryMany(Map<String, Object> payload) {
+        if (!RETRY_FIELDS.containsAll(payload.keySet())) {
+            return null;
+        }
+        Long nowMs = integer(payload.get("now_ms"));
+        Long runAtMs = integer(payload.get("run_at_ms"));
+        List<?> items = list(payload.get("items"));
+        Object partition = optionalBinaryValue(payload.get("partition_key"));
+        Integer marker = marker(payload.get("return"), RETRY_MANY, RETRY_MANY_OK);
+        if (nowMs == null
+                || runAtMs == null
+                || items == null
+                || marker == null
+                || partition == INVALID_BINARY) {
+            return null;
+        }
+        return encodeLeasedMany(
+                marker, partition, nowMs, runAtMs, payload.get("independent"), items);
+    }
+
+    private static Encoded encodeLeasedMany(
+            int marker,
+            Object partition,
+            long nowMs,
+            Long runAtMs,
+            Object independent,
+            List<?> items) {
+        long headerBytes =
+                1L
+                        + optionalBinarySize(partition)
+                        + Long.BYTES * (runAtMs == null ? 1L : 2L)
+                        + 1
+                        + Integer.BYTES;
+        long size = headerBytes;
         CompleteItem[] encodedItems = new CompleteItem[items.size()];
         for (int index = 0; index < items.size(); index++) {
             CompleteItem item = completeItem(items.get(index));
@@ -68,15 +112,56 @@ final class NativeFlowManyCodec {
         }
         byte[] result = allocate(size);
         int offset = 0;
-        result[offset++] = marker.byteValue();
+        result[offset++] = (byte) marker;
         offset = writeOptionalBinary(result, offset, partition);
         offset = writeLong(result, offset, nowMs);
-        result[offset++] = booleanMarker(payload.get("independent"));
+        if (runAtMs != null) {
+            offset = writeLong(result, offset, runAtMs);
+        }
+        result[offset++] = booleanMarker(independent);
         offset = writeInt(result, offset, encodedItems.length);
         for (CompleteItem item : encodedItems) {
             offset = writeBinary(result, offset, item.id());
             offset = writeOptionalBinary(result, offset, item.partition());
             offset = writeBinary(result, offset, item.lease());
+            offset = writeLong(result, offset, item.fencing());
+        }
+        return new Encoded(result);
+    }
+
+    private static Encoded cancelMany(Map<String, Object> payload) {
+        if (!COMPLETE_FIELDS.containsAll(payload.keySet())) {
+            return null;
+        }
+        Long nowMs = integer(payload.get("now_ms"));
+        List<?> items = list(payload.get("items"));
+        Object partition = optionalBinaryValue(payload.get("partition_key"));
+        Integer marker = marker(payload.get("return"), CANCEL_MANY, CANCEL_MANY_OK);
+        if (nowMs == null || items == null || marker == null || partition == INVALID_BINARY) {
+            return null;
+        }
+        long size = 1L + optionalBinarySize(partition) + Long.BYTES + 1 + Integer.BYTES;
+        CancelItem[] encodedItems = new CancelItem[items.size()];
+        for (int index = 0; index < items.size(); index++) {
+            CancelItem item = cancelItem(items.get(index));
+            if (item == null) {
+                return null;
+            }
+            encodedItems[index] = item;
+            size = add(size, binarySize(item.id()));
+            size = add(size, optionalBinarySize(item.partition()));
+            size = add(size, Long.BYTES);
+        }
+        byte[] result = allocate(size);
+        int offset = 0;
+        result[offset++] = marker.byteValue();
+        offset = writeOptionalBinary(result, offset, partition);
+        offset = writeLong(result, offset, nowMs);
+        result[offset++] = booleanMarker(payload.get("independent"));
+        offset = writeInt(result, offset, encodedItems.length);
+        for (CancelItem item : encodedItems) {
+            offset = writeBinary(result, offset, item.id());
+            offset = writeOptionalBinary(result, offset, item.partition());
             offset = writeLong(result, offset, item.fencing());
         }
         return new Encoded(result);
@@ -136,6 +221,19 @@ final class NativeFlowManyCodec {
             offset = writeOptionalBinary(result, offset, item.lease());
         }
         return new Encoded(result);
+    }
+
+    private static CancelItem cancelItem(Object value) {
+        if (!(value instanceof List<?> item) || (item.size() != 2 && item.size() != 3)) {
+            return null;
+        }
+        boolean mixed = item.size() == 3;
+        Object id = binaryValue(item.get(0));
+        Object partition = mixed ? binaryValue(item.get(1)) : null;
+        Long fencing = integer(item.get(mixed ? 2 : 1));
+        return id == null || (mixed && partition == null) || fencing == null
+                ? null
+                : new CancelItem(id, partition, fencing);
     }
 
     private static CompleteItem completeItem(Object value) {
@@ -227,7 +325,7 @@ final class NativeFlowManyCodec {
         return value instanceof byte[] bytes ? new String(bytes, StandardCharsets.UTF_8) : null;
     }
 
-    private static int binaryLength(Object value) {
+    static int binaryLength(Object value) {
         if (value instanceof byte[] bytes) {
             return bytes.length;
         }
@@ -238,15 +336,15 @@ final class NativeFlowManyCodec {
         return new NativeProtocolException(TOO_LARGE);
     }
 
-    private static long binarySize(Object value) {
+    static long binarySize(Object value) {
         return Integer.BYTES + (long) binaryLength(value);
     }
 
-    private static long optionalBinarySize(Object value) {
+    static long optionalBinarySize(Object value) {
         return value == null ? Integer.BYTES : binarySize(value);
     }
 
-    private static long add(long current, long bytes) {
+    static long add(long current, long bytes) {
         long result = current + bytes;
         if (result > MAX_BYTES) {
             throw tooLarge();
@@ -254,14 +352,14 @@ final class NativeFlowManyCodec {
         return result;
     }
 
-    private static byte[] allocate(long size) {
+    static byte[] allocate(long size) {
         if (size > MAX_BYTES) {
             throw tooLarge();
         }
         return new byte[(int) size];
     }
 
-    private static int writeBinary(byte[] target, int offset, Object value) {
+    static int writeBinary(byte[] target, int offset, Object value) {
         int length = binaryLength(value);
         int data = writeInt(target, offset, length);
         if (value instanceof byte[] bytes) {
@@ -272,11 +370,11 @@ final class NativeFlowManyCodec {
         return data + length;
     }
 
-    private static int writeOptionalBinary(byte[] target, int offset, Object value) {
+    static int writeOptionalBinary(byte[] target, int offset, Object value) {
         return value == null ? writeInt(target, offset, -1) : writeBinary(target, offset, value);
     }
 
-    private static int writeInt(byte[] target, int offset, int value) {
+    static int writeInt(byte[] target, int offset, int value) {
         target[offset] = (byte) (value >>> 24);
         target[offset + 1] = (byte) (value >>> 16);
         target[offset + 2] = (byte) (value >>> 8);
@@ -284,7 +382,7 @@ final class NativeFlowManyCodec {
         return offset + Integer.BYTES;
     }
 
-    private static int writeLong(byte[] target, int offset, long value) {
+    static int writeLong(byte[] target, int offset, long value) {
         for (int shift = 56; shift >= 0; shift -= 8) {
             target[offset++] = (byte) (value >>> shift);
         }
@@ -294,6 +392,8 @@ final class NativeFlowManyCodec {
     record Encoded(byte[] payload) {}
 
     private record CompleteItem(Object id, Object partition, Object lease, long fencing) {}
+
+    private record CancelItem(Object id, Object partition, long fencing) {}
 
     private record TransitionItem(Object id, Object partition, long fencing, Object lease) {}
 }

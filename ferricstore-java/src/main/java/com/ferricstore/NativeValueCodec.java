@@ -47,11 +47,19 @@ final class NativeValueCodec {
         }
         ByteBuffer input = ByteBuffer.wrap(encoded).order(ByteOrder.BIG_ENDIAN);
         input.position(offset);
-        Object value = readValue(input, 0, new DecodeBudget(MAX_COLLECTION_ITEMS));
+        Object value = readValue(input, 0, newBudget());
         if (input.hasRemaining()) {
             throw new NativeProtocolException("native protocol value has trailing bytes");
         }
         return value;
+    }
+
+    static DecodeBudget newBudget() {
+        return new DecodeBudget(MAX_COLLECTION_ITEMS);
+    }
+
+    static Object readValue(ByteBuffer input, DecodeBudget budget) {
+        return readValue(input, 0, budget);
     }
 
     private static void writeValue(
@@ -234,7 +242,7 @@ final class NativeValueCodec {
         }
     }
 
-    private static String decodeUtf8(byte[] value, String label) {
+    static String decodeUtf8(byte[] value, String label) {
         try {
             return StandardCharsets.UTF_8
                     .newDecoder()
@@ -264,14 +272,14 @@ final class NativeValueCodec {
         return size < 3 ? size + 1 : Math.min(Integer.MAX_VALUE, (int) (size / 0.75f) + 1);
     }
 
-    private static final class DecodeBudget {
+    static final class DecodeBudget {
         private int remaining;
 
         private DecodeBudget(int remaining) {
             this.remaining = remaining;
         }
 
-        private void consume(int count) {
+        void consume(int count) {
             if (count > remaining) {
                 throw new NativeProtocolException(
                         "native protocol response exceeds collection item limit");

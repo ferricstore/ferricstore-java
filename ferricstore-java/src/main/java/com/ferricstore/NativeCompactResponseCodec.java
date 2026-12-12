@@ -17,6 +17,11 @@ final class NativeCompactResponseCodec {
     private NativeCompactResponseCodec() {}
 
     static NativeResponseCodec.Response decode(String codec, byte[] body) {
+        return decode(codec, body, NativeCompactClaimLayout.JOBS);
+    }
+
+    static NativeResponseCodec.Response decode(
+            String codec, byte[] body, NativeCompactClaimLayout claimLayout) {
         if (body == null || body.length < 3) {
             throw malformed(codec);
         }
@@ -24,11 +29,34 @@ final class NativeCompactResponseCodec {
         if (status != NativeProtocol.STATUS_OK) {
             return NativeResponseCodec.decode(body);
         }
+        NativeCompactClaimLayout effectiveLayout =
+                claimLayout == null ? NativeCompactClaimLayout.JOBS : claimLayout;
         if ("pipeline_v1".equals(codec)) {
             return new NativeResponseCodec.Response(status, decodePipeline(body, codec));
         }
         if ("ok_list_v1".equals(codec)) {
             return new NativeResponseCodec.Response(status, decodeOkList(body, codec));
+        }
+        if ("flow_record_v1".equals(codec)) {
+            return new NativeResponseCodec.Response(
+                    status, NativeCompactFlowCodec.decodeFlowRecord(body, codec));
+        }
+        if ("flow_query_result_v1".equals(codec)) {
+            return new NativeResponseCodec.Response(
+                    status, NativeCompactFlowCodec.decodeFlowQueryResult(body, codec));
+        }
+        if ("flow_claim_jobs_v1".equals(codec)) {
+            return new NativeResponseCodec.Response(
+                    status,
+                    NativeCompactFlowCodec.decodeClaimJobsAsLists(body, effectiveLayout, codec));
+        }
+        if ("flow_complete_and_claim_v1".equals(codec)) {
+            return new NativeResponseCodec.Response(
+                    status, NativeCompactFlowCodec.decodeCompleteAndClaim(body, effectiveLayout));
+        }
+        if ("flow_push_batch_v1".equals(codec)) {
+            return new NativeResponseCodec.Response(
+                    status, NativeCompactFlowCodec.decodePushBatch(body, effectiveLayout));
         }
         if (!"kv_mget_v1".equals(codec)) {
             throw new NativeProtocolException(
