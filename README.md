@@ -169,6 +169,21 @@ try (QueueWorkerSession session = worker.openSession(job -> sendEmail(job))) {
 
 A session permits one active `runOnce` call, reuses its executor across calls, and drains an active batch for up to 30 seconds on `close()`. Use `close(Duration)` for an explicit bound. Timeout cancellation and Java interruption are best effort; FerricStore lease and fencing tokens remain the authority that rejects stale completion after ownership changes. The SDK does not create a background scheduler, Reactor runtime, or global thread pool.
 
+### Shutting down
+
+`close()` leaves the Flows it cancels to their leases, which must run out first. With `ferricstore2` 0.2.11 or newer, `drain` hands them back instead, with no attempt spent. Call it from another thread, such as a shutdown hook:
+
+```java
+Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+    stopping.set(true);
+    WorkerDrainResult result = session.drain(Duration.ofSeconds(25), "deploy");
+}));
+```
+
+Nothing more is claimed. Claimed Flows whose handler has not started are released at once, and running handlers may finish. When the time is up, those handlers are interrupted and their Flows released too; what such a handler still returns is ignored. The session is closed afterwards.
+
+A handler that cannot do its Flow now can hand it back itself with `return Outcomes.release("wrong model")`, or with `new ReleaseOutcome(reason, runAtMs)` to delay the next claim. `FlowPolicyOptions.builder().maxReleases(...)` (100 unless set) limits how often: a release past it counts as a retry.
+
 ## Large Payloads
 
 Payloads up to the request limit work like small ones. Reads return a payload
@@ -334,6 +349,7 @@ Handlers return explicit outcomes:
 - `Outcomes.transition("next_state")`
 - `Outcomes.complete(result)`
 - `Outcomes.retry(error)`
+- `Outcomes.release(reason)` (hands the Flow back with no attempt spent; `ferricstore2` 0.2.11+)
 - `Outcomes.fail(error)`
 - `Outcomes.waitForChildren(children, waitState, success, failure)` (see below)
 

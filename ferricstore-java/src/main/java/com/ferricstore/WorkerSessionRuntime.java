@@ -9,19 +9,28 @@ import java.util.function.Supplier;
 final class WorkerSessionRuntime implements AutoCloseable {
     static final Duration DEFAULT_CLOSE_TIMEOUT = Duration.ofSeconds(30);
 
+    static final Duration DEFAULT_DRAIN_TIMEOUT = Duration.ofSeconds(25);
+    static final String DEFAULT_DRAIN_REASON = "drain";
+
     private final WorkerExecutorLease executorLease;
+    private final HeldFlows flows;
     private final ReentrantLock stateLock = new ReentrantLock();
     private final Condition idle = stateLock.newCondition();
     private State state = State.OPEN;
     private Thread activeCaller;
     private boolean drained = true;
 
-    WorkerSessionRuntime(WorkerExecutorLease executorLease) {
+    WorkerSessionRuntime(WorkerExecutorLease executorLease, HeldFlows flows) {
         this.executorLease = executorLease;
+        this.flows = flows;
     }
 
     WorkerExecutorLease executorLease() {
         return executorLease;
+    }
+
+    HeldFlows flows() {
+        return flows;
     }
 
     <T> T run(Supplier<T> poll) {
@@ -43,16 +52,39 @@ final class WorkerSessionRuntime implements AutoCloseable {
         try {
             return poll.get();
         } finally {
+            flows.endPoll();
             finishPoll();
         }
     }
 
-    boolean close(Duration timeout) {
-        Objects.requireNonNull(timeout, "timeout cannot be null");
-        if (timeout.isNegative()) {
-            throw new IllegalArgumentException("timeout cannot be negative");
+    WorkerDrainResult drain(Duration timeout, String reason) {
+        long startedAt = System.nanoTime();
+        long timeoutNanos = timeoutNanos(timeout);
+        Objects.requireNonNull(reason, "reason cannot be null");
+        FlowReleases.requireReason(reason);
+        if (flows.handledBy(Thread.currentThread())) {
+            throw new IllegalStateException("cannot drain a worker session from its handler");
         }
-        long remainingNanos = durationToNanos(timeout);
+        // An interrupted thread cannot send the releases, so the interrupt waits.
+        boolean interrupted = Thread.interrupted();
+        try {
+            if (beginClosing()) {
+                flows.beginDrain(reason);
+                if (!interrupted) {
+                    interrupted = awaitIdle(timeoutNanos - (System.nanoTime() - startedAt));
+                }
+                endDrain();
+            }
+            return flows.drained();
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    boolean close(Duration timeout) {
+        long remainingNanos = timeoutNanos(timeout);
         stateLock.lock();
         try {
             if (state == State.CLOSED) {
@@ -106,14 +138,74 @@ final class WorkerSessionRuntime implements AutoCloseable {
                 state = State.OPEN;
                 return;
             }
-            if (state == State.CLOSING) {
-                state = State.CLOSED;
-                executorLease.close();
-                idle.signalAll();
-            }
+            state = State.CLOSED;
+            executorLease.close();
+            idle.signalAll();
         } finally {
             stateLock.unlock();
         }
+    }
+
+    /** Stops further polls; {@code false} when none is running. */
+    private boolean beginClosing() {
+        stateLock.lock();
+        try {
+            if (state == State.OPEN) {
+                state = State.CLOSED;
+                executorLease.close();
+            }
+            if (state == State.CLOSED) {
+                return false;
+            }
+            if (Objects.equals(activeCaller, Thread.currentThread())) {
+                throw new IllegalStateException(
+                        "cannot drain a worker session from its active poll thread");
+            }
+            state = State.CLOSING;
+            return true;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    /** Waits for the poll to end; {@code true} when interrupted meanwhile. */
+    private boolean awaitIdle(long nanos) {
+        long remainingNanos = nanos;
+        stateLock.lock();
+        try {
+            while (state != State.CLOSED && remainingNanos > 0) {
+                remainingNanos = idle.awaitNanos(remainingNanos);
+            }
+            return false;
+        } catch (InterruptedException stopped) {
+            return true;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    /** Gives up on a poll that has not ended. It closes the executor once it does. */
+    private void endDrain() {
+        stateLock.lock();
+        try {
+            if (state == State.CLOSED) {
+                return;
+            }
+            drained = false;
+            state = State.CLOSED;
+            idle.signalAll();
+        } finally {
+            stateLock.unlock();
+        }
+        flows.expireDrain();
+    }
+
+    private static long timeoutNanos(Duration timeout) {
+        Objects.requireNonNull(timeout, "timeout cannot be null");
+        if (timeout.isNegative()) {
+            throw new IllegalArgumentException("timeout cannot be negative");
+        }
+        return durationToNanos(timeout);
     }
 
     private static long durationToNanos(Duration duration) {

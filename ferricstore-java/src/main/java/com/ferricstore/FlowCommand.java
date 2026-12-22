@@ -79,6 +79,8 @@ public enum FlowCommand {
     FORK("FLOW.FORK", 0x0259),
     FORK_GET("FLOW.FORK.GET", 0x025A),
     FORK_CANCEL("FLOW.FORK.CANCEL", 0x025B),
+    RELEASE("FLOW.RELEASE", 0x0261),
+    RELEASE_MANY("FLOW.RELEASE_MANY", 0x0262),
     QUERY_INDEXES("FLOW.QUERY.INDEXES");
 
     private static final Map<String, FlowCommand> BY_WIRE_NAME =

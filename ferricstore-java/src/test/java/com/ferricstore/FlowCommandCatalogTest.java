@@ -80,6 +80,8 @@ final class FlowCommandCatalogTest {
                     "FLOW.LIMIT.LIST");
     private static final Set<String> OSS_0_12_25_FLOW_COMMANDS =
             Set.of("FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL");
+    private static final Set<String> FERRICSTORE2_FLOW_COMMANDS =
+            Set.of("FLOW.RELEASE", "FLOW.RELEASE_MANY");
 
     @Test
     void catalogExactlyMatchesTheOss0119FlowSurface() {
@@ -89,15 +91,19 @@ final class FlowCommandCatalogTest {
                         .collect(Collectors.toUnmodifiableSet());
 
         Set<String> expected =
-                java.util.stream.Stream.concat(
-                                OSS_0_11_9_FLOW_COMMANDS.stream(),
-                                OSS_0_12_25_FLOW_COMMANDS.stream())
+                java.util.stream.Stream.of(
+                                OSS_0_11_9_FLOW_COMMANDS,
+                                OSS_0_12_25_FLOW_COMMANDS,
+                                FERRICSTORE2_FLOW_COMMANDS)
+                        .flatMap(Set::stream)
                         .collect(Collectors.toUnmodifiableSet());
-        assertEquals(70, actual.size());
+        assertEquals(72, actual.size());
         assertEquals(expected, actual);
         assertEquals(0x0259, FlowCommand.FORK.nativeOpcode().orElseThrow());
         assertEquals(0x025A, FlowCommand.FORK_GET.nativeOpcode().orElseThrow());
         assertEquals(0x025B, FlowCommand.FORK_CANCEL.nativeOpcode().orElseThrow());
+        assertEquals(0x0261, FlowCommand.RELEASE.nativeOpcode().orElseThrow());
+        assertEquals(0x0262, FlowCommand.RELEASE_MANY.nativeOpcode().orElseThrow());
         assertEquals(0x0231, FlowCommand.QUERY.nativeOpcode().orElseThrow());
         assertTrue(FlowCommand.QUERY_INDEXES.nativeOpcode().isEmpty());
     }

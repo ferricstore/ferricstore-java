@@ -55,6 +55,7 @@ Legend:
 | `FLOW.BY_PARENT`, `FLOW.BY_ROOT`, `FLOW.BY_CORRELATION` | Done |
 | `FLOW.INFO`, `FLOW.HISTORY` | Done | History includes event/time/version ranges, reverse order, cold history, projection consistency, values, and payload bounds. |
 | `FLOW.SPAWN_CHILDREN` | Done |
+| `release`, `release_many` | Done | `client.release`, `client.releaseMany`; needs `ferricstore2` 0.2.11+. |
 | `FLOW.POLICY.SET`, `FLOW.POLICY.GET` | Done | Includes replacement/CAS, indexed metadata, global retry, per-state retry, and FIFO/parallel modes. |
 | `FLOW.RETENTION_CLEANUP` | Done |
 
@@ -67,6 +68,7 @@ Legend:
 | Worker `run_once` | Done | `QueueWorker.runOnce` with `batchSize`, `concurrency`, Java 21 virtual threads, or a custom `ExecutorService`. |
 | Reusable worker session | Done | `QueueWorker.openSession` reuses owned or borrowed execution resources across application-controlled polls. |
 | Worker `run`, start/stop/join/stats | Partial | Java exposes reusable synchronous sessions; scheduling loops and service lifecycle remain application-owned. |
+| Worker `drain` | Done | `QueueWorkerSession.drain`, `WorkflowWorkerSession.drain`. |
 | Exception policy retry/fail/raise | Partial | Java retries handler exceptions by default. |
 | Advanced partition scanning/cooldowns | Raw | Use `ClaimDueOptions` directly for partition scans. |
 
@@ -77,7 +79,7 @@ Legend:
 | `WorkflowClient.workflow` | Done | Explicit state-machine workflow builder. |
 | `Workflow.start` | Done | `Workflow.start`; use `client.createMany` for bulk starts. |
 | `state(...)` registration | Done | `workflow.state(name, handler)`. |
-| Outcomes `transition`, `complete`, `retry`, `fail` | Done | `Outcomes.*`. |
+| Outcomes `transition`, `complete`, `retry`, `release`, `fail` | Done | `Outcomes.*`. |
 | `WorkflowContext.flow.*` helper object | Partial | Java exposes `ctx.client()` plus current job data. |
 | Lazy value refs | Done | `ctx.value`. |
 | Spawn children / fanout | Done | `client.spawnChildren`; handlers return `Outcomes.waitForChildren`. |

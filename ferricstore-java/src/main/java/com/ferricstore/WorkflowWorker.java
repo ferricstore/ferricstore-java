@@ -244,7 +244,11 @@ public final class WorkflowWorker {
         return WorkerExecutorLease.create(concurrency, virtualThreads, executor);
     }
 
-    int runOnce(WorkerExecutorLease executorLease) {
+    HeldFlows holdFlows() {
+        return new HeldFlows(client);
+    }
+
+    int runOnce(WorkerExecutorLease executorLease, HeldFlows flows) {
         int applied = 0;
         for (String state : states) {
             WorkflowHandler handler = handlers.get(state);
@@ -252,28 +256,36 @@ public final class WorkflowWorker {
             if (handler == null && asyncHandler == null) {
                 throw new FerricStoreException("no workflow handler for state " + state);
             }
-            int handledForState = 0;
-            while (handledForState < batchSize) {
-                int claimLimit = Math.min(concurrency, batchSize - handledForState);
-                List<FlowRecord> jobs = client.claimDue(claimOptions(state, claimLimit));
-                requireClaimLimit(jobs, claimLimit);
+            int claimed = 0;
+            while (claimed < batchSize) {
+                int claimLimit = Math.min(concurrency, batchSize - claimed);
+                List<HeldFlows.Held> jobs = flows.claim(() -> claim(state, claimLimit));
                 if (jobs.isEmpty()) {
                     break;
                 }
-                handledForState +=
-                        WorkerExecutors.run(
-                                        jobs,
-                                        concurrency,
-                                        executorLease,
-                                        job -> apply(job, state, handler, asyncHandler))
-                                .size();
+                claimed += jobs.size();
+                applied +=
+                        (int)
+                                WorkerExecutors.run(
+                                                jobs,
+                                                concurrency,
+                                                executorLease,
+                                                job -> apply(job, state, handler, asyncHandler))
+                                        .stream()
+                                        .filter(settled -> settled)
+                                        .count();
                 if (jobs.size() < claimLimit) {
                     break;
                 }
             }
-            applied += handledForState;
         }
         return applied;
+    }
+
+    private List<FlowRecord> claim(String state, int limit) {
+        List<FlowRecord> jobs = client.claimDue(claimOptions(state, limit));
+        requireClaimLimit(jobs, limit);
+        return jobs;
     }
 
     private ClaimDueOptions claimOptions(String state, int claimLimit) {
@@ -559,6 +571,9 @@ public final class WorkflowWorker {
                             .payload(retry.payload())
                             .build());
         }
+        if (outcome instanceof ReleaseOutcome release) {
+            return FlowReleases.releaseAsync(client, current, release);
+        }
         if (outcome instanceof WaitForChildrenOutcome wait) {
             return client.spawnChildrenAsyncForWorker(wait.spawnOptions(current));
         }
@@ -593,14 +608,33 @@ public final class WorkflowWorker {
         return stage.toCompletableFuture();
     }
 
-    private Void apply(
-            FlowRecord job,
+    /** Runs the handler and settles its Flow; {@code false} when a drain took the Flow. */
+    private boolean apply(
+            HeldFlows.Held flow,
             String state,
             WorkflowHandler handler,
             AsyncWorkflowHandler asyncHandler) {
         WorkflowContext context =
                 new WorkflowContext(
-                        client, job, state, DurableStepOptions.builder().leaseMs(leaseMs).build());
+                        client,
+                        flow.job(),
+                        state,
+                        DurableStepOptions.builder().leaseMs(leaseMs).build());
+        if (!flow.start(context::heldClaim)) {
+            return false;
+        }
+        try {
+            return handle(flow, context, handler, asyncHandler);
+        } finally {
+            flow.leave();
+        }
+    }
+
+    private boolean handle(
+            HeldFlows.Held flow,
+            WorkflowContext context,
+            WorkflowHandler handler,
+            AsyncWorkflowHandler asyncHandler) {
         Outcome outcome;
         try {
             outcome =
@@ -613,6 +647,10 @@ public final class WorkflowWorker {
             if (isCancellationOrInterruption(failure) || Thread.currentThread().isInterrupted()) {
                 context.cancelActiveMutation();
             }
+            if (!flow.finish()) {
+                context.cancelActiveMutation();
+                return false;
+            }
             rethrowNonRetryable(failure, true);
             ClaimedItem current = context.claimForFinalization();
             client.retry(
@@ -620,10 +658,17 @@ public final class WorkflowWorker {
                             .partitionKey(current.partitionKey())
                             .error(errorPayload(failure))
                             .build());
-            return null;
+            return true;
         }
+        if (!flow.finish()) {
+            context.cancelActiveMutation();
+            return false;
+        }
+        settle(context.claimForFinalization(), outcome);
+        return true;
+    }
 
-        ClaimedItem current = context.claimForFinalization();
+    private void settle(ClaimedItem current, Outcome outcome) {
         if (outcome instanceof TransitionOutcome transition) {
             client.transition(
                     applyTransitionOutcome(
@@ -656,6 +701,8 @@ public final class WorkflowWorker {
                             .error(retry.error())
                             .payload(retry.payload())
                             .build());
+        } else if (outcome instanceof ReleaseOutcome release) {
+            FlowReleases.release(client, current, release);
         } else if (outcome instanceof WaitForChildrenOutcome wait) {
             client.spawnChildren(wait.spawnOptions(current));
         } else if (outcome instanceof FailOutcome fail) {
@@ -666,7 +713,6 @@ public final class WorkflowWorker {
                             .payload(fail.payload())
                             .build());
         }
-        return null;
     }
 
     private static void rethrowNonRetryable(Throwable failure, boolean restoreInterrupt) {

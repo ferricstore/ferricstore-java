@@ -120,6 +120,11 @@ public record FlowRecord(
         return Resp.optionalString(raw.get("payload_ref"));
     }
 
+    /** How often the Flow was handed back with no attempt spent. */
+    public long releases() {
+        return raw.get("releases") instanceof Number count ? count.longValue() : 0;
+    }
+
     /** The payload's size in bytes, or {@code null} when the read did not report it. */
     public Long payloadSize() {
         return raw.get("payload_size") instanceof Number size ? size.longValue() : null;

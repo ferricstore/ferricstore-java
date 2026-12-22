@@ -108,6 +108,11 @@ public final class WorkflowContext {
         return claim.get();
     }
 
+    /** The claim as last renewed, also when a mutation's outcome is unknown. */
+    ClaimedItem heldClaim() {
+        return claim.get();
+    }
+
     ClaimedItem claimForFinalization() {
         DurableMutationOutcomeUnknownException invalid = invalidClaimFailure.get();
         if (invalid != null) {
