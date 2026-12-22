@@ -17,10 +17,47 @@ public record FlowPolicyOptions(
         boolean indexedAttributesPresent,
         String indexedStateMeta,
         FlowStateMode mode,
-        Map<String, FlowStatePolicy> states) {
+        Map<String, FlowStatePolicy> states,
+        Long maxReleases) {
+    private static final long MAX_RELEASES = 1_000_000;
+
     public FlowPolicyOptions {
         indexedAttributes = ImmutableCopies.list(indexedAttributes);
         states = ImmutableCopies.map(states);
+        requireMaxReleases(maxReleases);
+    }
+
+    public FlowPolicyOptions(
+            String state,
+            RetryPolicy retry,
+            Long retentionTtlMs,
+            MaxActiveMs maxActiveMs,
+            Boolean replace,
+            Long expectedGeneration,
+            List<String> indexedAttributes,
+            boolean indexedAttributesPresent,
+            String indexedStateMeta,
+            FlowStateMode mode,
+            Map<String, FlowStatePolicy> states) {
+        this(
+                state,
+                retry,
+                retentionTtlMs,
+                maxActiveMs,
+                replace,
+                expectedGeneration,
+                indexedAttributes,
+                indexedAttributesPresent,
+                indexedStateMeta,
+                mode,
+                states,
+                null);
+    }
+
+    private static void requireMaxReleases(Long value) {
+        if (value != null && (value < 0 || value > MAX_RELEASES)) {
+            throw new IllegalArgumentException("maxReleases must be between 0 and " + MAX_RELEASES);
+        }
     }
 
     public static Builder builder() {
@@ -39,6 +76,7 @@ public record FlowPolicyOptions(
         private String indexedStateMeta;
         private FlowStateMode mode;
         private final Map<String, FlowStatePolicy> states = new LinkedHashMap<>();
+        private Long maxReleases;
 
         public Builder state(String value) {
             state = value;
@@ -62,6 +100,17 @@ public record FlowPolicyOptions(
 
         public Builder maxActiveMs(MaxActiveMs value) {
             maxActiveMs = value;
+            return this;
+        }
+
+        /**
+         * Limits how often a Flow of this type may be released with no attempt spent, 0 to
+         * 1,000,000 (100 unless set). A release past the limit counts as a retry. Needs {@code
+         * ferricstore2} 0.2.11 or newer.
+         */
+        public Builder maxReleases(long value) {
+            requireMaxReleases(value);
+            maxReleases = value;
             return this;
         }
 
@@ -126,7 +175,8 @@ public record FlowPolicyOptions(
                     indexedAttributesPresent,
                     indexedStateMeta,
                     mode,
-                    states);
+                    states,
+                    maxReleases);
         }
     }
 }

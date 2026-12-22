@@ -10,6 +10,7 @@ final class NativeRouting {
                     "FLOW.COMPLETE_MANY",
                     "FLOW.TRANSITION_MANY",
                     "FLOW.RETRY_MANY",
+                    "FLOW.RELEASE_MANY",
                     "FLOW.FAIL_MANY",
                     "FLOW.CANCEL_MANY");
 

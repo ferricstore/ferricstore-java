@@ -77,23 +77,20 @@ public final class QueueWorker {
         return WorkerExecutorLease.create(concurrency, virtualThreads, executor);
     }
 
-    QueueWorkerResult runOnce(QueueHandler handler, WorkerExecutorLease executorLease) {
+    HeldFlows holdFlows() {
+        return new HeldFlows(client);
+    }
+
+    QueueWorkerResult runOnce(
+            QueueHandler handler, WorkerExecutorLease executorLease, HeldFlows flows) {
         int claimed = 0;
         int completed = 0;
         int retried = 0;
         int failed = 0;
+        int released = 0;
         while (claimed < batchSize) {
             int claimLimit = Math.min(concurrency, batchSize - claimed);
-            List<FlowRecord> jobs =
-                    client.claimDue(
-                            ClaimDueOptions.builder(type, worker)
-                                    .state(state)
-                                    .payload(true)
-                                    .limit(claimLimit)
-                                    .build());
-            if (jobs.size() > claimLimit) {
-                throw new FerricStoreException("FLOW.CLAIM_DUE returned more jobs than requested");
-            }
+            List<HeldFlows.Held> jobs = flows.claim(() -> claim(claimLimit));
             if (jobs.isEmpty()) {
                 break;
             }
@@ -104,31 +101,63 @@ public final class QueueWorker {
             completed += count(results, JobResult.COMPLETED);
             retried += count(results, JobResult.RETRIED);
             failed += count(results, JobResult.FAILED);
+            released += count(results, JobResult.RELEASED);
             if (jobs.size() < claimLimit) {
                 break;
             }
         }
-        return new QueueWorkerResult(claimed, completed, retried, failed);
+        return new QueueWorkerResult(claimed, completed, retried, failed, released);
     }
 
-    private JobResult apply(FlowRecord job, QueueHandler handler) {
-        Object result;
+    private List<FlowRecord> claim(int limit) {
+        List<FlowRecord> jobs =
+                client.claimDue(
+                        ClaimDueOptions.builder(type, worker)
+                                .state(state)
+                                .payload(true)
+                                .limit(limit)
+                                .build());
+        if (jobs.size() > limit) {
+            throw new FerricStoreException("FLOW.CLAIM_DUE returned more jobs than requested");
+        }
+        return jobs;
+    }
+
+    private JobResult apply(HeldFlows.Held flow, QueueHandler handler) {
+        if (!flow.start()) {
+            return JobResult.HANDED_BACK;
+        }
         try {
-            result = handler.handle(job);
-        } catch (java.util.concurrent.CancellationException cancellation) {
+            Object result;
+            try {
+                result = handler.handle(flow.job());
+            } catch (Exception failure) {
+                return flow.finish() ? settleFailure(flow.job(), failure) : JobResult.HANDED_BACK;
+            }
+            return flow.finish() ? settle(flow.job(), result) : JobResult.HANDED_BACK;
+        } finally {
+            flow.leave();
+        }
+    }
+
+    private JobResult settleFailure(FlowRecord job, Exception failure) {
+        if (failure instanceof java.util.concurrent.CancellationException cancellation) {
             throw cancellation;
-        } catch (InterruptedException interrupted) {
+        }
+        if (failure instanceof InterruptedException) {
             Thread.currentThread().interrupt();
             throw new FerricStoreException(
-                    "queue handler was interrupted; no retry was written", interrupted);
-        } catch (Exception e) {
-            client.retry(
-                    RetryOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
-                            .partitionKey(job.partitionKey())
-                            .error(errorPayload(e))
-                            .build());
-            return JobResult.RETRIED;
+                    "queue handler was interrupted; no retry was written", failure);
         }
+        client.retry(
+                RetryOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
+                        .partitionKey(job.partitionKey())
+                        .error(errorPayload(failure))
+                        .build());
+        return JobResult.RETRIED;
+    }
+
+    private JobResult settle(FlowRecord job, Object result) {
         Outcome outcome = result instanceof Outcome typed ? typed : Outcomes.complete(result);
         if (outcome instanceof CompleteOutcome complete) {
             client.complete(
@@ -157,6 +186,14 @@ public final class QueueWorker {
                             .build());
             return JobResult.FAILED;
         }
+        if (outcome instanceof ReleaseOutcome release) {
+            ClaimedItem claim =
+                    new ClaimedItem(
+                            job.id(), job.leaseToken(), job.fencingToken(), job.partitionKey());
+            return FlowReleases.release(client, claim, release)
+                    ? JobResult.RELEASED
+                    : JobResult.HANDED_BACK;
+        }
         throw new FerricStoreException("Queue handlers cannot return transition outcomes");
     }
 
@@ -171,6 +208,9 @@ public final class QueueWorker {
     private enum JobResult {
         COMPLETED,
         RETRIED,
-        FAILED
+        FAILED,
+        RELEASED,
+        // The Flow is no longer this worker's; it is not counted.
+        HANDED_BACK
     }
 }

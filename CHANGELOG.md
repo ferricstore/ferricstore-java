@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Release claimed Flows (`ferricstore2` 0.2.11+): `FerricStoreClient.release` (`ReleaseOptions`) and
+  `releaseMany` (`ReleaseManyOptions`, `ReleaseManyResult`, `ReleaseItemFailure`) hand leased Flows
+  back with no attempt spent, with an optional `runAtMs` and a `reason` of up to 64 bytes. A queue or
+  workflow handler does the same by returning `Outcomes.release(reason)` (`ReleaseOutcome`).
+  `FlowPolicyOptions.maxReleases` limits how often, `FlowRecord.releases()` counts, and
+  `QueueWorkerResult` gains `released`; the previous constructors stay. `FlowCommand` gains RELEASE
+  and RELEASE_MANY (`0x0261`, `0x0262`). In a group, the commands need `CLUSTER.UPGRADE FINALIZE`
+  first.
+- `QueueWorkerSession.drain` and `WorkflowWorkerSession.drain` (`WorkerDrainResult`) close a session
+  and hand its Flows back: those not started at once, those still running when the timeout (25
+  seconds) is up, after their handlers are interrupted.
+
 ## 0.7.0 - 2026-12-12
 
 - `FerricStoreClient.completeAndClaim` / `completeAndClaimAsync` (`CompleteAndClaimOptions`,

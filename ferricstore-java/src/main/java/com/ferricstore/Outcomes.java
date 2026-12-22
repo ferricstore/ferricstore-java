@@ -21,6 +21,16 @@ public final class Outcomes {
         return new RetryOutcome(error, null, null);
     }
 
+    /** Hands the Flow back with no attempt spent. Needs {@code ferricstore2} 0.2.11 or newer. */
+    public static ReleaseOutcome release() {
+        return new ReleaseOutcome(null, null);
+    }
+
+    /** Hands the Flow back and keeps the reason, 1 to 64 bytes, in its history. */
+    public static ReleaseOutcome release(String reason) {
+        return new ReleaseOutcome(reason, null);
+    }
+
     public static FailOutcome fail(Object error) {
         return new FailOutcome(error, null, null);
     }

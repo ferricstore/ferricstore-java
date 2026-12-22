@@ -980,6 +980,14 @@ public final class FerricStoreClient implements AutoCloseable {
                 : response;
     }
 
+    /**
+     * Hands a claimed Flow back with no attempt spent. Needs {@code ferricstore2} 0.2.11 or newer.
+     * Repeating the same release is safe.
+     */
+    public void release(ReleaseOptions options) {
+        command(releaseCommand(options));
+    }
+
     public Object fail(FailOptions options) {
         Object response = command(failCommand(options));
         return options.returnRecord()
@@ -1060,6 +1068,26 @@ public final class FerricStoreClient implements AutoCloseable {
         append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
+        return cmd;
+    }
+
+    CompletableFuture<Object> releaseAsyncForWorker(ReleaseOptions options) {
+        return commandAsync(releaseCommand(options));
+    }
+
+    private static List<Object> releaseCommand(ReleaseOptions options) {
+        List<Object> cmd =
+                args(
+                        "FLOW.RELEASE",
+                        options.id(),
+                        options.leaseToken(),
+                        "FENCING",
+                        options.fencingToken(),
+                        "NOW",
+                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "PARTITION", options.partitionKey());
+        append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
+        append(cmd, "REASON", options.reason());
         return cmd;
     }
 
@@ -1157,6 +1185,26 @@ public final class FerricStoreClient implements AutoCloseable {
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
         appendClaimedItems(cmd, options.partitionKey(), options.items());
         return recordsOrResponse(command(cmd));
+    }
+
+    /**
+     * Hands claimed Flows back with no attempt spent. Needs {@code ferricstore2} 0.2.11 or newer.
+     * Unless the options are independent, the server takes all of them or none.
+     */
+    public ReleaseManyResult releaseMany(ReleaseManyOptions options) {
+        if (options.items().isEmpty()) {
+            return new ReleaseManyResult(0, List.of());
+        }
+        List<Object> cmd =
+                args(
+                        "FLOW.RELEASE_MANY",
+                        options.partitionKey() == null ? "MIXED" : options.partitionKey());
+        append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
+        append(cmd, "REASON", options.reason());
+        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        appendBool(cmd, "INDEPENDENT", options.independent());
+        appendClaimedItems(cmd, options.partitionKey(), options.items());
+        return FlowReleases.parse(command(cmd), options.items());
     }
 
     public Object failMany(FailManyOptions options) {
@@ -1415,6 +1463,7 @@ public final class FerricStoreClient implements AutoCloseable {
             append(cmd, "INDEXED_ATTRIBUTES", json(options.indexedAttributes()));
         }
         append(cmd, "INDEXED_STATE_META", options.indexedStateMeta());
+        append(cmd, "MAX_RELEASES", options.maxReleases());
         append(cmd, "RETENTION_TTL_MS", options.retentionTtlMs());
         if (options.state() == null) {
             appendRetryPolicy(cmd, options.retry());

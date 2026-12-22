@@ -2,12 +2,13 @@
 
 FerricFlow is centered on durable state-machine records.
 
-The Java SDK keeps that visible. A flow has a `type`, `id`, current `state`, payload/value refs, lease/fencing data, retry metadata, history, and terminal status. Workers claim a state, execute normal Java code, then explicitly write one of four outcomes:
+The Java SDK keeps that visible. A flow has a `type`, `id`, current `state`, payload/value refs, lease/fencing data, retry metadata, history, and terminal status. Workers claim a state, execute normal Java code, then explicitly write one of these outcomes:
 
 ```java
 return Outcomes.transition("charged");
 return Outcomes.complete(Map.of("ok", true));
 return Outcomes.retry(Map.of("reason", "rate limited"));
+return Outcomes.release("wrong model"); // no attempt spent
 return Outcomes.fail(Map.of("reason", "bad input"));
 ```
 
@@ -69,7 +70,7 @@ The SDK keeps the hot path thin:
   in-flight native or HTTP request;
 - reusable queue/workflow sessions that retain an SDK-owned executor across polls;
 - caller-supplied executors are borrowed and never closed by the SDK;
-- batch APIs such as `createMany`, `completeMany`, `transitionMany`, `retryMany`, `failMany`, and `cancelMany`;
+- batch APIs such as `createMany`, `completeMany`, `transitionMany`, `retryMany`, `releaseMany`, `failMany`, and `cancelMany`;
 - value refs let workers hydrate only the named values they need.
 
 The storage throughput story belongs mostly to FerricStore itself: FerricStore owns the storage path and FerricFlow state is stored inside FerricStore, not through a separate workflow database client from this SDK.
@@ -91,4 +92,4 @@ The published artifacts use `--release 17`. Java 17 platform threads are the def
 
 `runOnce` is the one-shot API for Lambda-style invocations. `openSession` is the persistent service API: it is synchronous, `AutoCloseable`, accepts only one active poll, and reuses execution resources. The application owns the poll cadence, stop signal, and service lifecycle. This keeps the core usable from plain Java, Spring, Jakarta, Micronaut, Quarkus, or another host without imposing Reactor or a hidden scheduler.
 
-Session close first drains the active poll. A bounded close cancels submitted tasks after its deadline but cannot force arbitrary Java handler code to stop. Durable correctness therefore remains with the server's lease token and fencing token: a handler that outlives its lease cannot validly complete work after another owner receives a newer fence.
+Session close first drains the active poll. A bounded close cancels submitted tasks after its deadline but cannot force arbitrary Java handler code to stop. Durable correctness therefore remains with the server's lease token and fencing token: a handler that outlives its lease cannot validly complete work after another owner receives a newer fence. `drain` closes a session too, but releases what the worker still holds, so another worker can claim it at once. A Flow is settled once: by its handler's outcome, or by the drain.
