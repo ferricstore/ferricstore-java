@@ -13,6 +13,15 @@
 - `QueueWorkerSession.drain` and `WorkflowWorkerSession.drain` (`WorkerDrainResult`) close a session
   and hand its Flows back: those not started at once, those still running when the timeout (25
   seconds) is up, after their handlers are interrupted.
+- Preferred partitions (`ferricstore2` 0.2.12+): `ClaimDueOptions.preferPartitions` names up to 16
+  partitions a claim takes Flows from first, best first, and `preferWindowMs` bounds how long another
+  Flow can be passed over for them; the previous constructors stay. `QueueWorker` and
+  `WorkflowWorker` take the same, with a `Supplier` where the preference changes. `completeAndClaim`
+  and `openPushSubscription` prefer too. On an older native server such a claim throws
+  `ClaimPreferenceUnsupportedException` before anything is sent.
+  `NegotiatedCapabilities.claimPreference()` tells whether the server can.
+- `QueueWorker.partitionKey` takes Flows of one partition, or of all with `ANY`. Until now a queue
+  worker took only Flows created without a partition.
 - **Fixed, and changes what you catch**: the typed exceptions are thrown now. No server refusal ever
   reached them: every one came as `NativeServerException` or `HttpCommandException`. Those with a
   type of their own (`FlowAlreadyExistsException`, `FlowNotFoundException`, `StaleLeaseException`,

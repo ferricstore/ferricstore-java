@@ -894,6 +894,19 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM, "flow_complete_and_claim_v1");
     }
 
+    /** Refuses a claim that prefers partitions on a server that cannot. */
+    void requireClaimPreference(ClaimDueOptions claim) {
+        if (!supportsPreferenceOf(claim)) {
+            throw new ClaimPreferenceUnsupportedException(
+                    "FerricStore server cannot prefer partitions; it needs ferricstore2 0.2.12 or"
+                            + " newer");
+        }
+    }
+
+    boolean supportsPreferenceOf(ClaimDueOptions claim) {
+        return claim.preferPartitions().isEmpty() || negotiatedCapabilities().claimPreference();
+    }
+
     boolean supportsPushDelivery() {
         return negotiatedCapabilities()
                 .supportsCompactCodec(NativeProtocol.OP_FLOW_PUSH_BATCH, "flow_push_batch_v1");
@@ -970,6 +983,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                     "FerricStore server does not advertise flow_push_batch_v1");
         }
         ClaimDueOptions claim = options.claim();
+        requireClaimPreference(claim);
         long leaseMs = claim.leaseMs() == 0 ? 30_000L : claim.leaseMs();
         byte[] claimBody =
                 NativeCompactFlowRequestCodec.encodeClaimDue(claim, leaseMs, options.maxBatch());

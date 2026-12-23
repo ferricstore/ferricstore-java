@@ -52,7 +52,10 @@ final class NativeHelloContract {
             }
         }
         return new NegotiatedCapabilities(
-                limit, codecsByOpcode, Boolean.TRUE.equals(hello.get("auth_required")));
+                limit,
+                codecsByOpcode,
+                Boolean.TRUE.equals(hello.get("auth_required")),
+                Boolean.TRUE.equals(capabilities.get("claim_preference")));
     }
 
     private static Map<String, Object> requiredNestedMap(Map<String, Object> parent, String field) {

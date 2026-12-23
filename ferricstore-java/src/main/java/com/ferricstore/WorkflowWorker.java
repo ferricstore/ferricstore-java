@@ -8,6 +8,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 public final class WorkflowWorker {
     private final FerricStoreClient client;
@@ -23,6 +24,7 @@ public final class WorkflowWorker {
     private final long leaseMs;
     private final Boolean reclaimExpired;
     private final String partitionKey;
+    private final ClaimPreference preference;
 
     WorkflowWorker(
             FerricStoreClient client,
@@ -44,7 +46,8 @@ public final class WorkflowWorker {
                 null,
                 30_000,
                 null,
-                null);
+                null,
+                ClaimPreference.NONE);
     }
 
     private WorkflowWorker(
@@ -60,7 +63,8 @@ public final class WorkflowWorker {
             ExecutorService executor,
             long leaseMs,
             Boolean reclaimExpired,
-            String partitionKey) {
+            String partitionKey,
+            ClaimPreference preference) {
         this.client = client;
         this.type = type;
         this.worker = worker;
@@ -74,6 +78,7 @@ public final class WorkflowWorker {
         this.leaseMs = leaseMs;
         this.reclaimExpired = reclaimExpired;
         this.partitionKey = partitionKey;
+        this.preference = preference;
     }
 
     public WorkflowWorker batchSize(int batchSize) {
@@ -91,7 +96,8 @@ public final class WorkflowWorker {
                 executor,
                 leaseMs,
                 reclaimExpired,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     public WorkflowWorker concurrency(int concurrency) {
@@ -109,7 +115,8 @@ public final class WorkflowWorker {
                 executor,
                 leaseMs,
                 reclaimExpired,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     public WorkflowWorker virtualThreads() {
@@ -126,7 +133,8 @@ public final class WorkflowWorker {
                 null,
                 leaseMs,
                 reclaimExpired,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     public WorkflowWorker executor(ExecutorService executor) {
@@ -146,7 +154,8 @@ public final class WorkflowWorker {
                 executor,
                 leaseMs,
                 reclaimExpired,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     /** Sets the lease duration used for claims made by this worker. */
@@ -165,7 +174,8 @@ public final class WorkflowWorker {
                 executor,
                 value,
                 reclaimExpired,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     /** Controls whether this worker may take over expired claims. */
@@ -183,7 +193,8 @@ public final class WorkflowWorker {
                 executor,
                 leaseMs,
                 value,
-                partitionKey);
+                partitionKey,
+                preference);
     }
 
     /** Restricts this worker to one workflow partition. */
@@ -202,7 +213,51 @@ public final class WorkflowWorker {
                 executor,
                 leaseMs,
                 reclaimExpired,
-                value);
+                value,
+                preference);
+    }
+
+    /**
+     * Takes Flows from these partitions first, best first; the others follow once those have none
+     * due ({@code ferricstore2} 0.2.12+). At most 16, each one the worker claims from: use {@link
+     * #partitionKey(String)} with {@code ANY}.
+     */
+    public WorkflowWorker preferPartitions(List<String> partitions) {
+        return prefer(ClaimPreference.of(partitions, preference.windowMs()));
+    }
+
+    /**
+     * Like {@link #preferPartitions(List)}, for a worker whose preference changes: {@code
+     * partitions} is asked before each claim. Null or empty prefers nothing in that claim.
+     */
+    public WorkflowWorker preferPartitions(Supplier<List<String>> partitions) {
+        return prefer(new ClaimPreference(partitions, preference.windowMs()));
+    }
+
+    /**
+     * Bounds the preference: no Flow is passed over for a preferred one that fell due this many
+     * milliseconds or more after it. The server's default is 60,000.
+     */
+    public WorkflowWorker preferWindowMs(long value) {
+        return prefer(new ClaimPreference(preference.partitions(), value));
+    }
+
+    private WorkflowWorker prefer(ClaimPreference next) {
+        return new WorkflowWorker(
+                client,
+                type,
+                worker,
+                states,
+                handlers,
+                asyncHandlers,
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                leaseMs,
+                reclaimExpired,
+                partitionKey,
+                next);
     }
 
     public int runOnce() {
@@ -299,7 +354,7 @@ public final class WorkflowWorker {
         if (reclaimExpired != null) {
             claim.reclaimExpired(reclaimExpired);
         }
-        return claim.build();
+        return preference.addTo(claim).build();
     }
 
     private CompletableFuture<Integer> runStatesAsync(
@@ -330,8 +385,14 @@ public final class WorkflowWorker {
             return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
         }
         int claimLimit = Math.min(concurrency, batchSize - handledForState);
+        CompletableFuture<List<FlowRecord>> claimed;
+        try {
+            claimed = client.claimDueAsyncForWorker(claimOptions(state, claimLimit));
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
         return AsyncFutures.compose(
-                client.claimDueAsyncForWorker(claimOptions(state, claimLimit)),
+                claimed,
                 jobs ->
                         continueStateBatchAsync(
                                 jobs,

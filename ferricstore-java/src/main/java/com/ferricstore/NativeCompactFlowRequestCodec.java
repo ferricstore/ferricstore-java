@@ -17,6 +17,9 @@ final class NativeCompactFlowRequestCodec {
     static final int TAG_PUSH_CREDIT = 0xA2;
     static final int TAG_PUSH_UNSUBSCRIBE = 0xA3;
 
+    /** Set in the partition mode of a claim that ends with its preference. */
+    static final int CLAIM_PREFERENCE = 0x80;
+
     static final long DEFAULT_RECLAIM_RATIO = 25L;
 
     private NativeCompactFlowRequestCodec() {}
@@ -128,28 +131,9 @@ final class NativeCompactFlowRequestCodec {
                         + Long.BYTES * 3L
                         + 1L
                         + Long.BYTES * 2L
-                        + 1L
                         + 1L;
-        int partitionMode;
-        Object singlePartition = null;
-        Object[] manyPartitions = null;
-        if (options.partitionKey() != null) {
-            partitionMode = 1;
-            singlePartition = requireBinary(options.partitionKey());
-            size = add(size, binarySize(singlePartition));
-        } else if (!options.partitionKeys().isEmpty()) {
-            partitionMode = 2;
-            manyPartitions = new Object[options.partitionKeys().size()];
-            size = add(size, Integer.BYTES);
-            for (int index = 0; index < manyPartitions.length; index++) {
-                manyPartitions[index] = requireBinary(options.partitionKeys().get(index));
-                size = add(size, binarySize(manyPartitions[index]));
-            }
-        } else {
-            partitionMode = 0;
-        }
 
-        byte[] out = allocate(size);
+        byte[] out = allocate(add(size, partitionsSize(options)));
         int offset = 0;
         out[offset++] = (byte) TAG_CLAIM_DUE;
         offset = writeBinary(out, offset, typeVal);
@@ -162,16 +146,58 @@ final class NativeCompactFlowRequestCodec {
         offset = writeLong(out, offset, reclaimRatio);
         offset = writeLong(out, offset, priority);
         out[offset++] = (byte) layout.wireCode();
-        out[offset++] = (byte) partitionMode;
-        if (partitionMode == 1) {
-            writeBinary(out, offset, singlePartition);
-        } else if (partitionMode == 2) {
-            offset = writeInt(out, offset, manyPartitions.length);
-            for (Object partition : manyPartitions) {
-                offset = writeBinary(out, offset, partition);
-            }
-        }
+        writePartitions(out, offset, options);
         return out;
+    }
+
+    /** Bytes of a claim's partition mode, the partitions it takes from and those it prefers. */
+    private static long partitionsSize(ClaimDueOptions options) {
+        long size = 1L;
+        if (options.partitionKey() != null) {
+            size = add(size, binarySize(requireBinary(options.partitionKey())));
+        } else if (!options.partitionKeys().isEmpty()) {
+            size = add(size, listSize(options.partitionKeys()));
+        }
+        if (!options.preferPartitions().isEmpty()) {
+            size = add(size, Long.BYTES + listSize(options.preferPartitions()));
+        }
+        return size;
+    }
+
+    private static void writePartitions(byte[] out, int start, ClaimDueOptions options) {
+        List<String> preferred = options.preferPartitions();
+        int preference = preferred.isEmpty() ? 0 : CLAIM_PREFERENCE;
+        int offset = start + 1;
+        if (options.partitionKey() != null) {
+            out[start] = (byte) (preference | 1);
+            offset = writeBinary(out, offset, options.partitionKey());
+        } else if (!options.partitionKeys().isEmpty()) {
+            out[start] = (byte) (preference | 2);
+            offset = writeList(out, offset, options.partitionKeys());
+        } else {
+            out[start] = (byte) preference;
+        }
+        if (!preferred.isEmpty()) {
+            Long windowMs = options.preferWindowMs();
+            offset = writeLong(out, offset, windowMs == null ? -1L : windowMs);
+            writeList(out, offset, preferred);
+        }
+    }
+
+    private static long listSize(List<String> values) {
+        long size = Integer.BYTES;
+        for (String value : values) {
+            size = add(size, binarySize(requireBinary(value)));
+        }
+        return size;
+    }
+
+    private static int writeList(byte[] out, int start, List<String> values) {
+        int offset = writeInt(out, start, values.size());
+        for (String value : values) {
+            offset = writeBinary(out, offset, value);
+        }
+        return offset;
     }
 
     static byte[] encodeCompleteManyCompact(CompleteManyOptions options, long effectiveNowMs) {

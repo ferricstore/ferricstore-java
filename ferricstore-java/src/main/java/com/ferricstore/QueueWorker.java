@@ -4,6 +4,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Supplier;
 
 public final class QueueWorker {
     private final FerricStoreClient client;
@@ -14,9 +15,21 @@ public final class QueueWorker {
     private final int concurrency;
     private final boolean virtualThreads;
     private final ExecutorService executor;
+    private final String partitionKey;
+    private final ClaimPreference preference;
 
     QueueWorker(FerricStoreClient client, String type, String state, String worker) {
-        this(client, type, state, worker, WorkerExecutors.DEFAULT_BATCH_SIZE, 1, false, null);
+        this(
+                client,
+                type,
+                state,
+                worker,
+                WorkerExecutors.DEFAULT_BATCH_SIZE,
+                1,
+                false,
+                null,
+                null,
+                ClaimPreference.NONE);
     }
 
     private QueueWorker(
@@ -27,7 +40,9 @@ public final class QueueWorker {
             int batchSize,
             int concurrency,
             boolean virtualThreads,
-            ExecutorService executor) {
+            ExecutorService executor,
+            String partitionKey,
+            ClaimPreference preference) {
         this.client = client;
         this.type = type;
         this.state = state;
@@ -36,22 +51,52 @@ public final class QueueWorker {
         this.concurrency = concurrency;
         this.virtualThreads = virtualThreads;
         this.executor = executor;
+        this.partitionKey = partitionKey;
+        this.preference = preference;
     }
 
     public QueueWorker batchSize(int batchSize) {
         WorkerExecutors.requirePositive("batchSize", batchSize);
         return new QueueWorker(
-                client, type, state, worker, batchSize, concurrency, virtualThreads, executor);
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                partitionKey,
+                preference);
     }
 
     public QueueWorker concurrency(int concurrency) {
         WorkerExecutors.requirePositive("concurrency", concurrency);
         return new QueueWorker(
-                client, type, state, worker, batchSize, concurrency, virtualThreads, executor);
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                partitionKey,
+                preference);
     }
 
     public QueueWorker virtualThreads() {
-        return new QueueWorker(client, type, state, worker, batchSize, concurrency, true, null);
+        return new QueueWorker(
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                true,
+                null,
+                partitionKey,
+                preference);
     }
 
     public QueueWorker executor(ExecutorService executor) {
@@ -59,7 +104,71 @@ public final class QueueWorker {
             throw new IllegalArgumentException("executor cannot be null");
         }
         return new QueueWorker(
-                client, type, state, worker, batchSize, concurrency, false, executor);
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                false,
+                executor,
+                partitionKey,
+                preference);
+    }
+
+    /** Takes Flows only from this partition; {@code ANY} takes them from every partition. */
+    public QueueWorker partitionKey(String value) {
+        FlowValidation.requireText(value, "partitionKey");
+        return new QueueWorker(
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                value,
+                preference);
+    }
+
+    /**
+     * Takes Flows from these partitions first, best first; the others follow once those have none
+     * due ({@code ferricstore2} 0.2.12+). At most 16, each one the worker claims from: use {@link
+     * #partitionKey(String)} with {@code ANY}.
+     */
+    public QueueWorker preferPartitions(List<String> partitions) {
+        return prefer(ClaimPreference.of(partitions, preference.windowMs()));
+    }
+
+    /**
+     * Like {@link #preferPartitions(List)}, for a worker whose preference changes: {@code
+     * partitions} is asked before each claim. Null or empty prefers nothing in that claim.
+     */
+    public QueueWorker preferPartitions(Supplier<List<String>> partitions) {
+        return prefer(new ClaimPreference(partitions, preference.windowMs()));
+    }
+
+    /**
+     * Bounds the preference: no Flow is passed over for a preferred one that fell due this many
+     * milliseconds or more after it. The server's default is 60,000.
+     */
+    public QueueWorker preferWindowMs(long value) {
+        return prefer(new ClaimPreference(preference.partitions(), value));
+    }
+
+    private QueueWorker prefer(ClaimPreference next) {
+        return new QueueWorker(
+                client,
+                type,
+                state,
+                worker,
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                partitionKey,
+                next);
     }
 
     public QueueWorkerResult runOnce(QueueHandler handler) {
@@ -112,10 +221,13 @@ public final class QueueWorker {
     private List<FlowRecord> claim(int limit) {
         List<FlowRecord> jobs =
                 client.claimDue(
-                        ClaimDueOptions.builder(type, worker)
-                                .state(state)
-                                .payload(true)
-                                .limit(limit)
+                        preference
+                                .addTo(
+                                        ClaimDueOptions.builder(type, worker)
+                                                .state(state)
+                                                .partitionKey(partitionKey)
+                                                .payload(true)
+                                                .limit(limit))
                                 .build());
         if (jobs.size() > limit) {
             throw new FerricStoreException("FLOW.CLAIM_DUE returned more jobs than requested");

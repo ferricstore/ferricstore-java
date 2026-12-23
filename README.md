@@ -169,6 +169,26 @@ try (QueueWorkerSession session = worker.openSession(job -> sendEmail(job))) {
 
 A session permits one active `runOnce` call, reuses its executor across calls, and drains an active batch for up to 30 seconds on `close()`. Use `close(Duration)` for an explicit bound. Timeout cancellation and Java interruption are best effort; FerricStore lease and fencing tokens remain the authority that rejects stale completion after ownership changes. The SDK does not create a background scheduler, Reactor runtime, or global thread pool.
 
+### Preferring partitions
+
+A worker that is quicker with some work than with other, such as a GPU worker with a model loaded, can take that work first (`ferricstore2` 0.2.12 or newer):
+
+```java
+QueueWorker worker = queue.worker("gpu-worker-1")
+    .partitionKey("ANY")
+    .preferPartitions(() -> loadedModels()) // "model:llama", ...
+    .preferWindowMs(60_000);
+```
+
+`preferPartitions` takes a list, best first, or a `Supplier` the worker asks before each claim. A claim that is already waiting on the server keeps the list it was sent with.
+
+- When the preferred partitions have no due Flow, the claim takes the oldest of the others.
+- A preference orders Flows of one priority; a higher priority still goes first.
+- No Flow is passed over for one that fell due `preferWindowMs` or more after it. The server's default is 60,000.
+- A claim prefers at most 16 partitions, and only ones it takes from: use `partitionKey("ANY")`, or list them in `ClaimDueOptions.partitionKeys`. The server refuses others. An empty list prefers nothing.
+
+Queue and workflow workers take both options, and so does `ClaimDueOptions` for `claimDue`, `claimJobs`, `reclaim`, `completeAndClaim` and `openPushSubscription`. An older server gets no claim that prefers: over the native protocol the client throws `ClaimPreferenceUnsupportedException`, and over HTTP the server refuses it.
+
 ### Shutting down
 
 `close()` leaves the Flows it cancels to their leases, which must run out first. With `ferricstore2` 0.2.11 or newer, `drain` hands them back instead, with no attempt spent. Call it from another thread, such as a shutdown hook:

@@ -860,6 +860,7 @@ public final class FerricStoreClient implements AutoCloseable {
         ClaimDueOptions jobOptions = jobOnly(options);
         if (executor instanceof NativeExecutor nativeExecutor
                 && NativeCompactFlowRequestCodec.isCompactClaimEligible(jobOptions)) {
+            nativeExecutor.requireClaimPreference(jobOptions);
             long leaseMs = jobOptions.leaseMs() == 0 ? 30_000L : jobOptions.leaseMs();
             int limit = jobOptions.limit() == 0 ? 1 : jobOptions.limit();
             return nativeExecutor.claimJobsCompact(jobOptions, leaseMs, limit);
@@ -897,6 +898,7 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         if (executor instanceof NativeExecutor nativeExecutor
                 && nativeExecutor.supportsCompleteAndClaim()
+                && nativeExecutor.supportsPreferenceOf(claim)
                 && isCompleteManyCompactEligible(complete)
                 && NativeCompactFlowRequestCodec.isCompactClaimEligible(claim)) {
             long effectiveNowMs =
@@ -1749,6 +1751,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     private List<Object> claimCommand(String command, ClaimDueOptions options) {
         rejectUnsupportedValueMaxBytes(options);
+        rejectUnsupportedPreference(options);
         if (options.state() != null && !options.states().isEmpty()) {
             throw new IllegalArgumentException("state and states are mutually exclusive");
         }
@@ -1792,11 +1795,13 @@ public final class FerricStoreClient implements AutoCloseable {
         appendBool(cmd, "RECLAIM_EXPIRED", options.reclaimExpired());
         append(cmd, "RECLAIM_RATIO", options.reclaimRatio());
         FlowForks.appendForkLane(cmd, options);
+        ClaimPreference.append(cmd, options);
         return cmd;
     }
 
     private List<Object> reclaimCommand(ClaimDueOptions options) {
         rejectUnsupportedValueMaxBytes(options);
+        rejectUnsupportedPreference(options);
         if (!options.states().isEmpty()) {
             throw new IllegalArgumentException("FLOW.RECLAIM does not support states");
         }
@@ -1838,7 +1843,14 @@ public final class FerricStoreClient implements AutoCloseable {
         } else {
             append(cmd, "RETURN", "RECORDS");
         }
+        ClaimPreference.append(cmd, options);
         return cmd;
+    }
+
+    private void rejectUnsupportedPreference(ClaimDueOptions options) {
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            nativeExecutor.requireClaimPreference(options);
+        }
     }
 
     private static void rejectUnsupportedValueMaxBytes(ClaimDueOptions options) {
@@ -2175,6 +2187,11 @@ public final class FerricStoreClient implements AutoCloseable {
 
     private CompletableFuture<List<ClaimedItem>> claimJobsAsync(ClaimDueOptions options) {
         ClaimDueOptions jobOptions = jobOnly(options);
+        try {
+            rejectUnsupportedPreference(jobOptions);
+        } catch (ClaimPreferenceUnsupportedException refusal) {
+            return AsyncFutures.failed(refusal);
+        }
         if (executor instanceof NativeExecutor nativeExecutor
                 && NativeCompactFlowRequestCodec.isCompactClaimEligible(jobOptions)) {
             long leaseMs = jobOptions.leaseMs() == 0 ? 30_000L : jobOptions.leaseMs();
@@ -2256,7 +2273,9 @@ public final class FerricStoreClient implements AutoCloseable {
                 options.includeState(),
                 options.includeAttributes(),
                 options.forkGroup(),
-                options.forkArm());
+                options.forkArm(),
+                options.preferPartitions(),
+                options.preferWindowMs());
     }
 
     private static String compactReturnMode(ClaimDueOptions options, boolean includeStateAllowed) {
