@@ -171,8 +171,8 @@ final class NativeBlockingPipelineTest {
         }
 
         private void serve(Socket socket) throws IOException {
-            try (socket) {
-                DataInputStream input = new DataInputStream(socket.getInputStream());
+            try (socket;
+                    DataInputStream input = new DataInputStream(socket.getInputStream())) {
                 boolean open = true;
                 while (open) {
                     open = answerNext(input, socket.getOutputStream());
