@@ -1261,6 +1261,70 @@ final class HttpExecutorTest {
         assertArrayEquals(new byte[] {0, (byte) 0xff}, decodeBytes(second.get("payload")));
     }
 
+    /**
+     * FerricStore 0.12.x answers a batch create with HTTP 500 when an item is refused and the reply
+     * is MessagePack, so a create on its own must not be sent as a batch.
+     */
+    @Test
+    void sendsOneFlowCreateAsItselfSoItsRefusalKeepsItsType() throws IOException {
+        sendsOneFlowCreateAsItself(false);
+        sendsOneFlowCreateAsItself(true);
+    }
+
+    private static void sendsOneFlowCreateAsItself(boolean compact) throws IOException {
+        AtomicReference<Object> sent = new AtomicReference<>();
+        Map<String, Object> refused =
+                Map.of(
+                        "encoding",
+                        compact ? HttpMessagePackCodec.ENCODING : "ferricstore-json-v1",
+                        "results",
+                        List.of(
+                                Map.of(
+                                        "status",
+                                        "error",
+                                        "error",
+                                        Map.of(
+                                                "code",
+                                                "error",
+                                                "message",
+                                                "ERR flow already exists"))));
+        try (TestServer server =
+                        server(
+                                exchange -> {
+                                    byte[] body = exchange.getRequestBody().readAllBytes();
+                                    Map<String, Object> request =
+                                            Resp.map(
+                                                    compact
+                                                            ? HttpMessagePackCodec.decode(body)
+                                                            : JSON.readValue(body, Map.class));
+                                    sent.set(((List<?>) request.get("commands")).get(0));
+                                    byte[] response =
+                                            compact
+                                                    ? HttpMessagePackCodec.encode(
+                                                            output ->
+                                                                    HttpMessagePackCodec.writeValue(
+                                                                            output, refused))
+                                                    : JSON.writeValueAsBytes(refused);
+                                    exchange.getResponseHeaders()
+                                            .set(
+                                                    "Content-Type",
+                                                    compact
+                                                            ? HttpMessagePackCodec.CONTENT_TYPE
+                                                            : "application/json");
+                                    exchange.sendResponseHeaders(200, response.length);
+                                    exchange.getResponseBody().write(response);
+                                    exchange.close();
+                                });
+                HttpExecutor executor =
+                        HttpExecutor.connect(
+                                server.url(),
+                                HttpTransportOptions.builder().compact(compact).build())) {
+            List<Object> create = flowCreate("id-a", null);
+            assertThrows(FlowAlreadyExistsException.class, () -> executor.execute(create));
+        }
+        assertEquals("FLOW.CREATE", Resp.map(sent.get()).get("command"), "compact=" + compact);
+    }
+
     @Test
     void keepsIncompatibleFlowCreatesAsOrdinaryHttpPipelineCommands() throws Exception {
         AtomicReference<Map<String, Object>> request = new AtomicReference<>();
