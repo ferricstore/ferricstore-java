@@ -14,10 +14,19 @@ final class NativeResponseCodec {
         return new Response(status, NativeValueCodec.decode(body, 2));
     }
 
+    /** The value of a successful response; a refusal is thrown as the type of what it refused. */
     static Object requireOk(Response response) {
-        if (response.status() != NativeProtocol.STATUS_OK) {
-            throw new NativeServerException(response.status(), response.value());
+        NativeServerException refusal = refusal(response);
+        if (refusal != null) {
+            throw FerricStoreErrors.map(refusal);
         }
         return response.value();
+    }
+
+    /** The server's refusal as it answered it; {@code null} for a successful response. */
+    static NativeServerException refusal(Response response) {
+        return response.status() == NativeProtocol.STATUS_OK
+                ? null
+                : new NativeServerException(response.status(), response.value());
     }
 }

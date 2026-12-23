@@ -698,15 +698,16 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         throw commandError(message, code, detail, result);
     }
 
-    private HttpCommandException commandError(
+    private FerricStoreException commandError(
             String message, String code, Map<String, Object> detail, Map<String, Object> raw) {
-        return new HttpCommandException(
-                message,
-                code,
-                booleanValue(detail.get("retryable")),
-                booleanValue(detail.get("safe_to_retry")),
-                nonNegativeLong(detail.get("retry_after_ms")),
-                raw);
+        return FerricStoreErrors.map(
+                new HttpCommandException(
+                        message,
+                        code,
+                        booleanValue(detail.get("retryable")),
+                        booleanValue(detail.get("safe_to_retry")),
+                        nonNegativeLong(detail.get("retry_after_ms")),
+                        raw));
     }
 
     private Duration effectiveRequestTimeout(List<List<Object>> commands) {

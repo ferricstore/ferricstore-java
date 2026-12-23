@@ -292,8 +292,10 @@ final class DurableSteps {
                         "NOW",
                         now(options));
         append(command, "PARTITION", job.partitionKey());
+        CompletableFuture<Object> renewed = executeAsync(command);
+        renewed.whenComplete((response, failure) -> noteLostClaim(job, failure));
         return AsyncFutures.map(
-                executeAsync(command),
+                renewed,
                 response -> {
                     FlowRecord current = Resp.optionalRecord(response, codec);
                     validatePreflight(job, current);
@@ -330,13 +332,13 @@ final class DurableSteps {
         try {
             request = executor.executeAsync(command);
         } catch (RuntimeException failure) {
-            completeCommitFailure(result, failure);
+            completeCommitFailure(job, result, failure);
             return result;
         }
         request.whenComplete(
                 (response, failure) -> {
                     if (failure != null) {
-                        completeCommitFailure(result, AsyncFutures.unwrap(failure));
+                        completeCommitFailure(job, result, failure);
                         return;
                     }
                     try {
@@ -537,8 +539,10 @@ final class DurableSteps {
                 refreshed.attributes().isEmpty() ? fallback.attributes() : refreshed.attributes());
     }
 
-    private static void completeCommitFailure(CompletableFuture<?> result, Throwable failure) {
+    private static void completeCommitFailure(
+            ClaimedItem job, CompletableFuture<?> result, Throwable failure) {
         Throwable unwrapped = AsyncFutures.unwrap(failure);
+        noteLostClaim(job, unwrapped);
         if (definitelyRejected(unwrapped)) {
             result.completeExceptionally(unwrapped);
         } else {
@@ -551,9 +555,24 @@ final class DurableSteps {
             RequestDelivery delivery = deliveryFailure.delivery();
             return delivery == RequestDelivery.NOT_SENT || delivery == RequestDelivery.REJECTED;
         }
+        return claimLost(failure);
+    }
+
+    private static boolean claimLost(Throwable failure) {
         return failure instanceof StaleLeaseException
                 || failure instanceof FlowWrongStateException
                 || failure instanceof FlowNotFoundException;
+    }
+
+    /** Tells a worker that the refusal is of its own claim, not of a Flow its handler asked for. */
+    private static void noteLostClaim(ClaimedItem job, Throwable failure) {
+        if (failure == null) {
+            return;
+        }
+        Throwable unwrapped = AsyncFutures.unwrap(failure);
+        if (claimLost(unwrapped) && unwrapped instanceof FerricStoreException refusal) {
+            refusal.loses(job.id());
+        }
     }
 
     private static DurableMutationOutcomeUnknownException unknown(

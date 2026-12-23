@@ -37,6 +37,85 @@ final class FerricStoreIntegrationTest {
                     FlowCommand.RELEASE_MANY);
 
     @Test
+    void refusalsAreThrownAsTheirOwnTypes() {
+        assumeIntegration();
+
+        try (FerricStoreClient client = connectJson()) {
+            String testId = suffix();
+            String type = "java-sdk-errors-" + testId;
+            String id = "java-sdk:errors:" + testId;
+            client.create(CreateOptions.builder(id, type).state("queued").build());
+
+            assertThrows(
+                    FlowAlreadyExistsException.class,
+                    () -> client.create(CreateOptions.builder(id, type).state("queued").build()));
+            FlowRecord claimed =
+                    client.claimDue(
+                                    ClaimDueOptions.builder(type, "worker-a")
+                                            .state("queued")
+                                            .limit(1)
+                                            .build())
+                            .get(0);
+            assertThrows(
+                    StaleLeaseException.class,
+                    () ->
+                            client.complete(
+                                    CompleteOptions.builder(
+                                                    id, "not-the-lease", claimed.fencingToken())
+                                            .partitionKey(claimed.partitionKey())
+                                            .build()));
+            assertThrows(
+                    FlowNotFoundException.class,
+                    () ->
+                            client.complete(
+                                    CompleteOptions.builder(
+                                                    id + ":missing",
+                                                    claimed.leaseToken(),
+                                                    claimed.fencingToken())
+                                            .partitionKey(claimed.partitionKey())
+                                            .build()));
+            java.util.concurrent.CompletionException later =
+                    assertThrows(
+                            java.util.concurrent.CompletionException.class,
+                            () ->
+                                    client.stepAsync(
+                                                    new ClaimedItem(
+                                                            id,
+                                                            "not-the-lease",
+                                                            claimed.fencingToken(),
+                                                            claimed.partitionKey(),
+                                                            claimed.type(),
+                                                            claimed.state(),
+                                                            claimed.runState(),
+                                                            null,
+                                                            Map.of()),
+                                                    "step",
+                                                    () ->
+                                                            java.util.concurrent.CompletableFuture
+                                                                    .completedFuture("unreachable"),
+                                                    "next")
+                                            .join());
+            assertInstanceOf(StaleLeaseException.class, later.getCause());
+        }
+    }
+
+    @Test
+    void lockRefusalsAreThrownAsTheirOwnTypes() {
+        assumeIntegration();
+
+        try (FerricStoreClient client = connectJson()) {
+            String key = "java-sdk:errors:lock:" + suffix();
+            assertTrue(client.lock(key, "owner-a", 30_000));
+            assertThrows(LockHeldException.class, () -> client.lock(key, "owner-b", 30_000));
+            assertThrows(LockNotOwnedException.class, () -> client.unlock(key, "owner-b"));
+            assertThrows(
+                    LockNotOwnedException.class,
+                    () -> client.extendLock(key + ":missing", "owner-a", 30_000));
+            client.unlock(key, "owner-a");
+        }
+    }
+
+    @Test
     void homogeneousFlowCreatePipelinePreservesAbsentAndBinaryPayloads() {
         assumeIntegration();
 

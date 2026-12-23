@@ -87,9 +87,18 @@ public final class NativeServerException extends FerricStoreException
         };
     }
 
-    private static String message(int status, Object raw) {
+    /** What the server said, without the status this exception's message starts with. */
+    String serverMessage() {
+        return said(raw);
+    }
+
+    private static String said(Object raw) {
         Object detail = fields(raw).get("message");
-        String text = text(detail == null ? raw : detail);
+        return text(detail == null ? raw : detail);
+    }
+
+    private static String message(int status, Object raw) {
+        String text = said(raw);
         return "FerricStore native " + statusName(status) + (text.isEmpty() ? "" : ": " + text);
     }
 

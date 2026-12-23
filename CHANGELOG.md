@@ -13,6 +13,17 @@
 - `QueueWorkerSession.drain` and `WorkflowWorkerSession.drain` (`WorkerDrainResult`) close a session
   and hand its Flows back: those not started at once, those still running when the timeout (25
   seconds) is up, after their handlers are interrupted.
+- **Fixed, and changes what you catch**: the typed exceptions are thrown now. No server refusal ever
+  reached them: every one came as `NativeServerException` or `HttpCommandException`. Those with a
+  type of their own (`FlowAlreadyExistsException`, `FlowNotFoundException`, `StaleLeaseException`,
+  `FlowWrongStateException`, `LockHeldException`, `LockNotOwnedException`, `OverloadedException`,
+  `InvalidCommandException`) are thrown as it, with the old exception as `getCause()`. Code that
+  catches `NativeServerException` or `HttpCommandException` for one of these has to catch the type,
+  or `FerricStoreException`. Other refusals are thrown as before. `OverloadedException` gains
+  `retryAfterMs()` and `delivery()`.
+- A durable step refused for a lost claim fails with that type instead of
+  `DurableMutationOutcomeUnknownException`. A workflow handler that gets such an error about another
+  Flow still has its own Flow retried.
 
 ## 0.7.0 - 2026-12-12
 

@@ -1060,6 +1060,71 @@ final class WorkflowDurableStepTest {
     }
 
     @Test
+    @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
+    void anotherFlowsRefusalStillWritesARetryForTheHandlersOwnFlow() {
+        for (RuntimeException refusal :
+                List.of(
+                        new FlowNotFoundException("missing", null),
+                        new FlowWrongStateException("wrong state", null),
+                        new StaleLeaseException("stale", null))) {
+            Object own = record("charge", "lease-1", 7L, Map.of());
+
+            // Asked by the handler itself.
+            WorkerExecutor direct = new WorkerExecutor(List.of(own), refusal, "OK", List.of());
+            workerFor(direct, context -> context.client().command("FLOW.SIGNAL", "flow-2", "go"))
+                    .runOnce();
+            assertEquals(
+                    List.of("FLOW.CLAIM_DUE", "FLOW.SIGNAL", "FLOW.RETRY", "FLOW.CLAIM_DUE"),
+                    direct.commandNames());
+
+            // Asked inside a step's closure, after the claim was renewed.
+            WorkerExecutor inside = new WorkerExecutor(List.of(own), own, refusal, "OK", List.of());
+            workerFor(
+                            inside,
+                            context ->
+                                    context.step(
+                                            "signal:v1",
+                                            () ->
+                                                    context.client()
+                                                            .command("FLOW.SIGNAL", "flow-2", "go"),
+                                            "schedule_warning"))
+                    .runOnce();
+            assertEquals(
+                    List.of(
+                            "FLOW.CLAIM_DUE",
+                            "FLOW.EXTEND_LEASE",
+                            "FLOW.SIGNAL",
+                            "FLOW.RETRY",
+                            "FLOW.CLAIM_DUE"),
+                    inside.commandNames());
+
+            // On an executor.
+            WorkerExecutor later = new WorkerExecutor(List.of(own), refusal, "OK", List.of());
+            workerFor(later, context -> context.client().command("FLOW.SIGNAL", "flow-2", "go"))
+                    .runOnceAsync(CompletableFuture.delayedExecutor(0, TimeUnit.MILLISECONDS))
+                    .join();
+            assertEquals(
+                    List.of("FLOW.CLAIM_DUE", "FLOW.SIGNAL", "FLOW.RETRY", "FLOW.CLAIM_DUE"),
+                    later.commandNames());
+        }
+    }
+
+    private static WorkflowWorker workerFor(
+            WorkerExecutor commands, java.util.function.Consumer<WorkflowContext> work) {
+        return new Workflow(
+                        FerricStoreClient.fromExecutor(commands, new StringCodec()),
+                        "order",
+                        "charge")
+                .state(
+                        "charge",
+                        context -> {
+                            work.accept(context);
+                            return Outcomes.complete("unreachable");
+                        })
+                .worker("worker-a", List.of("charge"));
+    }
+
+    @Test
     void contextCustomDecoderHasSymmetricSyncAndAsyncTimingOverloads() {
         WorkerExecutor commands =
                 new WorkerExecutor(

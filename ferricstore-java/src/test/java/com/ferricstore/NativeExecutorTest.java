@@ -2426,6 +2426,85 @@ final class NativeExecutorTest {
     }
 
     @Test
+    void throwsTypedErrorsFromSingleAsynchronousAndPipelinedCommands() throws Exception {
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        Map<String, Object> stale = Map.of("code", "error", "message", "ERR stale flow lease");
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket socket = server.accept()) {
+                                    NativeFrame hello = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            hello(false, 4096));
+                                    for (int count = 0; count < 2; count++) {
+                                        NativeFrame request = readRequest(socket);
+                                        writeResponse(
+                                                socket,
+                                                request.identity(),
+                                                0,
+                                                NativeProtocol.STATUS_ERROR,
+                                                stale);
+                                    }
+                                    NativeFrame pipeline = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            pipeline.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            List.of(List.of("ok", "OK"), List.of("error", stale)));
+                                    NativeFrame busy = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            busy.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_BUSY,
+                                            Map.of(
+                                                    "message",
+                                                    "shard queue is full",
+                                                    "retryable",
+                                                    false,
+                                                    "retry_after_ms",
+                                                    100L));
+                                }
+                                return null;
+                            });
+
+            try (NativeExecutor executor =
+                    NativeExecutor.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                List<Object> command = List.of("SET", "key", "value");
+                StaleLeaseException single =
+                        assertThrows(StaleLeaseException.class, () -> executor.execute(command));
+                NativeServerException answer =
+                        assertInstanceOf(NativeServerException.class, single.getCause());
+                assertEquals(NativeProtocol.STATUS_ERROR, answer.status());
+                ExecutionException later =
+                        assertThrows(
+                                ExecutionException.class,
+                                () -> executor.executeAsync(command).get(2, TimeUnit.SECONDS));
+                assertInstanceOf(StaleLeaseException.class, later.getCause());
+                ExecutionException pipelined =
+                        assertThrows(
+                                ExecutionException.class,
+                                () ->
+                                        executor.pipelineAsync(List.of(command, command))
+                                                .get(2, TimeUnit.SECONDS));
+                assertInstanceOf(StaleLeaseException.class, pipelined.getCause());
+                OverloadedException busy =
+                        assertThrows(OverloadedException.class, () -> executor.execute(command));
+                assertEquals(100L, busy.retryAfterMs());
+            }
+            served.get(2, TimeUnit.SECONDS);
+        } finally {
+            tasks.shutdownNow();
+        }
+    }
+
+    @Test
     void neverReplaysACommandAfterTheConnectionDropsWithAnUnknownOutcome() throws Exception {
         ExecutorService tasks = Executors.newSingleThreadExecutor();
         try (ServerSocket server = new ServerSocket(0)) {

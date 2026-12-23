@@ -574,7 +574,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             }
             NativeCompactResponseCodec.PipelineFailure failure = compact.firstFailure();
             if (failure != null) {
-                throw new NativeServerException(pipelineStatus(failure.status()), failure.value());
+                throw refused(failure.status(), failure.value());
             }
             return compact.values();
         }
@@ -591,7 +591,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             }
             String status = responseToken(pair.get(0));
             if (!"ok".equals(status)) {
-                throw new NativeServerException(pipelineStatus(status), pair.get(1));
+                throw refused(status, pair.get(1));
             }
             values.add(pair.get(1));
         }
@@ -610,11 +610,15 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             if (item instanceof List<?> pair && pair.size() == 2) {
                 String status = responseToken(pair.get(0));
                 if (!"ok".equals(status)) {
-                    throw new NativeServerException(pipelineStatus(status), pair.get(1));
+                    throw refused(status, pair.get(1));
                 }
             }
         }
         return java.util.Collections.unmodifiableList(new ArrayList<>(results));
+    }
+
+    private static FerricStoreException refused(String status, Object value) {
+        return FerricStoreErrors.map(new NativeServerException(pipelineStatus(status), value));
     }
 
     private static int pipelineStatus(String status) {
@@ -754,19 +758,18 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             NativeResponseCodec.Response response) {
         CompletableFuture<Object> result = operation.result();
         try {
-            Object value = NativeResponseCodec.requireOk(response);
+            NativeServerException error = NativeResponseCodec.refusal(response);
             if (deadlineExpired(deadlineNanos)) {
-                result.completeExceptionally(requestTimeout());
+                result.completeExceptionally(
+                        error == null ? requestTimeout() : requestTimeout(error));
                 return;
             }
-            result.complete(value);
-        } catch (NativeServerException error) {
-            if (deadlineExpired(deadlineNanos)) {
-                result.completeExceptionally(requestTimeout(error));
+            if (error == null) {
+                result.complete(response.value());
                 return;
             }
             if (!NativeRetryPolicy.shouldRetry(error, retries)) {
-                result.completeExceptionally(error);
+                result.completeExceptionally(FerricStoreErrors.map(error));
                 return;
             }
             long remainingNanos = remainingNanos(deadlineNanos);
@@ -1087,7 +1090,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             Map<String, Object> errorMap = new LinkedHashMap<>();
             errorMap.put("code", "error");
             errorMap.put("message", batch.terminated().message());
-            subscription.end(new NativeServerException(batch.terminated().status(), errorMap));
+            subscription.end(
+                    FerricStoreErrors.map(
+                            new NativeServerException(batch.terminated().status(), errorMap)));
             return;
         }
         subscription.deliver(batch.jobs());

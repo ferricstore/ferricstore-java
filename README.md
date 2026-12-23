@@ -463,6 +463,34 @@ batch variants, and child creation. FerricStore OSS retry and retry-many operati
 named values; the Java client rejects retry value additions, references, drops, and overrides
 before sending a request. Retry attribute and state-metadata mutations remain supported.
 
+## Errors
+
+Every error extends `FerricStoreException`. What the server refused is thrown as its own type:
+
+| Exception | The server refused because |
+| --- | --- |
+| `FlowAlreadyExistsException` | a Flow with that id exists |
+| `FlowNotFoundException` | there is no such Flow |
+| `StaleLeaseException` | the claim is no longer yours |
+| `FlowWrongStateException` | the Flow is in another state |
+| `LockHeldException` | another owner holds the lock |
+| `LockNotOwnedException` | the lock is gone or another owner's |
+| `OverloadedException` | it is too busy; `retryAfterMs()` says how long to wait, when known |
+| `InvalidCommandException` | the command's syntax or number of arguments is wrong |
+
+`getCause()` is the server's answer, a `NativeServerException` over TCP or an `HttpCommandException`
+over HTTP, with its status or code and whether it is safe to try again. A refusal of any other kind
+is thrown as that answer itself. An asynchronous call fails with the same types, inside a
+`CompletionException` from `join()`.
+
+```java
+try {
+    client.complete(CompleteOptions.builder(id, leaseToken, fencingToken).build());
+} catch (StaleLeaseException lost) {
+    // Another worker has the Flow now.
+}
+```
+
 ## FerricStore KV And Data Structures
 
 The same client exposes typed helpers for FerricStore's Redis-compatible store commands:
