@@ -105,13 +105,19 @@ final class FerricStoreIntegrationTest {
 
         try (FerricStoreClient client = connectJson()) {
             String key = "java-sdk:errors:lock:" + suffix();
-            assertTrue(client.lock(key, "owner-a", 30_000));
-            assertThrows(LockHeldException.class, () -> client.lock(key, "owner-b", 30_000));
-            assertThrows(LockNotOwnedException.class, () -> client.unlock(key, "owner-b"));
-            assertThrows(
-                    LockNotOwnedException.class,
-                    () -> client.extendLock(key + ":missing", "owner-a", 30_000));
-            client.unlock(key, "owner-a");
+            boolean lockAcquired = client.lock(key, "owner-a", 30_000);
+            if (!lockAcquired) {
+                throw new AssertionError("expected integration lock acquisition to succeed");
+            }
+            try {
+                assertThrows(LockHeldException.class, () -> client.lock(key, "owner-b", 30_000));
+                assertThrows(LockNotOwnedException.class, () -> client.unlock(key, "owner-b"));
+                assertThrows(
+                        LockNotOwnedException.class,
+                        () -> client.extendLock(key + ":missing", "owner-a", 30_000));
+            } finally {
+                client.unlock(key, "owner-a");
+            }
         }
     }
 
