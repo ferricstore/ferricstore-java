@@ -165,6 +165,40 @@ final class FerricStoreIntegrationTest {
     }
 
     @Test
+    void blockingPipelineRunsItsCommandsInOrderAndGoesOnAfterARefusedOne() {
+        assumeIntegration();
+
+        try (FerricStoreClient client = connectRaw()) {
+            String testId = suffix();
+            String type = "java-sdk-pipeline-order-" + testId;
+            String first = "java-sdk:pipeline:order:" + testId + ":first";
+            String second = "java-sdk:pipeline:order:" + testId + ":second";
+            long now = System.currentTimeMillis();
+
+            List<Object> answers =
+                    client.pipeline(
+                            List.of(
+                                    List.of("FLOW.GET", first),
+                                    flowCreateCommand(first, type, now, null),
+                                    List.of("FLOW.GET", first)));
+
+            assertEquals(3, answers.size());
+            assertNull(answers.get(0));
+            assertNotNull(answers.get(2));
+
+            assertThrows(
+                    FlowAlreadyExistsException.class,
+                    () ->
+                            client.pipeline(
+                                    List.of(
+                                            List.of("FLOW.GET", first),
+                                            flowCreateCommand(first, type, now, null),
+                                            flowCreateCommand(second, type, now, null))));
+            assertNotNull(client.get(second, null));
+        }
+    }
+
+    @Test
     void kvAndFlowRoundTripAgainstLocalServer() {
         assumeIntegration();
 

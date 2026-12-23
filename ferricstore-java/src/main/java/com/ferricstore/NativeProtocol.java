@@ -36,6 +36,7 @@ final class NativeProtocol {
     static final int STATUS_REROUTE = 5;
     static final int STATUS_BAD_REQUEST = 6;
 
+    static final int DEFAULT_MAX_REQUEST_FRAME_BYTES = 16 * 1024 * 1024;
     static final int DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
     static final int DEFAULT_MAX_RESPONSE_CHUNKS = 1_024;
     static final int UNAUTHENTICATED_MAX_FRAME_BYTES = 64 * 1024;
