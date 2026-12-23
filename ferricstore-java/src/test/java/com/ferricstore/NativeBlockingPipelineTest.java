@@ -13,10 +13,13 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
@@ -121,6 +124,152 @@ final class NativeBlockingPipelineTest {
         }
     }
 
+    @Test
+    void pipelineAsyncIsolatesBlockingCommandsAndHonorsDedicatedSessions() throws Exception {
+        try (RecordingServer server = new RecordingServer(BIG_FRAMES);
+                NativeExecutor executor = NativeExecutor.connect(server.url());
+                SessionCommandExecutor session = executor.openSession()) {
+            List<Object> answers =
+                    executor.pipelineAsync(
+                                    List.of(
+                                            List.of("ECHO", "a"),
+                                            List.of("PING"),
+                                            List.of("BLPOP", "queue-a", 20),
+                                            List.of(
+                                                    "FLOW.RECLAIM",
+                                                    "jobs",
+                                                    "WORKER",
+                                                    "w",
+                                                    "BLOCK",
+                                                    500),
+                                            List.of("COMMAND_EXEC", "BLPOP", "queue-b", 20),
+                                            List.of("ECHO", "b"),
+                                            List.of("PING")))
+                            .get(5, TimeUnit.SECONDS);
+
+            assertEquals(
+                    List.of(
+                            "ECHO",
+                            "PING",
+                            "BLPOP",
+                            "FLOW.RECLAIM",
+                            "COMMAND_EXEC",
+                            "ECHO",
+                            "PING"),
+                    texts(answers));
+            assertEquals(
+                    List.of("ECHO PING", "BLPOP", "FLOW.RECLAIM", "COMMAND_EXEC", "ECHO PING"),
+                    server.requests());
+
+            List<Object> sessionAnswers =
+                    session.pipelineAsync(List.of(List.of("ECHO", "a"), List.of("PING")))
+                            .get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("ECHO", "PING"), texts(sessionAnswers));
+            assertEquals(
+                    List.of(
+                            "ECHO PING",
+                            "BLPOP",
+                            "FLOW.RECLAIM",
+                            "COMMAND_EXEC",
+                            "ECHO PING",
+                            "ECHO",
+                            "PING"),
+                    server.requests());
+        }
+    }
+
+    @Test
+    void executeAndExecuteAsyncHonorBlockingBudgetBeyondRequestTimeout() throws Exception {
+        try (RecordingServer server = new RecordingServer(BIG_FRAMES, Duration.ofMillis(120));
+                NativeExecutor executor =
+                        NativeExecutor.connectWithOptions(
+                                server.url(),
+                                NativeTransportOptions.defaults(),
+                                System::nanoTime,
+                                Duration.ofMillis(40))) {
+            assertThrows(NativeProtocolException.class, () -> executor.execute(List.of("PING")));
+
+            List<List<Object>> blockingCommands =
+                    List.of(
+                            List.of("FLOW.CLAIM_DUE", "jobs", "WORKER", "w", "BLOCK", 500),
+                            List.of("FLOW.RECLAIM", "jobs", "WORKER", "w", "BLOCK", 500),
+                            List.of("FLOW.SCHEDULE.FIRE_DUE", "BLOCK", 500),
+                            List.of("BLPOP", "queue", 1),
+                            List.of("BLPOP", "queue", 0),
+                            List.of("XREAD", "BLOCK", 500, "STREAMS", "events", "$"),
+                            List.of(
+                                    "COMMAND_EXEC",
+                                    "FLOW.CLAIM_DUE",
+                                    "jobs",
+                                    "WORKER",
+                                    "w",
+                                    "BLOCK",
+                                    500));
+            for (List<Object> command : blockingCommands) {
+                String expected = String.valueOf(command.get(0));
+                assertEquals(expected, text(executor.execute(command)));
+                assertEquals(
+                        expected, text(executor.executeAsync(command).get(5, TimeUnit.SECONDS)));
+            }
+
+            List<Object> pipelined =
+                    executor.pipelineAsync(
+                                    List.of(
+                                            List.of("BLPOP", "queue", 1),
+                                            List.of(
+                                                    "FLOW.RECLAIM",
+                                                    "jobs",
+                                                    "WORKER",
+                                                    "w",
+                                                    "BLOCK",
+                                                    500)))
+                            .get(5, TimeUnit.SECONDS);
+            assertEquals(List.of("BLPOP", "FLOW.RECLAIM"), texts(pipelined));
+        }
+    }
+
+    @Test
+    void nonBlockingCommandStillTimesOutInExecuteAsync() throws Exception {
+        try (RecordingServer server = new RecordingServer(BIG_FRAMES, Duration.ofMillis(150));
+                NativeExecutor executor =
+                        NativeExecutor.connectWithOptions(
+                                server.url(),
+                                NativeTransportOptions.defaults(),
+                                System::nanoTime,
+                                Duration.ofMillis(40))) {
+            ExecutionException error =
+                    assertThrows(
+                            ExecutionException.class,
+                            () -> executor.executeAsync(List.of("PING")).get(5, TimeUnit.SECONDS));
+            assertTrue(error.getCause() instanceof NativeProtocolException);
+        }
+    }
+
+    @Test
+    void splitsPipelineBatchesContainingLargeObjectArrays() throws Exception {
+        long estimated =
+                NativeExecutor.encodedBytesAtMost(
+                        new Object[] {new byte[20 * 1024], new Object[] {"a".repeat(10 * 1024)}});
+        assertTrue(
+                estimated >= 50 * 1024, "expected Object[] estimate >= 50 KiB, got " + estimated);
+
+        int maxFrameBytes = 64 * 1024;
+        try (RecordingServer server = new RecordingServer(maxFrameBytes);
+                NativeExecutor executor = NativeExecutor.connect(server.url())) {
+            Object[] payload = {new byte[20 * 1024]};
+            List<List<Object>> commands =
+                    IntStream.range(0, 10)
+                            .<List<Object>>mapToObj(index -> List.of("ECHO", payload))
+                            .toList();
+
+            assertEquals(Collections.nCopies(10, "ECHO"), texts(await(executor, commands)));
+            assertTrue(server.requests().size() > 1, "commands should split across frames");
+            assertTrue(
+                    server.largestBody() <= maxFrameBytes,
+                    "largest request was " + server.largestBody() + " bytes");
+        }
+    }
+
     private static List<Object> await(NativeExecutor executor, List<List<Object>> commands) {
         return executor.pipelineAsync(commands).join();
     }
@@ -140,10 +289,16 @@ final class NativeBlockingPipelineTest {
         private final ServerSocket listener = new ServerSocket(0);
         private final List<String> requests = Collections.synchronizedList(new ArrayList<>());
         private final int maxFrameBytes;
+        private final Duration responseDelay;
         private final AtomicInteger largestBody = new AtomicInteger();
 
         RecordingServer(int maxFrameBytes) throws IOException {
+            this(maxFrameBytes, Duration.ZERO);
+        }
+
+        RecordingServer(int maxFrameBytes, Duration responseDelay) throws IOException {
             this.maxFrameBytes = maxFrameBytes;
+            this.responseDelay = responseDelay;
             daemon(
                     () -> {
                         while (true) {
@@ -235,8 +390,18 @@ final class NativeBlockingPipelineTest {
                                 Map.of("compact_response_opcodes", Map.of())));
             }
             largestBody.accumulateAndGet(body.length, Math::max);
+            if (!responseDelay.isZero()) {
+                try {
+                    Thread.sleep(responseDelay.toMillis());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             if (opcode != NativeProtocol.OP_PIPELINE) {
-                String name = text(payload.get("command"));
+                String name =
+                        opcode == FlowCommand.SCHEDULE_FIRE_DUE.nativeOpcode().orElseThrow()
+                                ? FlowCommand.SCHEDULE_FIRE_DUE.wireName()
+                                : text(payload.get("command"));
                 requests.add(name);
                 return name;
             }

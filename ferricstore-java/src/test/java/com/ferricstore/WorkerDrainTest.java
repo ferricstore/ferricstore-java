@@ -9,8 +9,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -331,9 +333,7 @@ final class WorkerDrainTest {
             proceed.countDown();
 
             Exception failure =
-                    assertThrows(
-                            java.util.concurrent.ExecutionException.class,
-                            () -> drain.get(10, TimeUnit.SECONDS));
+                    assertThrows(ExecutionException.class, () -> drain.get(10, TimeUnit.SECONDS));
             assertTrue(failure.getCause().getMessage().contains("unknown command"));
             assertEquals(new QueueWorkerResult(2, 1, 0, 0, 0), get(poll));
             assertThrows(IllegalStateException.class, session::runOnce);
@@ -426,6 +426,104 @@ final class WorkerDrainTest {
         assertFalse(poll.isDone());
     }
 
+    @Test
+    void concurrentDrainsWaitForRunningFlowReleasesInsteadOfReturningCleanEarly() throws Exception {
+        Server server = new Server("a");
+        CountDownLatch releaseEntered = new CountDownLatch(1);
+        CountDownLatch allowRelease = new CountDownLatch(1);
+        server.beforeRelease =
+                () -> {
+                    releaseEntered.countDown();
+                    await(allowRelease);
+                };
+        QueueWorkerSession session =
+                queue(server)
+                        .openSession(
+                                job -> {
+                                    entered.countDown();
+                                    awaitIgnoringInterrupts(proceed);
+                                    return "late";
+                                });
+        Future<QueueWorkerResult> poll = threads.submit(session::runOnce);
+        await(entered);
+
+        Future<WorkerDrainResult> waitingDrain =
+                threads.submit(() -> session.drain(LONG, "deploy"));
+        server.awaitDraining(waitingDrain);
+
+        Future<WorkerDrainResult> expiringDrain =
+                threads.submit(() -> session.drain(Duration.ZERO, "deploy"));
+        await(releaseEntered);
+
+        Future<WorkerDrainResult> lateDrain = threads.submit(() -> session.drain(LONG, "deploy"));
+        Thread.sleep(50);
+        assertFalse(
+                waitingDrain.isDone(),
+                "waiting drain must not return before expiring drain finishes FLOW.RELEASE");
+        assertFalse(
+                lateDrain.isDone(),
+                "late drain must not return before expiring drain finishes FLOW.RELEASE");
+
+        allowRelease.countDown();
+
+        assertEquals(new WorkerDrainResult(1, true), get(expiringDrain));
+        assertEquals(new WorkerDrainResult(1, true), get(waitingDrain));
+        assertEquals(new WorkerDrainResult(1, true), get(lateDrain));
+        assertEquals(List.of("a lease-a deploy"), server.released());
+
+        proceed.countDown();
+        assertEquals(new QueueWorkerResult(1, 0, 0, 0, 0), get(poll));
+    }
+
+    @Test
+    void concurrentDrainAndCloseTimeoutStillExpiresAndReleasesRunningFlow() throws Exception {
+        Server server = new Server("a");
+        QueueWorkerSession session =
+                queue(server)
+                        .openSession(
+                                job -> {
+                                    entered.countDown();
+                                    awaitIgnoringInterrupts(proceed);
+                                    return "late";
+                                });
+        Future<QueueWorkerResult> poll = threads.submit(session::runOnce);
+        await(entered);
+
+        Future<WorkerDrainResult> drain = threads.submit(() -> session.drain(LONG, "deploy"));
+        server.awaitDraining(drain);
+
+        assertFalse(session.close(Duration.ZERO));
+        assertEquals(new WorkerDrainResult(1, true), get(drain));
+        assertEquals(List.of("a lease-a deploy"), server.released());
+
+        proceed.countDown();
+        ExecutionException pollFailure = assertThrows(ExecutionException.class, () -> get(poll));
+        assertTrue(pollFailure.getCause() instanceof CancellationException);
+    }
+
+    @Test
+    void drainAfterTimedOutCloseStillReleasesStillRunningFlow() throws Exception {
+        Server server = new Server("a");
+        QueueWorkerSession session =
+                queue(server)
+                        .openSession(
+                                job -> {
+                                    entered.countDown();
+                                    awaitIgnoringInterrupts(proceed);
+                                    return "late";
+                                });
+        Future<QueueWorkerResult> poll = threads.submit(session::runOnce);
+        await(entered);
+
+        assertFalse(session.close(Duration.ZERO));
+        assertEquals(new WorkerDrainResult(1, true), session.drain(Duration.ZERO, "deploy"));
+        assertEquals(List.of("a lease-a deploy"), server.released());
+
+        proceed.countDown();
+        ExecutionException pollFailure = assertThrows(ExecutionException.class, () -> get(poll));
+        assertTrue(pollFailure.getCause() instanceof CancellationException);
+    }
+
     private <T> T block(T result) throws InterruptedException {
         entered.countDown();
         assertTrue(proceed.await(15, TimeUnit.SECONDS));
@@ -498,6 +596,7 @@ final class WorkerDrainTest {
         private boolean repeatClaims;
         private Runnable beforeClaim = Thread::onSpinWait;
         private Runnable beforeComplete = Thread::onSpinWait;
+        private Runnable beforeRelease = Thread::onSpinWait;
         private Function<String, String> releaseReply = id -> null;
 
         private Server(String... ids) {
@@ -515,6 +614,7 @@ final class WorkerDrainTest {
                 }
                 case "FLOW.COMPLETE" -> beforeComplete.run();
                 case "FLOW.RELEASE" -> {
+                    beforeRelease.run();
                     String error = releaseReply.apply(Resp.string(args.get(1)));
                     if (error != null) {
                         throw new FerricStoreException(error);

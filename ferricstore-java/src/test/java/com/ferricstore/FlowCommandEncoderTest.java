@@ -77,4 +77,60 @@ final class FlowCommandEncoderTest {
         assertEquals(List.of("scratch"), complete.payload().get("drop_values"));
         assertEquals(List.of("result"), complete.payload().get("override_values"));
     }
+
+    @Test
+    void preparesReleaseAsStructuredOpcode0x0261WithExactTypedFields() {
+        FlowCommandEncoder.Prepared full =
+                FlowCommandEncoder.prepare(
+                        "FLOW.RELEASE",
+                        List.of(
+                                "flow-1",
+                                "lease-1",
+                                "FENCING",
+                                7L,
+                                "NOW",
+                                100L,
+                                "PARTITION",
+                                "p1",
+                                "RUN_AT",
+                                200L,
+                                "REASON",
+                                "deploy"));
+        assertEquals(FlowCommand.RELEASE, full.command());
+        assertEquals(0x0261, full.opcode());
+        assertEquals(
+                Map.of(
+                        "id",
+                        "flow-1",
+                        "lease_token",
+                        "lease-1",
+                        "fencing_token",
+                        7L,
+                        "now_ms",
+                        100L,
+                        "partition_key",
+                        "p1",
+                        "run_at_ms",
+                        200L,
+                        "reason",
+                        "deploy"),
+                full.payload());
+
+        FlowCommandEncoder.Prepared minimal =
+                FlowCommandEncoder.prepare(
+                        "FLOW.RELEASE", List.of("flow-2", "lease-2", "FENCING", 1L, "NOW", 50L));
+        assertEquals(FlowCommand.RELEASE, minimal.command());
+        assertEquals(0x0261, minimal.opcode());
+        assertEquals(
+                Map.of(
+                        "id",
+                        "flow-2",
+                        "lease_token",
+                        "lease-2",
+                        "fencing_token",
+                        1L,
+                        "now_ms",
+                        50L),
+                minimal.payload());
+    }
 }

@@ -1061,6 +1061,56 @@ final class WorkflowDurableStepTest {
 
     @Test
     @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
+    void asyncPreflightLostOwnershipOnAnotherThreadNeverTriggersFallbackRetry() throws Exception {
+        ExecutorService completer = Executors.newSingleThreadExecutor();
+        ExecutorService workers = Executors.newSingleThreadExecutor();
+        try {
+            for (FerricStoreException lost :
+                    List.of(
+                            new StaleLeaseException("stale", null),
+                            new FlowNotFoundException("missing", null),
+                            new FlowWrongStateException("wrong state", null))) {
+                AsyncPreflightWorkerExecutor executor = new AsyncPreflightWorkerExecutor();
+                Workflow workflow =
+                        new Workflow(
+                                        FerricStoreClient.fromExecutor(executor, new StringCodec()),
+                                        "order",
+                                        "charge")
+                                .stateAsync(
+                                        "charge",
+                                        context ->
+                                                context.stepAsync(
+                                                                "charge-customer:v1",
+                                                                () ->
+                                                                        CompletableFuture
+                                                                                .completedFuture(
+                                                                                        "unused"),
+                                                                "schedule_warning",
+                                                                String.class)
+                                                        .thenApply(
+                                                                ignored ->
+                                                                        Outcomes.complete(
+                                                                                "unreachable")));
+
+                CompletableFuture<Integer> run =
+                        workflow.worker("worker-a", List.of("charge")).runOnceAsync(workers);
+                assertTrue(executor.awaitPreflightIssued());
+                completer.execute(() -> executor.failPreflight(lost));
+
+                CompletionException failure = assertThrows(CompletionException.class, run::join);
+                assertEquals(lost, AsyncFutures.unwrap(failure));
+                assertTrue(lost.lost("flow-1"));
+                assertEquals(
+                        List.of("FLOW.CLAIM_DUE", "FLOW.EXTEND_LEASE"), executor.commandNames());
+            }
+        } finally {
+            completer.shutdownNow();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
     void anotherFlowsRefusalStillWritesARetryForTheHandlersOwnFlow() {
         for (RuntimeException refusal :
                 List.of(
@@ -1405,6 +1455,53 @@ final class WorkflowDurableStepTest {
         private int count(String command) {
             synchronized (calls) {
                 return (int) calls.stream().filter(call -> command.equals(call.get(0))).count();
+            }
+        }
+    }
+
+    private static final class AsyncPreflightWorkerExecutor implements CommandExecutor {
+        private final CompletableFuture<Object> preflight = new CompletableFuture<>();
+        private final List<String> commands =
+                java.util.Collections.synchronizedList(new ArrayList<>());
+        private final java.util.concurrent.CountDownLatch preflightIssued =
+                new java.util.concurrent.CountDownLatch(1);
+
+        @Override
+        public Object execute(List<Object> args) {
+            String name = String.valueOf(args.get(0));
+            commands.add(name);
+            if ("FLOW.CLAIM_DUE".equals(name)) {
+                return List.of(record("charge", "lease-1", 7L, Map.of()));
+            }
+            return "OK";
+        }
+
+        @Override
+        public CompletableFuture<Object> executeAsync(List<Object> args) {
+            String name = String.valueOf(args.get(0));
+            commands.add(name);
+            if ("FLOW.CLAIM_DUE".equals(name)) {
+                return CompletableFuture.completedFuture(
+                        List.of(record("charge", "lease-1", 7L, Map.of())));
+            }
+            if ("FLOW.EXTEND_LEASE".equals(name)) {
+                preflightIssued.countDown();
+                return preflight.copy();
+            }
+            return CompletableFuture.completedFuture("OK");
+        }
+
+        private boolean awaitPreflightIssued() throws InterruptedException {
+            return preflightIssued.await(5, TimeUnit.SECONDS);
+        }
+
+        private void failPreflight(Throwable failure) {
+            preflight.completeExceptionally(failure);
+        }
+
+        private List<String> commandNames() {
+            synchronized (commands) {
+                return List.copyOf(commands);
             }
         }
     }

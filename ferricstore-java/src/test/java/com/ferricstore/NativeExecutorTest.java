@@ -856,7 +856,7 @@ final class NativeExecutorTest {
                                 byte[].class,
                                 int.class,
                                 int.class,
-                                long.class,
+                                Long.class,
                                 operationType,
                                 NativeResponseCodec.Response.class);
                 completeAttempt.setAccessible(true);
@@ -1766,6 +1766,214 @@ final class NativeExecutorTest {
         } finally {
             tasks.shutdownNow();
         }
+    }
+
+    @Test
+    void goAwayReconnectUpdatesMaxRequestFrameBytesForSubsequentPipelines() throws Exception {
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        int initialMaxFrameBytes = 16 * 1024 * 1024;
+        int replacementMaxFrameBytes = 64 * 1024;
+        AtomicInteger replacementLargestBody = new AtomicInteger();
+        AtomicInteger replacementPipelineRequests = new AtomicInteger();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket first = server.accept()) {
+                                    NativeFrame hello = readRequest(first);
+                                    writeResponse(
+                                            first,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            helloWithMaxFrame(initialMaxFrameBytes));
+
+                                    NativeFrame request = readRequest(first);
+                                    writeGoAway(first);
+                                    writeResponse(
+                                            first,
+                                            request.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            "before-goaway");
+                                    first.setSoTimeout(2_000);
+                                    assertEquals(-1, first.getInputStream().read());
+                                }
+
+                                try (Socket second = server.accept()) {
+                                    NativeFrame hello = readRequest(second);
+                                    writeResponse(
+                                            second,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            helloWithMaxFrame(replacementMaxFrameBytes));
+
+                                    NativeFrame ping = readRequest(second);
+                                    writeResponse(
+                                            second,
+                                            ping.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            "after-goaway");
+
+                                    int totalAnswered = 0;
+                                    while (totalAnswered < 10) {
+                                        NativeFrame batch = readRequest(second);
+                                        assertEquals(
+                                                NativeProtocol.OP_PIPELINE,
+                                                batch.identity().opcode());
+                                        replacementPipelineRequests.incrementAndGet();
+                                        replacementLargestBody.accumulateAndGet(
+                                                batch.body().length, Math::max);
+                                        List<Object> commands =
+                                                list(map(batch.body()).get("commands"));
+                                        List<Object> results =
+                                                java.util.Collections.nCopies(
+                                                        commands.size(), List.of("ok", "ECHO"));
+                                        totalAnswered += commands.size();
+                                        writeResponse(
+                                                second,
+                                                batch.identity(),
+                                                0,
+                                                NativeProtocol.STATUS_OK,
+                                                results);
+                                    }
+                                }
+                                return null;
+                            });
+
+            try (NativeExecutor executor =
+                    NativeExecutor.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                assertEquals(initialMaxFrameBytes, executor.maxRequestFrameBytesForTesting());
+                assertEquals(
+                        "before-goaway", text(executor.execute(List.of("PING", "before-goaway"))));
+                assertEquals(
+                        "after-goaway", text(executor.execute(List.of("PING", "after-goaway"))));
+                assertEquals(replacementMaxFrameBytes, executor.maxRequestFrameBytesForTesting());
+
+                byte[] payload = new byte[20 * 1024];
+                List<List<Object>> commands = new ArrayList<>(10);
+                for (int i = 0; i < 10; i++) {
+                    commands.add(List.of("ECHO", payload));
+                }
+                List<Object> answers = executor.pipelineAsync(commands).get(5, TimeUnit.SECONDS);
+                assertEquals(10, answers.size());
+                assertTrue(replacementPipelineRequests.get() > 1);
+                assertTrue(
+                        replacementLargestBody.get() <= replacementMaxFrameBytes,
+                        "largest replacement body was " + replacementLargestBody.get());
+            }
+            served.get(5, TimeUnit.SECONDS);
+        } finally {
+            tasks.shutdownNow();
+        }
+    }
+
+    @Test
+    void initializeClampsServerMaxFrameBytesToMaxRequestBytes() throws Exception {
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket socket = server.accept()) {
+                                    NativeFrame hello = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            helloWithMaxFrame(256L * 1024 * 1024));
+                                    socket.setSoTimeout(2_000);
+                                    socket.getInputStream().read();
+                                }
+                                return null;
+                            });
+
+            try (NativeExecutor executor =
+                    NativeExecutor.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                assertEquals(64 * 1024 * 1024, executor.maxRequestFrameBytesForTesting());
+            }
+            served.get(5, TimeUnit.SECONDS);
+        } finally {
+            tasks.shutdownNow();
+        }
+    }
+
+    @Test
+    void sendsFlowReleaseAsStructuredOpcode0x0261NotCommandExec() throws Exception {
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket socket = server.accept()) {
+                                    NativeFrame hello = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            hello(false, 4096));
+
+                                    NativeFrame release = readRequest(socket);
+                                    assertEquals(0x0261, release.identity().opcode());
+                                    assertEquals(0, release.flags());
+                                    Map<String, Object> body = map(release.body());
+                                    assertEquals("flow-1", text(body.get("id")));
+                                    assertEquals("lease-1", text(body.get("lease_token")));
+                                    assertEquals(7L, body.get("fencing_token"));
+                                    assertEquals(100L, body.get("now_ms"));
+                                    assertEquals("p1", text(body.get("partition_key")));
+                                    assertEquals(200L, body.get("run_at_ms"));
+                                    assertEquals("deploy", text(body.get("reason")));
+                                    assertEquals(7, body.size());
+                                    writeResponse(
+                                            socket,
+                                            release.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            "OK");
+                                }
+                                return null;
+                            });
+
+            try (NativeExecutor executor =
+                    NativeExecutor.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                FerricStoreClient client = FerricStoreClient.fromExecutor(executor);
+                client.release(
+                        ReleaseOptions.builder("flow-1", "lease-1", 7)
+                                .partitionKey("p1")
+                                .runAtMs(200)
+                                .reason("deploy")
+                                .nowMs(100)
+                                .build());
+            }
+            served.get(5, TimeUnit.SECONDS);
+        } finally {
+            tasks.shutdownNow();
+        }
+    }
+
+    private static Map<String, Object> helloWithMaxFrame(long maxFrameBytes) {
+        return Map.of(
+                "protocol",
+                "ferricstore-native",
+                "version",
+                1L,
+                "auth_required",
+                false,
+                "capabilities",
+                Map.of(
+                        "limits",
+                        Map.of(
+                                "max_response_bytes",
+                                1024L * 1024,
+                                "max_frame_bytes",
+                                maxFrameBytes),
+                        "response_codecs",
+                        Map.of("compact_response_opcodes", Map.of())));
     }
 
     @Test

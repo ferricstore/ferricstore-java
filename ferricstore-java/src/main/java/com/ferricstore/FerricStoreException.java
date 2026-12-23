@@ -4,7 +4,8 @@ public class FerricStoreException extends RuntimeException {
     private static final long serialVersionUID = 1L;
 
     /** The Flow whose claim the refused command showed to be lost. */
-    private transient String lostClaim;
+    @SuppressWarnings("PMD.AvoidUsingVolatile")
+    private transient volatile String lostClaim;
 
     public FerricStoreException(String message) {
         super(message);
