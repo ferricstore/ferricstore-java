@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-23
+
 - Release claimed Flows (`ferricstore2` 0.2.11+): `FerricStoreClient.release` (`ReleaseOptions`) and
   `releaseMany` (`ReleaseManyOptions`, `ReleaseManyResult`, `ReleaseItemFailure`) hand leased Flows
   back with no attempt spent, with an optional `runAtMs` and a `reason` of up to 64 bytes. A queue or
@@ -36,7 +38,6 @@
 - A durable step refused for a lost claim fails with that type instead of
   `DurableMutationOutcomeUnknownException`. A workflow handler that gets such an error about another
   Flow still has its own Flow retried.
-
 - **Changed**: over native TCP/TLS, the blocking `FerricStoreClient.pipeline` sends its commands as
   one batch, as `pipelineAsync` and HTTP do. It used to send one, wait for the answer and send the
   next. The commands still run in order, but one that is refused no longer stops those after it in
@@ -45,6 +46,14 @@
   as a claim with `BLOCK`, still goes alone, and a transaction still queues one command at a time.
 - Fixed: a native pipeline larger than the server's frame limit (16 MiB by default) is sent as
   several batches. `pipelineAsync` sent it as one, and the server closed the connection.
+- Fixed pre-release concurrency, blocking budget, `GOAWAY`, and `FLOW.RELEASE` edge cases: eliminated
+  an async lost-claim completion race in durable step preflight and a concurrent `drain()`/`close()`
+  race in worker sessions; honored blocking command deadlines (including `FLOW.RECLAIM`,
+  `COMMAND_EXEC`-wrapped commands, and option-aware claim/schedule parsing) and isolated blocking
+  commands and transaction sessions in native `pipelineAsync`; refreshed the negotiated
+  `maxRequestFrameBytes` limit on `GOAWAY` reconnect (delegating draining pipelines to the
+  replacement connection before batching); and encoded `FLOW.RELEASE` (`0x0261`) on the structured
+  typed-map frame fast path.
 
 ## 0.7.0 - 2026-12-12
 
