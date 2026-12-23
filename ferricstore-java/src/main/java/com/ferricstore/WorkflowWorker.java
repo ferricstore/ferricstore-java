@@ -429,7 +429,7 @@ public final class WorkflowWorker {
                     try {
                         if (handlerFailure != null) {
                             Throwable failure = AsyncFutures.unwrap(handlerFailure);
-                            rethrowNonRetryable(failure, false);
+                            rethrowNonRetryable(failure, job.id(), false);
                             ClaimedItem current = context.claimForFinalization();
                             CompletableFuture<Object> retry =
                                     client.retryAsyncForWorker(
@@ -651,7 +651,7 @@ public final class WorkflowWorker {
                 context.cancelActiveMutation();
                 return false;
             }
-            rethrowNonRetryable(failure, true);
+            rethrowNonRetryable(failure, flow.job().id(), true);
             ClaimedItem current = context.claimForFinalization();
             client.retry(
                     RetryOptions.builder(current.id(), current.leaseToken(), current.fencingToken())
@@ -715,7 +715,8 @@ public final class WorkflowWorker {
         }
     }
 
-    private static void rethrowNonRetryable(Throwable failure, boolean restoreInterrupt) {
+    private static void rethrowNonRetryable(
+            Throwable failure, String flowId, boolean restoreInterrupt) {
         Throwable current = failure;
         java.util.Set<Throwable> seen =
                 java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -733,14 +734,8 @@ public final class WorkflowWorker {
             if (current instanceof CancellationException cancellation) {
                 throw cancellation;
             }
-            if (current instanceof StaleLeaseException staleLease) {
-                throw staleLease;
-            }
-            if (current instanceof FlowWrongStateException wrongState) {
-                throw wrongState;
-            }
-            if (current instanceof FlowNotFoundException notFound) {
-                throw notFound;
+            if (current instanceof FerricStoreException refusal && refusal.lost(flowId)) {
+                throw refusal;
             }
             if (current instanceof Error error) {
                 throw error;

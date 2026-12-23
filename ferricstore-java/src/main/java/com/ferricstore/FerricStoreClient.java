@@ -2119,7 +2119,7 @@ public final class FerricStoreClient implements AutoCloseable {
         Map<String, Object> errorMap = new LinkedHashMap<>();
         errorMap.put("code", "error");
         errorMap.put("message", halfError.message());
-        return new NativeServerException(halfError.status(), errorMap);
+        return FerricStoreErrors.map(new NativeServerException(halfError.status(), errorMap));
     }
 
     private CompletableFuture<CompleteAndClaimResult> completeThenClaimAsync(

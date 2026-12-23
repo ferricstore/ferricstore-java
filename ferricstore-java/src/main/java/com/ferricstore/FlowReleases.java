@@ -122,7 +122,11 @@ final class FlowReleases {
     }
 
     private static boolean leaseGone(Throwable failure) {
-        RuntimeException mapped = FerricStoreErrors.map(failure);
+        if (!(failure instanceof FerricStoreException refusal)) {
+            return false;
+        }
+        FerricStoreException mapped =
+                FerricStoreErrors.typed(String.valueOf(refusal.getMessage()), refusal);
         return mapped instanceof StaleLeaseException
                 || mapped instanceof FlowNotFoundException
                 || mapped instanceof FlowWrongStateException;

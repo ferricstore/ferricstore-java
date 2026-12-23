@@ -49,7 +49,8 @@ public final class FlowPushSubscription implements AutoCloseable {
      * Waits until the next pushed batch arrives or the subscription ends.
      *
      * @throws FlowPushClosedException once closed and all buffered batches have been returned
-     * @throws NativeServerException when the server ended the subscription with an error status
+     * @throws NativeServerException when the server ended the subscription with an error status, or
+     *     the exception of its own type, such as {@link OverloadedException}, with it as cause
      * @throws NativeProtocolException when the underlying connection closed or failed
      */
     public List<ClaimedItem> nextBatch() {
@@ -77,7 +78,8 @@ public final class FlowPushSubscription implements AutoCloseable {
      * Waits up to {@code timeout} for the next pushed batch, returning {@code null} on timeout.
      *
      * @throws FlowPushClosedException once closed and all buffered batches have been returned
-     * @throws NativeServerException when the server ended the subscription with an error status
+     * @throws NativeServerException when the server ended the subscription with an error status, or
+     *     the exception of its own type, such as {@link OverloadedException}, with it as cause
      * @throws NativeProtocolException when the underlying connection closed or failed
      */
     public List<ClaimedItem> nextBatch(Duration timeout) {

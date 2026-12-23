@@ -321,7 +321,10 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
                         "HTTP command batch exceeds maxBatchItems=" + maxBatchItems);
             }
 
-            FlowCreatePipeline.Batch flowCreateBatch = FlowCreatePipeline.tryParse(commands);
+            // One create gains nothing as a batch, and FerricStore 0.12.x answers a batch with a
+            // refused item with HTTP 500 in MessagePack, which would hide why it was refused.
+            FlowCreatePipeline.Batch flowCreateBatch =
+                    commands.size() == 1 ? null : FlowCreatePipeline.tryParse(commands);
             EncodedBody requestBody =
                     compact
                             ? encodeMessagePackRequest(commands, flowCreateBatch)
@@ -698,15 +701,16 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         throw commandError(message, code, detail, result);
     }
 
-    private HttpCommandException commandError(
+    private FerricStoreException commandError(
             String message, String code, Map<String, Object> detail, Map<String, Object> raw) {
-        return new HttpCommandException(
-                message,
-                code,
-                booleanValue(detail.get("retryable")),
-                booleanValue(detail.get("safe_to_retry")),
-                nonNegativeLong(detail.get("retry_after_ms")),
-                raw);
+        return FerricStoreErrors.map(
+                new HttpCommandException(
+                        message,
+                        code,
+                        booleanValue(detail.get("retryable")),
+                        booleanValue(detail.get("safe_to_retry")),
+                        nonNegativeLong(detail.get("retry_after_ms")),
+                        raw));
     }
 
     private Duration effectiveRequestTimeout(List<List<Object>> commands) {
