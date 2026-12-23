@@ -429,6 +429,19 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         if (commands.isEmpty()) {
             return CompletableFuture.completedFuture(List.of());
         }
+        if (draining.get() && !dedicatedSession) {
+            List<List<Object>> snapshot;
+            try {
+                snapshot = validateAndSnapshotPipeline(commands);
+            } catch (RuntimeException failure) {
+                return AsyncFutures.failed(notSent("failed to prepare native pipeline", failure));
+            }
+            if (closed.get()) {
+                return AsyncFutures.failed(
+                        NativeProtocolException.notSent("native connection is closed"));
+            }
+            return pipelineOnReplacementAsync(snapshot);
+        }
         List<PipelineStep> steps;
         try {
             steps = preparePipelineSteps(commands);
@@ -452,6 +465,79 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return AsyncFutures.map(
                 sequence,
                 ignored -> java.util.Collections.unmodifiableList(new ArrayList<>(results)));
+    }
+
+    private List<List<Object>> validateAndSnapshotPipeline(List<List<Object>> commands) {
+        List<List<Object>> snapshot = new ArrayList<>(commands.size());
+        for (List<Object> command : commands) {
+            List<Object> copy = List.copyOf(validatedCommand(command));
+            prepareCommand(copy, false);
+            snapshot.add(copy);
+        }
+        return List.copyOf(snapshot);
+    }
+
+    private CompletableFuture<List<Object>> pipelineOnReplacementAsync(
+            List<List<Object>> commands) {
+        CompletableFuture<List<Object>> result = new CompletableFuture<>();
+        Long deadlineNanos = deadlineAfter(requestTimeout);
+        Long remaining = remainingNanos(deadlineNanos);
+        if (remaining != null && remaining <= 0) {
+            result.completeExceptionally(requestTimeoutBeforeSend());
+            return result;
+        }
+        CompletableFuture<NativeExecutor> waitForReplacement = replacementAsync().copy();
+        if (remaining != null) {
+            waitForReplacement.orTimeout(remaining, TimeUnit.NANOSECONDS);
+        }
+        AtomicReference<CompletableFuture<List<Object>>> delegated = new AtomicReference<>();
+        result.whenComplete(
+                (ignored, failure) -> {
+                    if (result.isCancelled()) {
+                        CompletableFuture<List<Object>> current = delegated.get();
+                        if (current != null) {
+                            current.cancel(false);
+                        }
+                        waitForReplacement.cancel(false);
+                    }
+                });
+        waitForReplacement.whenComplete(
+                (next, failure) -> {
+                    if (failure != null) {
+                        Throwable error = AsyncFutures.unwrap(failure);
+                        if (error instanceof TimeoutException) {
+                            result.completeExceptionally(requestTimeoutBeforeSend(error));
+                        } else if (error instanceof NativeProtocolException protocol) {
+                            result.completeExceptionally(protocol.asNotSent());
+                        } else {
+                            result.completeExceptionally(
+                                    NativeProtocolException.notSent(
+                                            "failed to reconnect native connection", error));
+                        }
+                        return;
+                    }
+                    if (closed.get()) {
+                        result.completeExceptionally(
+                                NativeProtocolException.notSent("native connection is closed"));
+                        return;
+                    }
+                    CompletableFuture<List<Object>> current = next.pipelineAsync(commands);
+                    delegated.set(current);
+                    if (result.isCancelled()) {
+                        current.cancel(false);
+                        return;
+                    }
+                    current.whenComplete(
+                            (response, currentFailure) -> {
+                                if (currentFailure != null) {
+                                    result.completeExceptionally(
+                                            AsyncFutures.unwrap(currentFailure));
+                                } else {
+                                    result.complete(response);
+                                }
+                            });
+                });
+        return result;
     }
 
     private List<PipelineStep> preparePipelineSteps(List<List<Object>> commands) {
