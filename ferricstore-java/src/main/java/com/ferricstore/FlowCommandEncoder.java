@@ -15,6 +15,7 @@ final class FlowCommandEncoder {
                     FlowCommand.CREATE,
                     FlowCommand.COMPLETE,
                     FlowCommand.TRANSITION,
+                    FlowCommand.RELEASE,
                     FlowCommand.FAIL,
                     FlowCommand.CANCEL,
                     FlowCommand.VALUE_PUT,
@@ -146,7 +147,9 @@ final class FlowCommandEncoder {
             payload = positional(command, args, List.of("value"));
         } else if (command == FlowCommand.TRANSITION) {
             payload = positional(command, args, List.of("id", "from_state", "to_state"));
-        } else if (command == FlowCommand.COMPLETE || command == FlowCommand.FAIL) {
+        } else if (command == FlowCommand.COMPLETE
+                || command == FlowCommand.FAIL
+                || command == FlowCommand.RELEASE) {
             payload = positional(command, args, List.of("id", "lease_token"));
         } else if (command == FlowCommand.CANCEL) {
             payload = positional(command, args, List.of("id"));

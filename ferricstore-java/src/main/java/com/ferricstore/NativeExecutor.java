@@ -348,20 +348,18 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     @Override
     public CompletableFuture<Object> executeAsync(List<Object> args) {
-        PreparedCommand prepared;
+        PreparedSingleStep step;
         try {
-            prepared = prepareCommand(args, true);
+            step = prepareSingleStep(args);
         } catch (RuntimeException failure) {
             return AsyncFutures.failed(notSent("failed to prepare native command", failure));
         }
-        if (prepared.flags() != 0) {
-            return requestWithRetryAsync(
-                    prepared.opcode(),
-                    prepared.laneId(),
-                    (byte[]) prepared.payload(),
-                    prepared.flags());
-        }
-        return requestWithRetryAsync(prepared.opcode(), prepared.laneId(), prepared.payload());
+        return requestWithRetryAsync(
+                step.opcode(),
+                step.laneId(),
+                step.body(),
+                step.flags(),
+                deadlineAfter(step.timeout()));
     }
 
     /**
@@ -371,26 +369,6 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
      */
     @Override
     public List<Object> pipeline(List<List<Object>> commands) {
-        if (dedicatedSession) {
-            return SessionCommandExecutor.super.pipeline(commands);
-        }
-        List<Object> results = new ArrayList<>(commands.size());
-        int start = 0;
-        for (int index = 0; index < commands.size(); index++) {
-            if (waitsOnServer(commands.get(index))) {
-                results.addAll(awaitPipeline(commands.subList(start, index)));
-                results.add(execute(commands.get(index)));
-                start = index + 1;
-            }
-        }
-        results.addAll(awaitPipeline(commands.subList(start, commands.size())));
-        return java.util.Collections.unmodifiableList(results);
-    }
-
-    private List<Object> awaitPipeline(List<List<Object>> commands) {
-        if (commands.size() == 1) {
-            return java.util.Collections.singletonList(execute(commands.get(0)));
-        }
         return AsyncFutures.await(
                 pipelineAsync(commands),
                 error ->
@@ -400,13 +378,49 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private static boolean waitsOnServer(List<Object> command) {
-        // Every such command has at least two arguments. An invalid one is refused when prepared.
-        if (command == null || command.size() < 3) {
-            return false;
+        return !BlockingBudget.NONE.equals(blockingBudget(command));
+    }
+
+    static BlockingBudget blockingBudget(List<Object> command) {
+        if (command == null || command.isEmpty()) {
+            return BlockingBudget.NONE;
         }
-        String name = Resp.string(command.get(0)).toUpperCase(Locale.ROOT);
-        return !BlockingBudget.NONE.equals(
-                BlockingBudget.of(name, command.subList(1, command.size())));
+        List<Object> effective = command;
+        while (effective.size() > 1
+                && "COMMAND_EXEC".equalsIgnoreCase(commandToken(effective.get(0)))) {
+            effective = effective.subList(1, effective.size());
+        }
+        if (effective.size() < 3) {
+            return BlockingBudget.NONE;
+        }
+        String name = commandToken(effective.get(0));
+        if (name == null || name.isBlank()) {
+            return BlockingBudget.NONE;
+        }
+        return BlockingBudget.of(
+                name.toUpperCase(Locale.ROOT), effective.subList(1, effective.size()));
+    }
+
+    private static String commandToken(Object value) {
+        if (value instanceof String text) {
+            return text;
+        }
+        if (value instanceof byte[] bytes) {
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+        return null;
+    }
+
+    private Duration effectiveRequestTimeout(List<Object> command) {
+        BlockingBudget budget = blockingBudget(command);
+        if (budget.disableDefault()) {
+            return null;
+        }
+        try {
+            return requestTimeout.plus(budget.extension());
+        } catch (ArithmeticException error) {
+            return null;
+        }
     }
 
     @Override
@@ -415,25 +429,34 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         if (commands.isEmpty()) {
             return CompletableFuture.completedFuture(List.of());
         }
-        List<PreparedPipelineBatch> batches = new ArrayList<>();
-        try {
-            int end;
-            for (int start = 0; start < commands.size(); start = end) {
-                end = pipelineBatchEnd(commands, start);
-                batches.add(preparePipelineBatch(commands.subList(start, end)));
+        if (draining.get() && !dedicatedSession) {
+            List<List<Object>> snapshot;
+            try {
+                snapshot = validateAndSnapshotPipeline(commands);
+            } catch (RuntimeException failure) {
+                return AsyncFutures.failed(notSent("failed to prepare native pipeline", failure));
             }
+            if (closed.get()) {
+                return AsyncFutures.failed(
+                        NativeProtocolException.notSent("native connection is closed"));
+            }
+            return pipelineOnReplacementAsync(snapshot);
+        }
+        List<PipelineStep> steps;
+        try {
+            steps = preparePipelineSteps(commands);
         } catch (RuntimeException failure) {
             return AsyncFutures.failed(notSent("failed to prepare native pipeline", failure));
         }
         List<Object> results = new ArrayList<>(commands.size());
         CompletableFuture<Void> sequence = CompletableFuture.completedFuture(null);
-        for (PreparedPipelineBatch batch : batches) {
+        for (PipelineStep step : steps) {
             sequence =
                     AsyncFutures.compose(
                             sequence,
                             ignored ->
                                     AsyncFutures.map(
-                                            executePipelineBatch(batch),
+                                            executePipelineStep(step),
                                             values -> {
                                                 results.addAll(values);
                                                 return null;
@@ -444,26 +467,176 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                 ignored -> java.util.Collections.unmodifiableList(new ArrayList<>(results)));
     }
 
+    private List<List<Object>> validateAndSnapshotPipeline(List<List<Object>> commands) {
+        List<List<Object>> snapshot = new ArrayList<>(commands.size());
+        for (List<Object> command : commands) {
+            List<Object> copy = List.copyOf(validatedCommand(command));
+            prepareCommand(copy, false);
+            snapshot.add(copy);
+        }
+        return List.copyOf(snapshot);
+    }
+
+    private CompletableFuture<List<Object>> pipelineOnReplacementAsync(
+            List<List<Object>> commands) {
+        CompletableFuture<List<Object>> result = new CompletableFuture<>();
+        Long deadlineNanos = deadlineAfter(requestTimeout);
+        Long remaining = remainingNanos(deadlineNanos);
+        if (remaining != null && remaining <= 0) {
+            result.completeExceptionally(requestTimeoutBeforeSend());
+            return result;
+        }
+        CompletableFuture<NativeExecutor> waitForReplacement = replacementAsync().copy();
+        if (remaining != null) {
+            waitForReplacement.orTimeout(remaining, TimeUnit.NANOSECONDS);
+        }
+        AtomicReference<CompletableFuture<List<Object>>> delegated = new AtomicReference<>();
+        result.whenComplete(
+                (ignored, failure) -> {
+                    if (result.isCancelled()) {
+                        CompletableFuture<List<Object>> current = delegated.get();
+                        if (current != null) {
+                            current.cancel(false);
+                        }
+                        waitForReplacement.cancel(false);
+                    }
+                });
+        waitForReplacement.whenComplete(
+                (next, failure) -> {
+                    if (failure != null) {
+                        Throwable error = AsyncFutures.unwrap(failure);
+                        if (error instanceof TimeoutException) {
+                            result.completeExceptionally(requestTimeoutBeforeSend(error));
+                        } else if (error instanceof NativeProtocolException protocol) {
+                            result.completeExceptionally(protocol.asNotSent());
+                        } else {
+                            result.completeExceptionally(
+                                    NativeProtocolException.notSent(
+                                            "failed to reconnect native connection", error));
+                        }
+                        return;
+                    }
+                    if (closed.get()) {
+                        result.completeExceptionally(
+                                NativeProtocolException.notSent("native connection is closed"));
+                        return;
+                    }
+                    CompletableFuture<List<Object>> current = next.pipelineAsync(commands);
+                    delegated.set(current);
+                    if (result.isCancelled()) {
+                        current.cancel(false);
+                        return;
+                    }
+                    current.whenComplete(
+                            (response, currentFailure) -> {
+                                if (currentFailure != null) {
+                                    result.completeExceptionally(
+                                            AsyncFutures.unwrap(currentFailure));
+                                } else {
+                                    result.complete(response);
+                                }
+                            });
+                });
+        return result;
+    }
+
+    private List<PipelineStep> preparePipelineSteps(List<List<Object>> commands) {
+        List<PipelineStep> steps = new ArrayList<>();
+        if (dedicatedSession) {
+            for (List<Object> command : commands) {
+                steps.add(prepareSingleStep(command));
+            }
+            return steps;
+        }
+        int start = 0;
+        for (int index = 0; index < commands.size(); index++) {
+            if (waitsOnServer(commands.get(index))) {
+                appendNonBlockingSteps(steps, commands.subList(start, index));
+                steps.add(prepareSingleStep(commands.get(index)));
+                start = index + 1;
+            }
+        }
+        appendNonBlockingSteps(steps, commands.subList(start, commands.size()));
+        return steps;
+    }
+
+    private void appendNonBlockingSteps(List<PipelineStep> steps, List<List<Object>> segment) {
+        int end;
+        for (int start = 0; start < segment.size(); start = end) {
+            end = pipelineBatchEnd(segment, start);
+            steps.add(preparePipelineBatch(segment.subList(start, end)));
+        }
+    }
+
+    private PreparedSingleStep prepareSingleStep(List<Object> command) {
+        PreparedCommand prepared = prepareCommand(command, true);
+        byte[] body =
+                prepared.flags() != 0
+                        ? (byte[]) prepared.payload()
+                        : encodeRequestBody(prepared.payload());
+        validateRequestBody(body);
+        return new PreparedSingleStep(
+                prepared.opcode(),
+                prepared.laneId(),
+                body,
+                prepared.flags(),
+                effectiveRequestTimeout(command));
+    }
+
+    private CompletableFuture<List<Object>> executePipelineStep(PipelineStep step) {
+        if (step instanceof PreparedSingleStep single) {
+            return AsyncFutures.map(
+                    requestWithRetryAsync(
+                            single.opcode(),
+                            single.laneId(),
+                            single.body(),
+                            single.flags(),
+                            deadlineAfter(single.timeout())),
+                    java.util.Collections::singletonList);
+        }
+        return executePipelineBatch((PreparedPipelineBatch) step);
+    }
+
     /** Ends a batch where the server's command limit or frame limit would be passed. */
     private int pipelineBatchEnd(List<List<Object>> commands, int start) {
         int last = Math.min(start + MAX_PIPELINE_COMMANDS, commands.size());
+        int frameLimit = effectiveMaxRequestFrameBytes();
         long bytes = PIPELINE_COMMAND_OVERHEAD_BYTES;
         for (int index = start; index < last; index++) {
             bytes += PIPELINE_COMMAND_OVERHEAD_BYTES + encodedBytesAtMost(commands.get(index));
-            if (bytes > maxRequestFrameBytes.get() && index > start) {
+            if (bytes > frameLimit && index > start) {
                 return index;
             }
         }
         return last;
     }
 
-    private static long encodedBytesAtMost(Object value) {
+    int maxRequestFrameBytesForTesting() {
+        return effectiveMaxRequestFrameBytes();
+    }
+
+    private int effectiveMaxRequestFrameBytes() {
+        CompletableFuture<NativeExecutor> nextFuture = replacement.get();
+        if (nextFuture != null && nextFuture.isDone() && !nextFuture.isCompletedExceptionally()) {
+            NativeExecutor next = nextFuture.join();
+            if (next != null) {
+                return next.effectiveMaxRequestFrameBytes();
+            }
+        }
+        return maxRequestFrameBytes.get();
+    }
+
+    static long encodedBytesAtMost(Object value) {
         long bytes = PIPELINE_VALUE_OVERHEAD_BYTES;
         if (value instanceof byte[] binary) {
             bytes += binary.length;
         } else if (value instanceof CharSequence text) {
             bytes += 3L * text.length();
         } else if (value instanceof List<?> values) {
+            for (Object item : values) {
+                bytes += encodedBytesAtMost(item);
+            }
+        } else if (value instanceof Object[] values) {
             for (Object item : values) {
                 bytes += encodedBytesAtMost(item);
             }
@@ -552,7 +725,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private CompletableFuture<List<Object>> executePipelineBatch(PreparedPipelineBatch batch) {
-        long deadlineNanos = deadlineAfter(requestTimeout);
+        Long deadlineNanos = deadlineAfter(requestTimeout);
         return AsyncFutures.map(
                 requestWithRetryAsync(
                         batch.opcode(), batch.laneId(), batch.body(), batch.flags(), deadlineNanos),
@@ -560,7 +733,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private List<Object> mapPipelineResponse(
-            Object value, PreparedPipelineBatch batch, long deadlineNanos) {
+            Object value, PreparedPipelineBatch batch, Long deadlineNanos) {
         try {
             List<Object> results =
                     switch (batch.responseType()) {
@@ -722,26 +895,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private CompletableFuture<Object> requestWithRetryAsync(
-            int opcode, long laneId, Object payload) {
-        byte[] body;
-        try {
-            body = NativeValueCodec.encode(payload, MAX_REQUEST_BYTES);
-            validateUnauthenticatedSize(body.length);
-        } catch (NativeProtocolException error) {
-            return AsyncFutures.failed(error.asNotSent());
-        } catch (RuntimeException error) {
-            return AsyncFutures.failed(notSent("failed to encode native request", error));
-        }
-        return requestWithRetryAsync(opcode, laneId, body, 0);
-    }
-
-    private CompletableFuture<Object> requestWithRetryAsync(
-            int opcode, long laneId, byte[] body, int flags) {
-        return requestWithRetryAsync(opcode, laneId, body, flags, deadlineAfter(requestTimeout));
-    }
-
-    private CompletableFuture<Object> requestWithRetryAsync(
-            int opcode, long laneId, byte[] body, int flags, long deadlineNanos) {
+            int opcode, long laneId, byte[] body, int flags, Long deadlineNanos) {
         return requestWithRetryAsync(
                 opcode, laneId, body, flags, deadlineNanos, NativeCompactClaimLayout.JOBS);
     }
@@ -751,7 +905,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             long laneId,
             byte[] body,
             int flags,
-            long deadlineNanos,
+            Long deadlineNanos,
             NativeCompactClaimLayout claimLayout) {
         try {
             validateRequestBody(body);
@@ -779,7 +933,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             byte[] body,
             int flags,
             int retries,
-            long deadlineNanos,
+            Long deadlineNanos,
             RetryOperation operation) {
         CompletableFuture<Object> result = operation.result();
         if (result.isDone()) {
@@ -835,7 +989,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             byte[] body,
             int flags,
             int retries,
-            long deadlineNanos,
+            Long deadlineNanos,
             RetryOperation operation,
             NativeResponseCodec.Response response) {
         CompletableFuture<Object> result = operation.result();
@@ -854,13 +1008,16 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                 result.completeExceptionally(FerricStoreErrors.map(error));
                 return;
             }
-            long remainingNanos = remainingNanos(deadlineNanos);
-            if (remainingNanos <= 0) {
+            Long remaining = remainingNanos(deadlineNanos);
+            if (remaining != null && remaining <= 0) {
                 result.completeExceptionally(requestTimeout());
                 return;
             }
             long retryDelayNanos =
-                    boundedRetryDelayNanos(NativeRetryPolicy.retryAfterMs(error), remainingNanos);
+                    remaining == null
+                            ? TimeUnit.MILLISECONDS.toNanos(NativeRetryPolicy.retryAfterMs(error))
+                            : boundedRetryDelayNanos(
+                                    NativeRetryPolicy.retryAfterMs(error), remaining);
             scheduleRetry(
                     opcode,
                     laneId,
@@ -881,7 +1038,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             byte[] body,
             int flags,
             int retries,
-            long deadlineNanos,
+            Long deadlineNanos,
             long retryDelayNanos,
             RetryOperation operation) {
         CompletableFuture<Object> result = operation.result();
@@ -1275,7 +1432,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             long laneId,
             byte[] body,
             int flags,
-            long deadlineNanos,
+            Long deadlineNanos,
             boolean priorAttemptSent) {
         return requestEncodedAsync(
                 opcode,
@@ -1292,7 +1449,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             long laneId,
             byte[] body,
             int flags,
-            long deadlineNanos,
+            Long deadlineNanos,
             boolean priorAttemptSent,
             NativeCompactClaimLayout claimLayout) {
         if (closed.get()) {
@@ -1344,26 +1501,27 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         claimLayout);
         pending.put(requestId, request);
 
-        wireResponse
-                .orTimeout(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS)
-                .whenComplete(
-                        (response, failure) -> {
-                            removePending(requestId, request);
-                            if (wireResponse.isCancelled()) {
-                                abortIncompleteWrite(request);
-                                return;
-                            }
-                            if (failure instanceof TimeoutException
-                                    || deadlineExpired(deadlineNanos)) {
-                                NativeProtocolException timeout = timeoutFailure(request, failure);
-                                result.completeExceptionally(timeout);
-                                abortIncompleteWrite(request);
-                            } else if (failure != null) {
-                                result.completeExceptionally(AsyncFutures.unwrap(failure));
-                            } else {
-                                result.complete(response);
-                            }
-                        });
+        Long remaining = remainingNanos(deadlineNanos);
+        if (remaining != null) {
+            wireResponse.orTimeout(remaining, TimeUnit.NANOSECONDS);
+        }
+        wireResponse.whenComplete(
+                (response, failure) -> {
+                    removePending(requestId, request);
+                    if (wireResponse.isCancelled()) {
+                        abortIncompleteWrite(request);
+                        return;
+                    }
+                    if (failure instanceof TimeoutException || deadlineExpired(deadlineNanos)) {
+                        NativeProtocolException timeout = timeoutFailure(request, failure);
+                        result.completeExceptionally(timeout);
+                        abortIncompleteWrite(request);
+                    } else if (failure != null) {
+                        result.completeExceptionally(AsyncFutures.unwrap(failure));
+                    } else {
+                        result.complete(response);
+                    }
+                });
         result.whenComplete(
                 (ignored, failure) -> {
                     if (result.isCancelled()) {
@@ -1395,18 +1553,20 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             long laneId,
             byte[] body,
             int flags,
-            long deadlineNanos,
+            Long deadlineNanos,
             boolean priorAttemptSent,
             NativeCompactClaimLayout claimLayout) {
         CompletableFuture<NativeResponseCodec.Response> result = new CompletableFuture<>();
-        long remaining = remainingNanos(deadlineNanos);
-        if (remaining <= 0) {
+        Long remaining = remainingNanos(deadlineNanos);
+        if (remaining != null && remaining <= 0) {
             result.completeExceptionally(
                     priorAttemptSent ? requestTimeout() : requestTimeoutBeforeSend());
             return result;
         }
         CompletableFuture<NativeExecutor> waitForReplacement = replacementAsync().copy();
-        waitForReplacement.orTimeout(remaining, TimeUnit.NANOSECONDS);
+        if (remaining != null) {
+            waitForReplacement.orTimeout(remaining, TimeUnit.NANOSECONDS);
+        }
         AtomicReference<CompletableFuture<NativeResponseCodec.Response>> delegated =
                 new AtomicReference<>();
         result.whenComplete(
@@ -1493,6 +1653,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                                         NativeProtocolException.notSent(
                                                 "native executor is closed"));
                             } else {
+                                maxRequestFrameBytes.set(next.maxRequestFrameBytes.get());
                                 negotiatedCapabilities.set(next.negotiatedCapabilities.get());
                                 created.complete(next);
                             }
@@ -1724,7 +1885,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES, capabilities.maxResponseBytes());
         assembler.reconfigure(effectiveLimit);
         maxFrameBytes.set(effectiveLimit);
-        maxRequestFrameBytes.set(NativeHelloContract.maxFrameBytes(helloValue));
+        maxRequestFrameBytes.set(
+                Math.min(MAX_REQUEST_BYTES, NativeHelloContract.maxFrameBytes(helloValue)));
         negotiatedCapabilities.set(capabilities);
 
         if (capabilities.authRequired() && endpoint.password() == null) {
@@ -1999,19 +2161,31 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return Math.min(TimeUnit.MILLISECONDS.toNanos(delayMs), remainingNanos);
     }
 
-    private long deadlineAfter(Duration timeout) {
-        long timeoutNanos = durationToNanos(timeout);
+    private Long deadlineAfter(Duration timeout) {
+        if (timeout == null) {
+            return null;
+        }
+        long timeoutNanos;
+        try {
+            timeoutNanos = timeout.toNanos();
+        } catch (ArithmeticException ignored) {
+            return null;
+        }
         long now = nanoTime.getAsLong();
         return now + timeoutNanos;
     }
 
-    private long remainingNanos(long deadlineNanos) {
+    private Long remainingNanos(Long deadlineNanos) {
+        if (deadlineNanos == null) {
+            return null;
+        }
         long remaining = deadlineNanos - nanoTime.getAsLong();
-        return remaining > 0 ? remaining : 0;
+        return remaining > 0 ? remaining : 0L;
     }
 
-    private boolean deadlineExpired(long deadlineNanos) {
-        return remainingNanos(deadlineNanos) <= 0;
+    private boolean deadlineExpired(Long deadlineNanos) {
+        Long remaining = remainingNanos(deadlineNanos);
+        return remaining != null && remaining <= 0;
     }
 
     private static NativeProtocolException requestTimeout() {
@@ -2075,13 +2249,20 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         FLOW_MANY
     }
 
+    private sealed interface PipelineStep permits PreparedSingleStep, PreparedPipelineBatch {}
+
+    private record PreparedSingleStep(
+            int opcode, long laneId, byte[] body, int flags, Duration timeout)
+            implements PipelineStep {}
+
     private record PreparedPipelineBatch(
             int opcode,
             long laneId,
             byte[] body,
             int flags,
             int expected,
-            PipelineResponseType responseType) {}
+            PipelineResponseType responseType)
+            implements PipelineStep {}
 
     private record PreparedCommand(int opcode, long laneId, Object payload, int flags) {}
 
@@ -2194,7 +2375,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private record PendingRequest(
             NativeFrame.Identity identity,
             CompletableFuture<NativeResponseCodec.Response> future,
-            long deadlineNanos,
+            Long deadlineNanos,
             AtomicBoolean sent,
             AtomicBoolean writeComplete,
             boolean priorAttemptSent,

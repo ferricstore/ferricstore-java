@@ -37,8 +37,12 @@ record BlockingBudget(Duration extension, boolean disableDefault) {
                     unitMillis = 1;
                 }
             }
-            case "FLOW.CLAIM_DUE", "FLOW.SCHEDULE.FIRE_DUE" -> {
-                timeout = namedBlockingTimeout(values);
+            case "FLOW.CLAIM_DUE", "FLOW.RECLAIM" -> {
+                timeout = claimBlockingTimeout(values);
+                unitMillis = 1;
+            }
+            case "FLOW.SCHEDULE.FIRE_DUE" -> {
+                timeout = scheduleBlockingTimeout(values);
                 unitMillis = 1;
             }
             default -> {
@@ -91,13 +95,89 @@ record BlockingBudget(Duration extension, boolean disableDefault) {
         return null;
     }
 
-    private static Object namedBlockingTimeout(List<Object> values) {
-        for (int index = 0; index + 1 < values.size(); index++) {
+    private static Object claimBlockingTimeout(List<Object> values) {
+        int index = 1;
+        while (index < values.size()) {
+            String option = argumentText(values.get(index)).toUpperCase(Locale.ROOT);
+            switch (option) {
+                case "BLOCK" -> {
+                    return index + 1 < values.size() ? values.get(index + 1) : null;
+                }
+                case "NOPAYLOAD" -> index++;
+                case "FULL" -> {
+                    if (index + 1 < values.size() && isBooleanToken(values.get(index + 1))) {
+                        index += 2;
+                    } else {
+                        index++;
+                    }
+                }
+                case "PAYLOAD" -> {
+                    if (index + 2 < values.size()
+                            && "MAXBYTES".equalsIgnoreCase(argumentText(values.get(index + 1)))) {
+                        index += 3;
+                    } else {
+                        index++;
+                    }
+                }
+                case "PARTITIONS", "PREFER_PARTITIONS", "STATES" -> {
+                    if (index + 1 >= values.size()) {
+                        return null;
+                    }
+                    Integer count = nonNegativeInt(values.get(index + 1));
+                    if (count == null || count > values.size() - (index + 2)) {
+                        return null;
+                    }
+                    index += 2 + count;
+                }
+                case "ATTRIBUTE", "ATTRIBUTE_MERGE" -> {
+                    if (index + 2 >= values.size()) {
+                        return null;
+                    }
+                    index += 3;
+                }
+                default -> {
+                    if (index + 1 >= values.size()) {
+                        return null;
+                    }
+                    index += 2;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object scheduleBlockingTimeout(List<Object> values) {
+        for (int index = 0; index + 1 < values.size(); index += 2) {
             if ("BLOCK".equalsIgnoreCase(argumentText(values.get(index)))) {
                 return values.get(index + 1);
             }
         }
         return null;
+    }
+
+    private static boolean isBooleanToken(Object value) {
+        if (value instanceof Boolean) {
+            return true;
+        }
+        if (value == null) {
+            return false;
+        }
+        return switch (argumentText(value).toUpperCase(Locale.ROOT)) {
+            case "1", "TRUE", "YES", "ON", "0", "FALSE", "NO", "OFF" -> true;
+            default -> false;
+        };
+    }
+
+    private static Integer nonNegativeInt(Object value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            int parsed = Integer.parseInt(argumentText(value));
+            return parsed >= 0 ? parsed : null;
+        } catch (NumberFormatException error) {
+            return null;
+        }
     }
 
     private static String argumentText(Object value) {

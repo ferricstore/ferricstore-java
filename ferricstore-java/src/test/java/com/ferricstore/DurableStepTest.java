@@ -905,6 +905,53 @@ final class DurableStepTest {
         assertTrue(commands.calls().isEmpty());
     }
 
+    @Test
+    @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
+    void preflightAsyncMarksLostClaimBeforeReturnedFutureCompletesOnAnotherThread()
+            throws Exception {
+        ExecutorService completer = Executors.newSingleThreadExecutor();
+        try {
+            for (FerricStoreException refusal :
+                    List.of(
+                            new StaleLeaseException("stale", null),
+                            new FlowNotFoundException("missing", null),
+                            new FlowWrongStateException("wrong state", null))) {
+                AsyncPreflightExecutor asyncExecutor = new AsyncPreflightExecutor();
+                FerricStoreClient client =
+                        FerricStoreClient.fromExecutor(asyncExecutor, new StringCodec());
+
+                CompletableFuture<DurableStepResult<String>> step =
+                        client.stepAsync(
+                                claim(),
+                                "charge-customer:v1",
+                                () -> CompletableFuture.completedFuture("unreachable"),
+                                "schedule_warning",
+                                String.class);
+
+                AtomicReference<Boolean> observedLostImmediately = new AtomicReference<>();
+                CountDownLatch callbackRan = new CountDownLatch(1);
+                step.whenComplete(
+                        (ignored, failure) -> {
+                            Throwable unwrapped = AsyncFutures.unwrap(failure);
+                            observedLostImmediately.set(
+                                    unwrapped instanceof FerricStoreException fse
+                                            && fse.lost("flow-1"));
+                            callbackRan.countDown();
+                        });
+
+                completer.execute(() -> asyncExecutor.failPreflight(refusal));
+
+                assertTrue(callbackRan.await(5, TimeUnit.SECONDS));
+                assertEquals(Boolean.TRUE, observedLostImmediately.get());
+                CompletionException error = assertThrows(CompletionException.class, step::join);
+                assertSame(refusal, error.getCause());
+                assertTrue(refusal.lost("flow-1"));
+            }
+        } finally {
+            completer.shutdownNow();
+        }
+    }
+
     private static ClaimedItem claim() {
         return claim("charge", "lease-1", 7);
     }
@@ -1012,6 +1059,25 @@ final class DurableStepTest {
         @Override
         public RequestDelivery delivery() {
             return null;
+        }
+    }
+
+    private static final class AsyncPreflightExecutor implements CommandExecutor {
+        private final CompletableFuture<Object> preflight = new CompletableFuture<>();
+
+        @Override
+        public Object execute(List<Object> args) {
+            throw new AssertionError("expected executeAsync");
+        }
+
+        @Override
+        public CompletableFuture<Object> executeAsync(List<Object> args) {
+            assertEquals("FLOW.EXTEND_LEASE", args.get(0));
+            return preflight.copy();
+        }
+
+        private void failPreflight(Throwable failure) {
+            preflight.completeExceptionally(failure);
         }
     }
 

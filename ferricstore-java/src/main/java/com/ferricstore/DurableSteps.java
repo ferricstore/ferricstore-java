@@ -292,15 +292,31 @@ final class DurableSteps {
                         "NOW",
                         now(options));
         append(command, "PARTITION", job.partitionKey());
+        CompletableFuture<FlowRecord> result = new CompletableFuture<>();
         CompletableFuture<Object> renewed = executeAsync(command);
-        renewed.whenComplete((response, failure) -> noteLostClaim(job, failure));
-        return AsyncFutures.map(
-                renewed,
-                response -> {
-                    FlowRecord current = Resp.optionalRecord(response, codec);
-                    validatePreflight(job, current);
-                    return current;
+        renewed.whenComplete(
+                (response, failure) -> {
+                    if (failure != null) {
+                        Throwable unwrapped = AsyncFutures.unwrap(failure);
+                        noteLostClaim(job, unwrapped);
+                        result.completeExceptionally(unwrapped);
+                        return;
+                    }
+                    try {
+                        FlowRecord current = Resp.optionalRecord(response, codec);
+                        validatePreflight(job, current);
+                        result.complete(current);
+                    } catch (RuntimeException error) {
+                        result.completeExceptionally(error);
+                    }
                 });
+        result.whenComplete(
+                (ignored, failure) -> {
+                    if (result.isCancelled()) {
+                        renewed.cancel(false);
+                    }
+                });
+        return result;
     }
 
     private CompletableFuture<ClaimedItem> continueAsync(

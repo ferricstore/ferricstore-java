@@ -69,17 +69,21 @@ final class HeldFlows {
         }
     }
 
-    /** Interrupts the handlers that still run and hands their Flows back. */
-    void expireDrain() {
-        List<ClaimedItem> running;
+    /** Interrupts the handlers that still run and claims their Flows for release. */
+    List<ClaimedItem> beginExpire() {
         lock.lock();
         try {
-            running = take(Phase.RUNNING);
+            List<ClaimedItem> running = take(Phase.RUNNING);
             interrupted |= !running.isEmpty();
             inFlight++;
+            return running;
         } finally {
             lock.unlock();
         }
+    }
+
+    /** Hands back the Flows taken by {@link #beginExpire()} and clears its in-flight mark. */
+    void finishExpire(List<ClaimedItem> running) {
         try {
             release(running);
         } finally {

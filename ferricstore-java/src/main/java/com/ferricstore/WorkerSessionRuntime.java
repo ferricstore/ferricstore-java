@@ -1,6 +1,7 @@
 package com.ferricstore;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -68,9 +69,10 @@ final class WorkerSessionRuntime implements AutoCloseable {
         // An interrupted thread cannot send the releases, so the interrupt waits.
         boolean interrupted = Thread.interrupted();
         try {
-            if (beginClosing()) {
+            CloseAction action = beginClosing();
+            if (action != CloseAction.IDLE) {
                 flows.beginDrain(reason);
-                if (!interrupted) {
+                if (action == CloseAction.WAIT && !interrupted) {
                     interrupted = awaitIdle(timeoutNanos - (System.nanoTime() - startedAt));
                 }
                 endDrain();
@@ -146,23 +148,24 @@ final class WorkerSessionRuntime implements AutoCloseable {
         }
     }
 
-    /** Stops further polls; {@code false} when none is running. */
-    private boolean beginClosing() {
+    /** Stops further polls; {@code IDLE} when none is running and cleanly closed. */
+    private CloseAction beginClosing() {
         stateLock.lock();
         try {
             if (state == State.OPEN) {
                 state = State.CLOSED;
                 executorLease.close();
-            }
-            if (state == State.CLOSED) {
-                return false;
+                return CloseAction.IDLE;
             }
             if (Objects.equals(activeCaller, Thread.currentThread())) {
                 throw new IllegalStateException(
                         "cannot drain a worker session from its active poll thread");
             }
+            if (state == State.CLOSED) {
+                return drained ? CloseAction.IDLE : CloseAction.EXPIRE;
+            }
             state = State.CLOSING;
-            return true;
+            return CloseAction.WAIT;
         } finally {
             stateLock.unlock();
         }
@@ -186,18 +189,22 @@ final class WorkerSessionRuntime implements AutoCloseable {
 
     /** Gives up on a poll that has not ended. It closes the executor once it does. */
     private void endDrain() {
+        List<ClaimedItem> running;
         stateLock.lock();
         try {
-            if (state == State.CLOSED) {
+            if (state == State.CLOSED && drained) {
                 return;
             }
-            drained = false;
-            state = State.CLOSED;
-            idle.signalAll();
+            running = flows.beginExpire();
+            if (state != State.CLOSED) {
+                drained = false;
+                state = State.CLOSED;
+                idle.signalAll();
+            }
         } finally {
             stateLock.unlock();
         }
-        flows.expireDrain();
+        flows.finishExpire(running);
     }
 
     private static long timeoutNanos(Duration timeout) {
@@ -214,6 +221,12 @@ final class WorkerSessionRuntime implements AutoCloseable {
         } catch (ArithmeticException ignored) {
             return Long.MAX_VALUE;
         }
+    }
+
+    private enum CloseAction {
+        IDLE,
+        WAIT,
+        EXPIRE
     }
 
     private enum State {
