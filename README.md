@@ -95,10 +95,14 @@ out-of-order responses without one waiting thread per request. HTTP/HTTPS uses
 `maxConcurrentRequests` limit. `maxPendingRequests` bounds overload queues for
 both transports and fails excess work before it can consume unbounded memory.
 The existing synchronous methods remain
-available and wait on the same asynchronous transport foundation. Native
-`pipelineAsync` overlaps independent commands and preserves result order;
-the synchronous native pipeline retains its established sequential semantics.
-HTTP sends either pipeline form as one ordered batch request. Use
+available and wait on the same asynchronous transport foundation.
+
+`pipeline` and `pipelineAsync` send the commands as ordered batches and return
+the answers in the same order: one HTTP request, or on native TCP/TLS one
+request for up to 1,024 commands, or fewer when they would not fit the server's
+frame limit. A refused command does not stop the ones after it in its batch; the
+pipeline then throws the first refusal. On native TCP/TLS, `pipeline` sends a
+command that waits on the server, such as a claim with `BLOCK`, by itself. Use
 `thenApplyAsync`/`thenComposeAsync` with an application executor when a
 completion performs blocking or expensive application work.
 

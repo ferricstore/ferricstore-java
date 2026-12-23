@@ -49,6 +49,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private static final int DATA_LANES = 32;
     private static final int MAX_PIPELINE_COMMANDS = 1_024;
     private static final int MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+    // More than the names, numbers and keys the codecs add around a value or a command.
+    private static final int PIPELINE_VALUE_OVERHEAD_BYTES = 32;
+    private static final int PIPELINE_COMMAND_OVERHEAD_BYTES = 256;
     private static final int MAX_BUFFERED_EVENTS = 1_024;
     private static final Object CLOSED_EVENT = new Object();
     private static final String GOAWAY_MESSAGE = "native connection is draining after GOAWAY";
@@ -105,6 +108,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private final BlockingQueue<Object> events = new ArrayBlockingQueue<>(MAX_BUFFERED_EVENTS);
     private final AtomicReference<RuntimeException> eventFailure = new AtomicReference<>();
 
+    private final AtomicInteger maxRequestFrameBytes =
+            new AtomicInteger(NativeProtocol.DEFAULT_MAX_REQUEST_FRAME_BYTES);
     private final AtomicInteger maxFrameBytes =
             new AtomicInteger(NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES);
     private final AtomicReference<NegotiatedCapabilities> negotiatedCapabilities =
@@ -359,6 +364,51 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return requestWithRetryAsync(prepared.opcode(), prepared.laneId(), prepared.payload());
     }
 
+    /**
+     * Sends the commands in batches, in order, and returns their answers. A command that asks the
+     * server to wait goes alone, so that its wait does not use up the timeout of the others. A
+     * transaction queues commands one by one, so its session sends them that way.
+     */
+    @Override
+    public List<Object> pipeline(List<List<Object>> commands) {
+        if (dedicatedSession) {
+            return SessionCommandExecutor.super.pipeline(commands);
+        }
+        List<Object> results = new ArrayList<>(commands.size());
+        int start = 0;
+        for (int index = 0; index < commands.size(); index++) {
+            if (waitsOnServer(commands.get(index))) {
+                results.addAll(awaitPipeline(commands.subList(start, index)));
+                results.add(execute(commands.get(index)));
+                start = index + 1;
+            }
+        }
+        results.addAll(awaitPipeline(commands.subList(start, commands.size())));
+        return java.util.Collections.unmodifiableList(results);
+    }
+
+    private List<Object> awaitPipeline(List<List<Object>> commands) {
+        if (commands.size() == 1) {
+            return java.util.Collections.singletonList(execute(commands.get(0)));
+        }
+        return AsyncFutures.await(
+                pipelineAsync(commands),
+                error ->
+                        new NativeProtocolException(
+                                "native pipeline was interrupted after sending; outcome is unknown",
+                                error));
+    }
+
+    private static boolean waitsOnServer(List<Object> command) {
+        // Every such command has at least two arguments. An invalid one is refused when prepared.
+        if (command == null || command.size() < 3) {
+            return false;
+        }
+        String name = Resp.string(command.get(0)).toUpperCase(Locale.ROOT);
+        return !BlockingBudget.NONE.equals(
+                BlockingBudget.of(name, command.subList(1, command.size())));
+    }
+
     @Override
     public CompletableFuture<List<Object>> pipelineAsync(List<List<Object>> commands) {
         Objects.requireNonNull(commands, "commands");
@@ -367,8 +417,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
         List<PreparedPipelineBatch> batches = new ArrayList<>();
         try {
-            for (int start = 0; start < commands.size(); start += MAX_PIPELINE_COMMANDS) {
-                int end = Math.min(start + MAX_PIPELINE_COMMANDS, commands.size());
+            int end;
+            for (int start = 0; start < commands.size(); start = end) {
+                end = pipelineBatchEnd(commands, start);
                 batches.add(preparePipelineBatch(commands.subList(start, end)));
             }
         } catch (RuntimeException failure) {
@@ -391,6 +442,37 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return AsyncFutures.map(
                 sequence,
                 ignored -> java.util.Collections.unmodifiableList(new ArrayList<>(results)));
+    }
+
+    /** Ends a batch where the server's command limit or frame limit would be passed. */
+    private int pipelineBatchEnd(List<List<Object>> commands, int start) {
+        int last = Math.min(start + MAX_PIPELINE_COMMANDS, commands.size());
+        long bytes = PIPELINE_COMMAND_OVERHEAD_BYTES;
+        for (int index = start; index < last; index++) {
+            bytes += PIPELINE_COMMAND_OVERHEAD_BYTES + encodedBytesAtMost(commands.get(index));
+            if (bytes > maxRequestFrameBytes.get() && index > start) {
+                return index;
+            }
+        }
+        return last;
+    }
+
+    private static long encodedBytesAtMost(Object value) {
+        long bytes = PIPELINE_VALUE_OVERHEAD_BYTES;
+        if (value instanceof byte[] binary) {
+            bytes += binary.length;
+        } else if (value instanceof CharSequence text) {
+            bytes += 3L * text.length();
+        } else if (value instanceof List<?> values) {
+            for (Object item : values) {
+                bytes += encodedBytesAtMost(item);
+            }
+        } else if (value instanceof Map<?, ?> entries) {
+            for (Map.Entry<?, ?> entry : entries.entrySet()) {
+                bytes += encodedBytesAtMost(entry.getKey()) + encodedBytesAtMost(entry.getValue());
+            }
+        }
+        return bytes;
     }
 
     @SuppressWarnings("PMD.AvoidInstantiatingObjectsInLoops")
@@ -1642,6 +1724,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES, capabilities.maxResponseBytes());
         assembler.reconfigure(effectiveLimit);
         maxFrameBytes.set(effectiveLimit);
+        maxRequestFrameBytes.set(NativeHelloContract.maxFrameBytes(helloValue));
         negotiatedCapabilities.set(capabilities);
 
         if (capabilities.authRequired() && endpoint.password() == null) {

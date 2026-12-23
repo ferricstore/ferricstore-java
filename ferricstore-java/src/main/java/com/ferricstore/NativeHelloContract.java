@@ -58,6 +58,21 @@ final class NativeHelloContract {
                 Boolean.TRUE.equals(capabilities.get("claim_preference")));
     }
 
+    /** The largest request body the server takes in one frame; older servers may not tell. */
+    static int maxFrameBytes(Object raw) {
+        Map<String, Object> hello = requiredMap(raw, "HELLO response is not a map");
+        Map<String, Object> capabilities = requiredNestedMap(hello, "capabilities");
+        Object declared = requiredNestedMap(capabilities, "limits").get("max_frame_bytes");
+        if (declared == null) {
+            return NativeProtocol.DEFAULT_MAX_REQUEST_FRAME_BYTES;
+        }
+        long limit = integer(declared, "limits.max_frame_bytes");
+        if (limit <= 0) {
+            throw incompatible("HELLO limits.max_frame_bytes must be a positive integer");
+        }
+        return (int) Math.min(limit, Integer.MAX_VALUE);
+    }
+
     private static Map<String, Object> requiredNestedMap(Map<String, Object> parent, String field) {
         Object value = parent.get(field);
         if (!(value instanceof Map<?, ?>)) {

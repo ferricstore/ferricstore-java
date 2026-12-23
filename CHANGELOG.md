@@ -37,6 +37,15 @@
   `DurableMutationOutcomeUnknownException`. A workflow handler that gets such an error about another
   Flow still has its own Flow retried.
 
+- **Changed**: over native TCP/TLS, the blocking `FerricStoreClient.pipeline` sends its commands as
+  one batch, as `pipelineAsync` and HTTP do. It used to send one, wait for the answer and send the
+  next. The commands still run in order, but one that is refused no longer stops those after it in
+  its batch: they run, and the pipeline throws the first refusal. The answers of a batch have to fit
+  the server's response limit (64 MiB by default) together. A command that waits on the server, such
+  as a claim with `BLOCK`, still goes alone, and a transaction still queues one command at a time.
+- Fixed: a native pipeline larger than the server's frame limit (16 MiB by default) is sent as
+  several batches. `pipelineAsync` sent it as one, and the server closed the connection.
+
 ## 0.7.0 - 2026-12-12
 
 - `FerricStoreClient.completeAndClaim` / `completeAndClaimAsync` (`CompleteAndClaimOptions`,
