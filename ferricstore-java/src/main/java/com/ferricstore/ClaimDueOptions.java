@@ -31,8 +31,14 @@ public record ClaimDueOptions(
         /** Fork group of the arm to claim (FerricStore 0.12.25+); set with forkArm. */
         String forkGroup,
         /** Fork arm to claim; set with forkGroup. */
-        String forkArm) {
+        String forkArm,
+        /** Partitions to take Flows from first, best first ({@code ferricstore2} 0.2.12+). */
+        List<String> preferPartitions,
+        /** Bounds the preference; null means the server's default of 60,000. */
+        Long preferWindowMs) {
     public ClaimDueOptions {
+        preferPartitions = ClaimPreference.requirePartitions(preferPartitions);
+        FlowValidation.requireOptionalPositive(preferWindowMs, "preferWindowMs");
         states = ImmutableCopies.list(states);
         partitionKeys = ImmutableCopies.list(partitionKeys);
         values = ImmutableCopies.list(values);
@@ -85,6 +91,57 @@ public record ClaimDueOptions(
                 null);
     }
 
+    /** Options without a preference, as before claims could prefer partitions. */
+    public ClaimDueOptions(
+            String type,
+            String state,
+            List<String> states,
+            String worker,
+            String partitionKey,
+            List<String> partitionKeys,
+            long leaseMs,
+            int limit,
+            long nowMs,
+            Long blockMs,
+            Long priority,
+            Boolean reclaimExpired,
+            Long reclaimRatio,
+            Boolean payload,
+            Long payloadMaxBytes,
+            List<String> values,
+            Long valueMaxBytes,
+            boolean jobOnly,
+            boolean includeState,
+            boolean includeAttributes,
+            String forkGroup,
+            String forkArm) {
+        this(
+                type,
+                state,
+                states,
+                worker,
+                partitionKey,
+                partitionKeys,
+                leaseMs,
+                limit,
+                nowMs,
+                blockMs,
+                priority,
+                reclaimExpired,
+                reclaimRatio,
+                payload,
+                payloadMaxBytes,
+                values,
+                valueMaxBytes,
+                jobOnly,
+                includeState,
+                includeAttributes,
+                forkGroup,
+                forkArm,
+                null,
+                null);
+    }
+
     public static Builder builder(String type, String worker) {
         return new Builder(type, worker);
     }
@@ -112,6 +169,8 @@ public record ClaimDueOptions(
         private boolean includeAttributes;
         private String forkGroup;
         private String forkArm;
+        private List<String> preferPartitions = List.of();
+        private Long preferWindowMs;
 
         private Builder(String type, String worker) {
             this.type = type;
@@ -234,6 +293,27 @@ public record ClaimDueOptions(
             return this;
         }
 
+        /**
+         * Takes Flows from these partitions first, best first; the others follow once those have
+         * none due ({@code ferricstore2} 0.2.12+). At most 16, each one the claim takes from: claim
+         * partition key {@code ANY} or list them in {@link #partitionKeys(List)}. Null or empty
+         * prefers nothing.
+         */
+        public Builder preferPartitions(List<String> values) {
+            this.preferPartitions = ClaimPreference.requirePartitions(values);
+            return this;
+        }
+
+        /**
+         * Bounds the preference: no Flow is passed over for a preferred one that fell due this many
+         * milliseconds or more after it. The server's default is 60,000.
+         */
+        public Builder preferWindowMs(long value) {
+            FlowValidation.requirePositive(value, "preferWindowMs");
+            this.preferWindowMs = value;
+            return this;
+        }
+
         public ClaimDueOptions build() {
             return new ClaimDueOptions(
                     type,
@@ -257,7 +337,9 @@ public record ClaimDueOptions(
                     includeState,
                     includeAttributes,
                     forkGroup,
-                    forkArm);
+                    forkArm,
+                    preferPartitions,
+                    preferWindowMs);
         }
     }
 }

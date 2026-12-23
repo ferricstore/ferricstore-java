@@ -1,5 +1,6 @@
 package com.ferricstore;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -11,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -18,6 +20,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,6 +29,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 
 final class NativeCompleteAndClaimAndPushTest {
@@ -371,7 +376,153 @@ final class NativeCompleteAndClaimAndPushTest {
         }
     }
 
+    @Test
+    void aServerThatReadsPreferencesGetsThemCompact() throws Exception {
+        ClaimDueOptions claim =
+                ClaimDueOptions.builder("wf", "w1")
+                        .partitionKey("ANY")
+                        .preferPartitions(List.of("m-b", "m-a"))
+                        .preferWindowMs(5_000)
+                        .build();
+        byte[] body =
+                NativeCompactFlowRequestCodec.encodeClaimDue(claim, claim.leaseMs(), claim.limit());
+
+        List<NativeFrame> sent =
+                requestsTo(
+                        helloMap(true, true, true),
+                        client -> {
+                            client.claimJobs(claim);
+                            assertThrows(
+                                    NativeProtocolException.class,
+                                    () ->
+                                            client.completeAndClaim(
+                                                    CompleteAndClaimOptions.builder(claim)
+                                                            .noFallback(true)
+                                                            .build()));
+                            client.openPushSubscription(
+                                            PushSubscriptionOptions.builder(claim)
+                                                    .maxBatch(1)
+                                                    .build())
+                                    .close();
+                        });
+
+        assertEquals(
+                List.of(
+                        NativeProtocol.OP_FLOW_CLAIM_DUE,
+                        NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM,
+                        NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE,
+                        NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE),
+                sent.stream().map(frame -> frame.identity().opcode()).toList());
+        for (NativeFrame frame : sent.subList(0, 3)) {
+            byte[] end = frame.body();
+            assertArrayEquals(body, Arrays.copyOfRange(end, end.length - body.length, end.length));
+        }
+    }
+
+    @Test
+    void aServerThatCannotPreferIsNotAskedTo() throws Exception {
+        ClaimDueOptions claim =
+                ClaimDueOptions.builder("wf", "w1")
+                        .partitionKey("ANY")
+                        .preferPartitions(List.of("m-a"))
+                        .build();
+        List<Consumer<FerricStoreClient>> claims =
+                List.of(
+                        client -> client.claimDue(claim),
+                        client -> client.claimJobs(claim),
+                        client -> client.reclaim(claim),
+                        client -> client.reclaimJobs(claim),
+                        client ->
+                                client.openPushSubscription(
+                                        PushSubscriptionOptions.builder(claim).build()));
+        CompleteManyOptions complete =
+                CompleteManyOptions.builder(List.of(new ClaimedItem("job-a", "tok-a", 1L, "p1")))
+                        .build();
+
+        List<NativeFrame> sent =
+                requestsTo(
+                        helloMap(true, true, false),
+                        client -> {
+                            for (Consumer<FerricStoreClient> attempt : claims) {
+                                assertThrows(
+                                        ClaimPreferenceUnsupportedException.class,
+                                        () -> attempt.accept(client));
+                            }
+                            assertThrows(
+                                    FlowCompleteAndClaimUnsupportedException.class,
+                                    () ->
+                                            client.completeAndClaim(
+                                                    CompleteAndClaimOptions.builder(claim)
+                                                            .complete(complete)
+                                                            .noFallback(true)
+                                                            .build()));
+                            CompleteAndClaimResult result =
+                                    client.completeAndClaim(
+                                            CompleteAndClaimOptions.builder(claim)
+                                                    .complete(complete)
+                                                    .build());
+                            assertEquals(1, result.completed());
+                            assertInstanceOf(
+                                    ClaimPreferenceUnsupportedException.class, result.claimError());
+                        });
+
+        assertEquals(
+                List.of(0x0210), sent.stream().map(frame -> frame.identity().opcode()).toList());
+    }
+
+    /** What {@code use} sends to a server that says {@code hello} and answers OK to the rest. */
+    private static List<NativeFrame> requestsTo(
+            Map<String, Object> hello, Consumer<FerricStoreClient> use) throws Exception {
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<List<NativeFrame>> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket socket = server.accept()) {
+                                    writeResponse(
+                                            socket,
+                                            readRequest(socket).identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            hello);
+                                    return answeredRequests(socket);
+                                }
+                            });
+            try (FerricStoreClient client =
+                    FerricStoreClient.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                use.accept(client);
+            }
+            return served.get(5, TimeUnit.SECONDS);
+        } finally {
+            tasks.shutdownNow();
+        }
+    }
+
+    private static List<NativeFrame> answeredRequests(Socket socket) throws IOException {
+        List<NativeFrame> requests = new ArrayList<>();
+        try {
+            while (true) {
+                NativeFrame request = readRequest(socket);
+                requests.add(request);
+                boolean claim = request.identity().opcode() == NativeProtocol.OP_FLOW_CLAIM_DUE;
+                writeResponse(
+                        socket,
+                        request.identity(),
+                        0,
+                        NativeProtocol.STATUS_OK,
+                        claim ? List.of() : "OK");
+            }
+        } catch (EOFException closed) {
+            return requests;
+        }
+    }
+
     private static Map<String, Object> helloMap(boolean completeClaim, boolean push) {
+        return helloMap(completeClaim, push, false);
+    }
+
+    private static Map<String, Object> helloMap(
+            boolean completeClaim, boolean push, boolean claimPreference) {
         Map<String, Object> codecs = new LinkedHashMap<>();
         codecs.put("kv_mget_v1", List.of(0x0104L, 0x020CL));
         codecs.put("ok_list_v1", List.of(0x020FL, 0x0210L));
@@ -388,6 +539,9 @@ final class NativeCompleteAndClaimAndPushTest {
         Map<String, Object> caps = new LinkedHashMap<>();
         caps.put("limits", Map.of("max_response_bytes", 1_048_576L));
         caps.put("response_codecs", Map.of("compact_response_opcodes", codecs));
+        if (claimPreference) {
+            caps.put("claim_preference", true);
+        }
         Map<String, Object> hello = new LinkedHashMap<>();
         hello.put("protocol", "ferricstore-native");
         hello.put("version", 1L);
