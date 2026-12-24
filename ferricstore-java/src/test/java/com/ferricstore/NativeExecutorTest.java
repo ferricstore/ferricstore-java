@@ -1591,6 +1591,64 @@ final class NativeExecutorTest {
     }
 
     @Test
+    void cancellationWhileTheWriteIsUnderWayKeepsTheConnectionOnceItIsComplete() throws Exception {
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        ExecutorService tasks = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    tasks.submit(
+                            () -> {
+                                try (Socket socket = server.accept()) {
+                                    NativeFrame hello = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            hello.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            hello(false, 4096));
+                                    assertTrue(releaseRead.await(5, TimeUnit.SECONDS));
+                                    NativeFrame cancelled = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            cancelled.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            "ignored");
+                                    NativeFrame next = readRequest(socket);
+                                    writeResponse(
+                                            socket,
+                                            next.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            commandArgument(next));
+                                }
+                                return null;
+                            });
+
+            try (NativeExecutor executor =
+                    NativeExecutor.connectWithOptions(
+                            "ferric://127.0.0.1:" + server.getLocalPort(),
+                            NativeTransportOptions.defaults())) {
+                CompletableFuture<Object> cancelled =
+                        executor.executeAsync(List.of("SET", "big", new byte[16 * 1024 * 1024]));
+                assertTrue(executor.awaitDataWriteStartedForTesting(Duration.ofSeconds(5)));
+                assertTrue(cancelled.cancel(false));
+                releaseRead.countDown();
+
+                assertEquals(
+                        "still-usable",
+                        text(
+                                executor.executeAsync(List.of("ECHO", "still-usable"))
+                                        .get(5, TimeUnit.SECONDS)));
+            }
+            served.get(5, TimeUnit.SECONDS);
+        } finally {
+            releaseRead.countDown();
+            tasks.shutdownNow();
+        }
+    }
+
+    @Test
     void cancellationClosesNativeTransportWhenTheWriteIsBlocked() throws Exception {
         CountDownLatch releaseRead = new CountDownLatch(1);
         ExecutorService tasks = Executors.newSingleThreadExecutor();
@@ -1609,6 +1667,7 @@ final class NativeExecutorTest {
                                 List.of("SET", "blocked", new byte[48 * 1024 * 1024]));
                 assertTrue(executor.awaitDataWriteStartedForTesting(Duration.ofSeconds(5)));
                 assertTrue(request.cancel(false));
+                assertConnectionCloses(executor);
                 releaseRead.countDown();
                 served.get(5, TimeUnit.SECONDS);
             }
@@ -1644,6 +1703,8 @@ final class NativeExecutorTest {
                 NativeProtocolException timeout =
                         assertInstanceOf(NativeProtocolException.class, failure.getCause());
                 assertEquals(RequestDelivery.UNKNOWN, timeout.delivery());
+                expired.set(false);
+                assertConnectionCloses(executor);
                 releaseRead.countDown();
                 served.get(5, TimeUnit.SECONDS);
             }
@@ -3286,6 +3347,12 @@ final class NativeExecutorTest {
                     }
                     return null;
                 });
+    }
+
+    /** A request behind the blocked write fails, though the peer has read nothing. */
+    private static void assertConnectionCloses(NativeExecutor executor) {
+        CompletableFuture<Object> behind = executor.executeAsync(List.of("ECHO", "behind"));
+        assertThrows(ExecutionException.class, () -> behind.get(5, TimeUnit.SECONDS));
     }
 
     private static void closeExecutor(NativeExecutor executor) {

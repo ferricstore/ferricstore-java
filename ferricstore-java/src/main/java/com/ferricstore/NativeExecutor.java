@@ -74,6 +74,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                     "UNWATCH",
                     "WATCH");
 
+    /** How long the write of a request may still take after its caller gave up on it. */
+    private static final Duration ABANDONED_WRITE_GRACE = Duration.ofMillis(250);
+
     private final Socket socket;
     private final InputStream input;
     private final OutputStream output;
@@ -1730,16 +1733,40 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return false;
     }
 
+    /**
+     * Closes the connection when a request its caller gave up on stays half written, since nothing
+     * else can be sent after a part of a frame. Most such writes are complete a moment later, or
+     * are already and only the note of it is missing, so they get {@link #ABANDONED_WRITE_GRACE}
+     * first: the connection is shared, and closing it fails the requests of everybody else.
+     */
     private void abortIncompleteWrite(PendingRequest request) {
-        boolean incomplete;
+        if (!writeIncomplete(request)) {
+            return;
+        }
+        try {
+            retryExecutor.schedule(
+                    () -> {
+                        if (writeIncomplete(request)) {
+                            failInterruptedWrite();
+                        }
+                    },
+                    ABANDONED_WRITE_GRACE.toMillis(),
+                    TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException closing) {
+            failInterruptedWrite();
+        }
+    }
+
+    private static boolean writeIncomplete(PendingRequest request) {
         synchronized (request) {
-            incomplete = request.sent().get() && !request.writeComplete().get();
+            return request.sent().get() && !request.writeComplete().get();
         }
-        if (incomplete) {
-            failTransport(
-                    new NativeProtocolException(
-                            "native request write was interrupted; connection was closed"));
-        }
+    }
+
+    private void failInterruptedWrite() {
+        failTransport(
+                new NativeProtocolException(
+                        "native request write was interrupted; connection was closed"));
     }
 
     private static RuntimeException notSent(String message, RuntimeException failure) {
