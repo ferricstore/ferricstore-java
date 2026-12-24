@@ -9,7 +9,7 @@ package com.ferricstore;
  * continues from what is stored. {@link WorkflowWorker} does this for you.
  *
  * <pre>{@code
- * for (ClaimedItem job : client.claimJobs(ClaimDueOptions.builder("ship-order", "worker-1").build())) {
+ * for (FlowRecord job : client.claimDue(ClaimDueOptions.builder("ship-order", "worker-1").build())) {
  *     try {
  *         client.advance(job, "packed");
  *     } catch (DurableMutationOutcomeUnknownException unknown) {

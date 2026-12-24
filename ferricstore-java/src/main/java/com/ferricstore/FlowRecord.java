@@ -311,7 +311,12 @@ public record FlowRecord(
                 raw);
     }
 
-    /** Returns the logical workflow state for an actively claimed flow. */
+    /**
+     * The state a Flow was claimed from. While a worker holds it, {@link #state()} is {@code
+     * running}, and this says which step that is.
+     *
+     * @return the state, or {@code null} when nobody holds the Flow
+     */
     @Override
     public String runState() {
         Object value = raw.get("run_state");

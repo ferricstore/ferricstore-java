@@ -24,8 +24,9 @@ import java.util.Map;
  * @param error what went wrong, encoded by the client's codec; it is kept with the Flow
  * @param payload a new payload; {@code null} keeps the present one
  * @param ttlMs keep the Flow this long from now, in milliseconds; {@code null} means its retention
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param values named values to store with the Flow in the same step
  * @param valueRefs named values to store by reference in the same step
  * @param mutationFields changes to attributes and named values in the same step; {@code null} for
@@ -150,7 +151,8 @@ public record FailOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -161,9 +163,9 @@ public record FailOptions(
         }
 
         /**
-         * Stores a named value with the Flow in the same step, for later steps to read. A name that
-         * is taken keeps its value unless you allow the change with {@link
-         * FlowMutationFields.Builder#overrideValue(String)}.
+         * Stores a named value with the Flow in the same step, for later steps to read. When the
+         * Flow has another value under this name, the whole command is refused, unless you allow
+         * the change with {@link FlowMutationFields.Builder#overrideValue(String)}.
          *
          * @param name up to 256 bytes
          * @param value any object your codec can encode
@@ -175,7 +177,8 @@ public record FailOptions(
         }
 
         /**
-         * Gives the Flow a named value that is stored already, in the same step.
+         * Gives the Flow a named value that is stored already, in the same step. It must be in the
+         * Flow's partition.
          *
          * @param name the name in this Flow
          * @param value the reference

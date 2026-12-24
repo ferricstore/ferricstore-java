@@ -9,12 +9,15 @@ package com.ferricstore;
  *
  * <pre>{@code
  * ClaimDueOptions near = ClaimDueOptions.builder("ship-order", "worker-1")
+ *         .partitionKey("ANY")
  *         .preferPartitions(List.of("customer-7"))
  *         .build();
  * try {
  *     client.claimJobs(near);
  * } catch (ClaimPreferenceUnsupportedException older) {
- *     client.claimJobs(ClaimDueOptions.builder("ship-order", "worker-1").build());
+ *     client.claimJobs(ClaimDueOptions.builder("ship-order", "worker-1")
+ *             .partitionKey("ANY")
+ *             .build());
  * }
  * }</pre>
  */

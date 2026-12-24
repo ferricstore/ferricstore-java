@@ -53,7 +53,8 @@ import java.util.Map;
  * @param maxActiveMs how long each child may take in all; {@code null} for what the type says
  * @param values named values for every child
  * @param valueRefs named values for every child that are stored already
- * @param nowMs "now" in milliseconds since 1970, for tests; 0 means the clock of this machine
+ * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
+ *     started with {@code --client-clock true}); 0 means the clock of this machine
  */
 public record SpawnChildrenOptions(
         String parentFlowId,
@@ -332,7 +333,7 @@ public record SpawnChildrenOptions(
 
         /**
          * Gives every child a named value that is stored already, so a large text is stored once
-         * for all.
+         * for all. The value must be in the partition of the children.
          *
          * @param name the name in each child
          * @param ref the reference, from {@link FerricStoreClient#valuePut(Object, String, String,
@@ -345,7 +346,7 @@ public record SpawnChildrenOptions(
         }
 
         /**
-         * Gives every child named values that are stored already.
+         * Gives every child named values that are stored already, in the partition of the children.
          *
          * @param valueRefs the references by name
          * @return this builder
@@ -356,7 +357,8 @@ public record SpawnChildrenOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder

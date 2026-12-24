@@ -33,8 +33,9 @@ import java.util.Map;
  * @param rootFlowId a note of the first Flow of the family; its own id when {@code null}
  * @param correlationId an id of your own, such as a request id, to find it by
  * @param runAtMs not to be claimed before this time, in milliseconds since 1970; 0 means now
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param priority 0, 1 or 2; a higher one is claimed first. {@code null} means 0
  * @param idempotent {@code true} accepts a second create with the same content
  * @param retentionTtlMs how long to keep the Flow after it has ended, in milliseconds; {@code null}
@@ -230,7 +231,8 @@ public record CreateOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -258,7 +260,7 @@ public record CreateOptions(
          *
          * <p>Without it a second create throws {@link FlowAlreadyExistsException}. With it, the
          * same id with <em>other</em> content is still refused, with a {@link FerricStoreException}
-         * that says "idempotency conflict".
+         * that says "idempotency conflict". The bytes count: see {@link JsonCodec} for maps.
          *
          * @param value {@code true} to accept the repeat; the default is {@code false}
          * @return this builder
@@ -381,7 +383,7 @@ public record CreateOptions(
 
         /**
          * Gives the Flow a named value that is stored already, so many Flows can share one large
-         * input.
+         * input. Value and Flow must have the same {@link #partitionKey(String)}.
          *
          * @param name the name in this Flow
          * @param ref the {@code ref} that {@link FerricStoreClient#valuePut(Object, String, String,
@@ -394,7 +396,7 @@ public record CreateOptions(
         }
 
         /**
-         * Gives the Flow several named values that are stored already.
+         * Gives the Flow several named values that are stored already, in the same partition.
          *
          * @param valueRefs names and references
          * @return this builder

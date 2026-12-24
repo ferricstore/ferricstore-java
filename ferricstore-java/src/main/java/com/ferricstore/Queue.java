@@ -23,11 +23,12 @@ public final class Queue {
 
     /**
      * Puts one job in. It is stored before this method returns. Putting the same job in twice is
-     * fine and makes one job.
+     * fine and makes one job, as long as the payload has the same bytes. A map with several entries
+     * can come out in another order: {@link JsonCodec} says what to do.
      *
      * <pre>{@code
      * new QueueClient(client).queue("send-email")
-     *         .enqueue("receipt-order-1001", Map.of("to", "ann@example.com", "order", 1001));
+     *         .enqueue("receipt-order-1001", Map.of("to", "ann@example.com"));
      * }</pre>
      *
      * @param id the job's name. Build it from what the job is about, so the same job gets the same

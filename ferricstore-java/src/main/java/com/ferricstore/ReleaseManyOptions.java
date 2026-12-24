@@ -21,8 +21,9 @@ import java.util.List;
  * @param items the claimed Flows
  * @param runAtMs not to be claimed before this time, in milliseconds since 1970; 0 means now
  * @param reason why, 1 to 64 bytes, kept in the history; {@code null} for none
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param independent {@code true} decides each Flow on its own; otherwise one refused Flow refuses
  *     all of its partition
  */
@@ -56,7 +57,7 @@ public record ReleaseManyOptions(
      *
      * <pre>{@code
      * ReleaseManyOptions.builder(List.of(
-     *         new ClaimedItem("video-1", "gpu-1:1700000000000:1", 1, null))).build();
+     *         new ClaimedItem("video-1", "gpu-1:1700000000000:1", 1, "videos"))).build();
      * }</pre>
      *
      * @param items the claimed Flows, with their tokens. With an empty list nothing is sent
@@ -72,7 +73,7 @@ public record ReleaseManyOptions(
      *
      * <pre>{@code
      * ReleaseManyOptions.builder(List.of(
-     *                 new ClaimedItem("video-1", "gpu-1:1700000000000:1", 1, null)))
+     *                 new ClaimedItem("video-1", "gpu-1:1700000000000:1", 1, "videos")))
      *         .reason("shutting down")
      *         .independent(true)
      *         .build();
@@ -125,7 +126,8 @@ public record ReleaseManyOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder

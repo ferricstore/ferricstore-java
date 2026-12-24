@@ -225,8 +225,8 @@ public record FlowPolicyOptions(
         /**
          * How often a Flow may be handed back with {@link
          * FerricStoreClient#release(ReleaseOptions)} before a further release counts as a failed
-         * try. It keeps a Flow that no worker can do from going round for ever. Needs a server that
-         * knows releases.
+         * try. It keeps a Flow that no worker can do from going round for ever. Needs ferricstore2
+         * 0.2.11 or newer; FerricStore 0.12.26 refuses it with a syntax error.
          *
          * @param value 0 to 1,000,000; the server's default is 100
          * @return this builder

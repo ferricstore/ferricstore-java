@@ -247,8 +247,9 @@ public final class FlowSteps {
      * @param attributesMerge facts to add or change
      * @param attributesDelete facts to remove
      * @param stateMeta facts about the next state
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of
-     *     this machine
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of this
+     *     machine
      * @param worker your name; {@code null} keeps the present one
      * @param returnJob {@code true} for the short answer, a {@link ClaimedItem}
      */
@@ -405,7 +406,7 @@ public final class FlowSteps {
         }
 
         /**
-         * Gives the Flow a named value that is stored already.
+         * Gives the Flow a named value that is stored already, in the same partition.
          *
          * @param name the name in this Flow
          * @param value the reference
@@ -474,7 +475,8 @@ public final class FlowSteps {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -552,8 +554,9 @@ public final class FlowSteps {
      * @param steps how many steps, when their names do not matter
      * @param worker the name of the worker that did them
      * @param leaseMs the lease of each step, in milliseconds
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of
-     *     this machine
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of this
+     *     machine
      * @param payload the same payload for every Flow
      * @param result the same result for every Flow
      * @param retentionTtlMs how long to keep the Flows, in milliseconds
@@ -692,7 +695,8 @@ public final class FlowSteps {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

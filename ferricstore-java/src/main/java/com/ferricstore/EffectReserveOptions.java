@@ -19,8 +19,8 @@ package com.ferricstore;
  * @param idempotencyKey the key you give the other system
  * @param governanceScope your own name for the group of effects this belongs to; {@code null} for
  *     none
- * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
- *     server
+ * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
+ *     started with {@code --client-clock true}); {@code null} means the clock of the server
  */
 public record EffectReserveOptions(
         String partitionKey,
@@ -133,7 +133,8 @@ public record EffectReserveOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

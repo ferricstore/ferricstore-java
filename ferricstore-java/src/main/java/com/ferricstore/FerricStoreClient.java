@@ -487,6 +487,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * needs {@code ORDER BY} with a direction and a {@code LIMIT} of 1 to 100. Give what comes from
      * a user as a parameter, so it can never change the query.
      *
+     * <p>FerricStore finds a change up to a second later, and ferricstore2 at once. This holds for
+     * all methods that list or count. {@link #get(String, String)} always shows the newest state.
+     *
      * <p>The latest failed orders of a customer:
      *
      * <pre>{@code
@@ -2138,12 +2141,13 @@ public final class FerricStoreClient implements AutoCloseable {
      * Stores a value on its own, so many Flows can use it without a copy each. With an owner it
      * becomes a named value of that Flow.
      *
-     * <p>One contract, a thousand mails about it:
+     * <p>One contract, a thousand mails about it. Value and Flows must be in the same partition:
      *
      * <pre>{@code
-     * Map<String, Object> contract = client.valuePut("a very long text", null, null, null, 86_400_000L);
+     * Map<String, Object> contract = client.valuePut("a very long text", null, null, "contracts", 86_400_000L);
      * String reference = new String((byte[]) contract.get("ref"), StandardCharsets.UTF_8);
      * client.create(CreateOptions.builder("contract-mail-1", "send-email")
+     *         .partitionKey("contracts")
      *         .valueRef("contract", reference)
      *         .build());
      * }</pre>
@@ -2151,8 +2155,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param value any object your codec can encode
      * @param name with an owner: the name in that Flow; otherwise {@code null}
      * @param ownerFlowId the Flow it belongs to; {@code null} for a value of its own
-     * @param partitionKey the partition of the owner, or where to keep the value; {@code null} for
-     *     none
+     * @param partitionKey the partition of the owner, or of the Flows that will use the value: a
+     *     Flow of another partition is refused with "CROSSSLOT". {@code null} for an owner without
+     *     a partition, or a value you only read with {@link #valueMGet(List)}
      * @param ttlMs how long to keep it, in milliseconds; {@code null} keeps it with its owner, or
      *     without an end
      * @return {@code ref}, the reference for {@link #valueMGet(List)} and {@code valueRef}, and
@@ -2177,8 +2182,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param value any object your codec can encode
      * @param name with an owner: the name in that Flow; otherwise {@code null}
      * @param ownerFlowId the Flow it belongs to; {@code null} for a value of its own
-     * @param partitionKey the partition of the owner, or where to keep the value; {@code null} for
-     *     none
+     * @param partitionKey the partition of the owner, or of the Flows that will use the value: a
+     *     Flow of another partition is refused with "CROSSSLOT". {@code null} for an owner without
+     *     a partition, or a value you only read with {@link #valueMGet(List)}
      * @param ttlMs how long to keep it, in milliseconds; {@code null} keeps it with its owner, or
      *     without an end
      * @param override {@code true} replaces a value with the same name; {@code null} or {@code
@@ -2271,7 +2277,7 @@ public final class FerricStoreClient implements AutoCloseable {
      *     state
      * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
      *     without one
-     * @param values named values to leave with the Flow; {@code null} for none
+     * @param values named values to leave with the Flow; an empty map for none, not {@code null}
      * @return {@code OK} as {@code byte[]}
      * @throws FlowNotFoundException if there is no such Flow in this partition
      */
@@ -2299,8 +2305,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param transitionTo the state the Flow goes to; {@code null} leaves it where it is
      * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
      *     without one
-     * @param values named values to leave with the Flow; {@code null} for none
-     * @param ifStates only if the Flow is in one of these states; needed with {@code transitionTo}
+     * @param values named values to leave with the Flow; an empty map for none, not {@code null}
+     * @param ifStates only if the Flow is in one of these states; needed with {@code transitionTo}.
+     *     An empty list allows every state; {@code null} is not allowed
      * @return {@code OK} as {@code byte[]}
      * @throws FlowNotFoundException if there is no such Flow in this partition
      * @throws FlowWrongStateException if the Flow is in none of these states
@@ -2326,7 +2333,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * parcel was scanned. No worker needs to hold the Flow for this.
      *
      * <p>Give the event's own id as {@link SignalOptions.Builder#idempotencyKey(String)}, and an
-     * event that arrives twice counts once.
+     * event that arrives twice counts once. When the first one moved the Flow on, FerricStore
+     * answers the second with a {@link FlowWrongStateException}; ferricstore2 answers {@code OK}.
      *
      * <pre>{@code
      * client.signal("order-1001", SignalOptions.builder("paid")
@@ -2937,8 +2945,9 @@ public final class FerricStoreClient implements AutoCloseable {
     /**
      * Ends many claimed Flows successfully with one request.
      *
-     * <p>Without {@code independent}, one lost claim refuses all Flows of its partition, and this
-     * method throws or answers with a list. With it each Flow counts for itself.
+     * <p>With {@code independent} each Flow counts for itself. Without it one lost claim refuses
+     * all Flows of its partition, and this method throws or answers with a list; only ferricstore2
+     * 0.2.13 still completes the others when you use the native protocol.
      *
      * <pre>{@code
      * List<ClaimedItem> photos = client.claimJobs(
@@ -2946,6 +2955,10 @@ public final class FerricStoreClient implements AutoCloseable {
      * Object answer = client.completeMany(
      *         CompleteManyOptions.builder(photos).independent(true).build());
      * }</pre>
+     *
+     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
+     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
+     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the result
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -2974,6 +2987,10 @@ public final class FerricStoreClient implements AutoCloseable {
      * client.transitionMany(
      *         TransitionManyOptions.builder("running", "resized", photos).independent(true).build());
      * }</pre>
+     *
+     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
+     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
+     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the two states
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3019,6 +3036,10 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .independent(true)
      *         .build());
      * }</pre>
+     *
+     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
+     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
+     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the error
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3099,6 +3120,10 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .build());
      * }</pre>
      *
+     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
+     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
+     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
+     *
      * @param options the Flows with their tokens, and the error
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
      *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
@@ -3137,6 +3162,10 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .independent(true)
      *         .build());
      * }</pre>
+     *
+     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
+     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
+     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their fencing tokens, and the reason
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3189,7 +3218,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * with {@link #valueMGet(List)}.
      *
      * <p>For other filters, an order of your own and more than 100, use {@link #flowQuery(String,
-     * Map)}.
+     * Map)}. FerricStore lists a change up to a second later.
      *
      * <p>Which orders of this customer wait to be packed?
      *
@@ -3235,8 +3264,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param runAtMs not to be claimed before this time, in milliseconds since 1970; {@code null}
      *     means now
      * @param reason why, kept in the history; {@code null} for none
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @param returnRecord {@code true} to get the {@link FlowRecord} back
      * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord}
      * @throws FlowNotFoundException if there is no such Flow in this partition
@@ -3417,8 +3446,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param count how many at most, 1 to 100; 0 means 100
      * @param olderThanMs only leases that ended at least this long ago, in milliseconds; {@code
      *     null} means 0
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of
-     *     this machine
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of this
+     *     machine
      * @return the Flows, the longest stuck first; empty when there are none
      * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
      *     of range
@@ -3499,9 +3529,10 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Counts the Flows of a type in every state at once. It counts only Flows that were created
-     * without a partition; use {@link FlowInsights#stats(String, FlowInsights.StatsOptions)} for a
-     * partition.
+     * Counts the Flows of a queue: how many wait, run, and have ended. It counts only Flows that
+     * were created without a partition, and only the built-in states. For a state of your own, such
+     * as {@code paid}, or for a partition, use {@link FlowInsights#stats(String,
+     * FlowInsights.StatsOptions)}.
      *
      * <pre>{@code
      * Map<String, Object> mails = client.flowInfo("send-email");
@@ -4010,8 +4041,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * }</pre>
      *
      * @param limit how many Flows at most; {@code null} for the server's default
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return how much was removed: {@code flows}, {@code history}, {@code values} and more, each a
      *     {@link Long}
      */

@@ -19,6 +19,17 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  *                     .build());
  * }
  * }</pre>
+ *
+ * <p>The server takes a Flow that comes twice as one only when its bytes are the same. A record
+ * always writes its fields in one order. {@code Map.of} with several entries has another order in
+ * every process, and then sending the same work again is refused with "flow idempotency conflict".
+ * If you send such maps, let Jackson sort them:
+ *
+ * <pre>{@code
+ * ObjectMapper mapper = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+ * FerricStoreClient client =
+ *         FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec(mapper));
+ * }</pre>
  */
 public final class JsonCodec implements Codec {
     private final ObjectMapper mapper;

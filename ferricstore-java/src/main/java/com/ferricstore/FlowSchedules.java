@@ -144,8 +144,8 @@ public final class FlowSchedules {
      * @param id the schedule's name
      * @param fireAtMs make it as if it were this time, in milliseconds since 1970; {@code null}
      *     means now
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return {@code fired}, {@code target_id} (the Flow it made) and {@code schedule}. Text in the
      *     answer is undecoded {@code byte[]}.
      * @throws NativeServerException if there is no such schedule, or it is not active
@@ -166,8 +166,8 @@ public final class FlowSchedules {
      * }</pre>
      *
      * @param id the schedule's name
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the schedule, now {@code paused}. Text in the answer is undecoded {@code byte[]}.
      * @throws NativeServerException if there is no such schedule
      */
@@ -184,8 +184,8 @@ public final class FlowSchedules {
      * }</pre>
      *
      * @param id the schedule's name
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the schedule, now {@code active}. Text in the answer is undecoded {@code byte[]}.
      * @throws NativeServerException if there is no such schedule
      */
@@ -202,8 +202,8 @@ public final class FlowSchedules {
      * }</pre>
      *
      * @param id the schedule's name
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @throws NativeServerException if there is no such schedule
      */
     public void delete(String id, Long nowMs) {
@@ -305,8 +305,8 @@ public final class FlowSchedules {
      * @param maxFires end the schedule after this many Flows
      * @param endAtMs end the schedule at this time, in milliseconds since 1970
      * @param overwrite {@code true} replaces a schedule of the same name
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @param extraOptions other options of the server's command, by name
      */
     public record CreateOptions(
@@ -436,7 +436,9 @@ public final class FlowSchedules {
         }
 
         /**
-         * Runs once, some time from now.
+         * Runs once, this long from now, such as a reminder in an hour. Without a schedule you get
+         * the same with {@code runAtMs} of a new Flow; a schedule can be paused and deleted by
+         * name.
          *
          * @param value milliseconds
          * @return this builder
@@ -565,7 +567,8 @@ public final class FlowSchedules {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -624,8 +627,8 @@ public final class FlowSchedules {
      * FlowSchedules.FireDueOptions.builder().limit(10).build();
      * }</pre>
      *
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @param worker your name; {@code null} means the server's
      * @param leaseMs how long one schedule may take to make its Flow, in milliseconds; {@code null}
      *     means 30,000
@@ -693,7 +696,8 @@ public final class FlowSchedules {
         private FireDueOptionsBuilder() {}
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

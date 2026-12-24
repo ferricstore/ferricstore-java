@@ -244,7 +244,7 @@ public record WaitForChildrenOutcome(
 
         /**
          * Gives every child named values that are stored already, so a large text is stored once
-         * for all.
+         * for all. The values must be in the partition of the children.
          *
          * @param value the references by name
          * @return this builder

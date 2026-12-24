@@ -12,8 +12,8 @@ package com.ferricstore;
  * }</pre>
  *
  * @param leaseMs how long you hold the Flow from the moment of the step, in milliseconds
- * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of this
- *     machine
+ * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
+ *     started with {@code --client-clock true}); {@code null} means the clock of this machine
  */
 public record DurableStepOptions(long leaseMs, Long nowMs) {
     private static final long DEFAULT_LEASE_MS = 30_000;
@@ -29,7 +29,13 @@ public record DurableStepOptions(long leaseMs, Long nowMs) {
     }
 
     /**
-     * A lease of 30 seconds.
+     * The settings of a step without options: the Flow is held for 30 seconds more.
+     *
+     * <pre>{@code
+     * WorkflowHandler charge = ctx -> Outcomes.complete(ctx.step(
+     *         "charge:v1", () -> "receipt-" + ctx.id(), "charged", String.class,
+     *         DurableStepOptions.defaults()));
+     * }</pre>
      *
      * @return the options
      */
@@ -76,7 +82,8 @@ public record DurableStepOptions(long leaseMs, Long nowMs) {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

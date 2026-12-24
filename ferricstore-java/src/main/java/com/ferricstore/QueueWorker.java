@@ -102,6 +102,15 @@ public final class QueueWorker {
      * How many jobs one {@link #runOnce(QueueHandler)} handles at most. It claims only as many at a
      * time as it can start at once, so a high number does no harm to other workers.
      *
+     * <p>A cron job that sends at most 500 mails each time it runs:
+     *
+     * <pre>{@code
+     * QueueWorker mailer = new QueueClient(client).queue("send-email").worker("mailer-1")
+     *         .concurrency(20)
+     *         .batchSize(500);
+     * System.out.println(mailer.runOnce(mail -> "sent"));
+     * }</pre>
+     *
      * @param batchSize 1 or more; the default is 100
      * @return a new worker with this setting; the one you called stays as it is
      * @throws IllegalArgumentException if the number is not positive
@@ -124,6 +133,13 @@ public final class QueueWorker {
     /**
      * How many jobs run at the same time, each on a thread of its own. The next ones are claimed
      * when all of them have ended.
+     *
+     * <p>The partner allows 16 connections, so call it for 16 jobs at a time:
+     *
+     * <pre>{@code
+     * QueueWorker caller = new QueueClient(client).queue("call-partner").worker("caller-1")
+     *         .concurrency(16);
+     * }</pre>
      *
      * @param concurrency 1 or more; the default is 1
      * @return a new worker with this setting; the one you called stays as it is
@@ -168,6 +184,17 @@ public final class QueueWorker {
     /**
      * Runs handlers on a pool of yours. The worker does not close it.
      *
+     * <p>Share the pool that the rest of the program uses for pictures:
+     *
+     * <pre>{@code
+     * ExecutorService pictures = Executors.newFixedThreadPool(8);
+     * QueueWorker resizer = new QueueClient(client).queue("resize-photo").worker("resizer-1")
+     *         .concurrency(8)
+     *         .executor(pictures);
+     * resizer.runOnce(photo -> "resized");
+     * pictures.shutdown();
+     * }</pre>
+     *
      * @param executor the pool; it must hand the work to another thread and not run it in the
      *     calling one
      * @return a new worker with this setting; the one you called stays as it is
@@ -193,6 +220,14 @@ public final class QueueWorker {
     /**
      * Takes jobs only from one partition. Without it the worker sees only jobs that were created
      * without a partition.
+     *
+     * <p>One worker for all customers, and one that only the largest customer gets:
+     *
+     * <pre>{@code
+     * Queue videos = new QueueClient(client).queue("encode-video");
+     * QueueWorker everybody = videos.worker("encoder-1").partitionKey("ANY");
+     * QueueWorker reserved = videos.worker("encoder-2").partitionKey("customer-7");
+     * }</pre>
      *
      * @param value the partition key; {@code "ANY"} takes jobs from all partitions
      * @return a new worker with this setting; the one you called stays as it is
@@ -254,6 +289,15 @@ public final class QueueWorker {
     /**
      * Limits the preference, so other jobs do not wait for ever: a job is not passed over for a
      * preferred one that became due this much later.
+     *
+     * <p>Prefer the model that is loaded, but let nobody wait ten seconds longer for it:
+     *
+     * <pre>{@code
+     * QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
+     *         .partitionKey("ANY")
+     *         .preferPartitions(List.of("model:llama"))
+     *         .preferWindowMs(10_000);
+     * }</pre>
      *
      * @param value milliseconds; the server's default is 60,000
      * @return a new worker with this setting; the one you called stays as it is

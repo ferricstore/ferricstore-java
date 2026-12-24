@@ -34,8 +34,9 @@ import java.util.List;
  * @param partitionKeys take only from these partitions; not together with {@code partitionKey}
  * @param leaseMs how long you hold the Flows, in milliseconds
  * @param limit how many Flows at most
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param blockMs how long to wait when nothing is due, in milliseconds; {@code null} means not at
  *     all
  * @param priority take only Flows with this priority; {@code null} for all
@@ -115,7 +116,8 @@ public record ClaimDueOptions(
      * @param leaseMs how long you hold the Flows, in milliseconds
      * @param limit how many Flows at most
      * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for
-     *     tests. 0 means the clock
+     *     tests, and ferricstore2 ignores it unless it was started with {@code --client-clock
+     *     true}. 0 means the clock
      * @param blockMs how long to wait when nothing is due, in milliseconds
      * @param priority take only Flows with this priority
      * @param reclaimExpired whether to take Flows whose worker has gone away
@@ -193,7 +195,8 @@ public record ClaimDueOptions(
      * @param leaseMs how long you hold the Flows, in milliseconds
      * @param limit how many Flows at most
      * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for
-     *     tests. 0 means the clock
+     *     tests, and ferricstore2 ignores it unless it was started with {@code --client-clock
+     *     true}. 0 means the clock
      * @param blockMs how long to wait when nothing is due, in milliseconds
      * @param priority take only Flows with this priority
      * @param reclaimExpired whether to take Flows whose worker has gone away
@@ -402,7 +405,8 @@ public record ClaimDueOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -487,6 +491,10 @@ public record ClaimDueOptions(
         /**
          * Brings one named value along with each Flow, in {@link FlowRecord#values()}.
          *
+         * <p>ferricstore2 leaves out a value that Flows share by reference. Read that one with
+         * {@link FerricStoreClient#valueMGet(List)} and the {@code ref} in {@link
+         * FlowRecord#valueRefs()}.
+         *
          * @param name the name it was stored with
          * @return this builder
          */
@@ -496,7 +504,8 @@ public record ClaimDueOptions(
         }
 
         /**
-         * Brings several named values along with each Flow, in {@link FlowRecord#values()}.
+         * Brings several named values along with each Flow, in {@link FlowRecord#values()}. See
+         * {@link #value(String)}.
          *
          * @param names the names they were stored with
          * @return this builder

@@ -150,8 +150,8 @@ public final class FlowGovernance {
      * @param approver who decided. The server notes the name and does not check that this person
      *     may decide: that is your job
      * @param reason why; {@code null} for none
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the approval; {@code status} is {@code approved}. Text in the answer is undecoded
      *     {@code byte[]}.
      * @throws NativeServerException if it was decided before, also when it was approved
@@ -171,8 +171,8 @@ public final class FlowGovernance {
      * @param id the approval
      * @param approver who decided
      * @param reason why; {@code null} for none
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the approval; {@code status} is {@code rejected}. Text in the answer is undecoded
      *     {@code byte[]}.
      * @throws NativeServerException if it was decided before
@@ -291,8 +291,8 @@ public final class FlowGovernance {
      * }</pre>
      *
      * @param scope the service
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the circuit; {@code status} is {@code closed}, also when it was never opened. Text in
      *     the answer is undecoded {@code byte[]}.
      */
@@ -383,8 +383,8 @@ public final class FlowGovernance {
      * @param reservationId the reservation
      * @param actualAmount what it cost; it may be more than was reserved
      * @param usage notes of your own, such as the model; {@code null} for none
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the budget and the reservation, now {@code committed}. Text in the answer is
      *     undecoded {@code byte[]}.
      * @throws NativeServerException if there is no such reservation, or it was given back
@@ -414,8 +414,8 @@ public final class FlowGovernance {
      *
      * @param scope the budget
      * @param reservationId the reservation
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the budget and the reservation, now {@code released}. Text in the answer is undecoded
      *     {@code byte[]}.
      * @throws NativeServerException if there is no such reservation, or it was committed
@@ -497,8 +497,8 @@ public final class FlowGovernance {
      * @param amount how many credits, 1 to 1,000
      * @param ttlMs how long they are yours unless you ask again, in milliseconds
      * @param limit how many there are in all; needed the first time, then {@code null} keeps it
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return {@code lease} (what you have: {@code available}, {@code in_use}, {@code
      *     expires_at_ms}) and {@code owner} (the whole limit, with {@code free}). Text in the
      *     answer is undecoded {@code byte[]}.
@@ -538,8 +538,8 @@ public final class FlowGovernance {
      * @param shardId the number of your process, as in {@link #limitLease(String, long, long, long,
      *     Long, Long)}
      * @param amount how many credits, 1 to 1,000
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return {@code lease}, {@code owner} and {@code reservation_ids}, which you need to give the
      *     credits back. Text in the answer is undecoded {@code byte[]}.
      * @throws NativeServerException if your process has not that many credits left
@@ -565,8 +565,8 @@ public final class FlowGovernance {
      * @param shardId the number of your process
      * @param reservationIds the ids that {@link #limitSpend(String, long, long, Long)} gave you, up
      *     to 1,000
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return the whole limit, with {@code free} and the {@code leases}. Text in the answer is
      *     undecoded {@code byte[]}.
      * @throws IllegalArgumentException if an id is blank or listed twice, or there is none
@@ -596,8 +596,8 @@ public final class FlowGovernance {
      * }</pre>
      *
      * @param scope the limit
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @return {@code limit}, {@code free} and the {@code leases}, or {@code null} when there is no
      *     such limit. Text in the answer is undecoded {@code byte[]}.
      */
@@ -820,8 +820,8 @@ public final class FlowGovernance {
      * @param policyVersion the version of that rule, a text or a number
      * @param timeoutMs how long there is to decide, in milliseconds; {@code null} for ever
      * @param expiresAtMs or until when, in milliseconds since 1970
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      */
     public record ApprovalRequestOptions(
             String flowId,
@@ -977,7 +977,8 @@ public final class FlowGovernance {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -1172,8 +1173,8 @@ public final class FlowGovernance {
      *     {@code null} means 1
      * @param halfOpenSuccessThreshold how many tries must work before it is closed; {@code null}
      *     means 1
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      */
     public record CircuitOpenOptions(
             Long openMs,
@@ -1367,7 +1368,8 @@ public final class FlowGovernance {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -1414,8 +1416,8 @@ public final class FlowGovernance {
      * @param limit how much there is in one window; needed the first time
      * @param windowMs how long a window is, in milliseconds; needed the first time
      * @param reservationId your name for this reservation; {@code null} lets the server make one up
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      */
     public record BudgetReserveOptions(
             Long limit, Long windowMs, String reservationId, Long nowMs) {
@@ -1498,7 +1500,8 @@ public final class FlowGovernance {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -1531,7 +1534,8 @@ public final class FlowGovernance {
      * @param partitionKey a partition in place of {@code scope}; it is used only when that is
      *     {@code null}
      * @param limit how many at most, up to 1,000; {@code null} means 100
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the
      *     server; budgets ignore it
      */
     public record FilterOptions(String scope, String partitionKey, Integer limit, Long nowMs) {
@@ -1617,7 +1621,8 @@ public final class FlowGovernance {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests. It is used by {@link
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}. It is used by {@link
          * FlowGovernance#limitList(FilterOptions)} only.
          *
          * @param value milliseconds since 1970

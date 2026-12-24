@@ -20,8 +20,8 @@ package com.ferricstore;
  * @param error for a failed effect: what went wrong
  * @param reason for an effect that was undone: why
  * @param latencyMs how long the other system took, in milliseconds
- * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
- *     server
+ * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
+ *     started with {@code --client-clock true}); {@code null} means the clock of the server
  */
 public record EffectStatusOptions(
         String partitionKey,
@@ -159,7 +159,8 @@ public record EffectStatusOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

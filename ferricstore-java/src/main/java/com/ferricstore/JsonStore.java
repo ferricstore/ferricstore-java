@@ -13,7 +13,7 @@ import java.util.List;
  * supported.</strong> To change one field without rewriting the rest, use {@link HashStore}.
  *
  * <pre>{@code
- * client.json().set("order:1001", "$", Map.of("customer", "ada", "total", 42));
+ * client.json().set("order:1001", "$", Map.of("order_id", "order-1001", "total", 42));
  * Order order = client.json().get("order:1001", Order.class);
  * }</pre>
  */

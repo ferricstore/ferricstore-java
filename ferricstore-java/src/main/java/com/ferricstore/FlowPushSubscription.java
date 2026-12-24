@@ -167,13 +167,14 @@ public final class FlowPushSubscription implements AutoCloseable {
      * <pre>{@code
      * try (FlowPushSubscription work = client.openPushSubscription(PushSubscriptionOptions.builder(
      *         ClaimDueOptions.builder("resize-photo", "worker-1").build()).build())) {
-     *     work.nextBatch(Duration.ofSeconds(1)).forEach(photo -> {
+     *     List<ClaimedItem> photos = work.nextBatch(Duration.ofSeconds(1));
+     *     for (ClaimedItem photo : photos == null ? List.<ClaimedItem>of() : photos) {
      *         client.complete(CompleteOptions.builder(
      *                         photo.id(), photo.leaseToken(), photo.fencingToken())
      *                 .partitionKey(photo.partitionKey())
      *                 .build());
      *         work.grantCredits(1);
-     *     });
+     *     }
      * }
      * }</pre>
      *

@@ -26,8 +26,9 @@ import java.util.Map;
  * @param items the Flows with their tokens
  * @param payload a new payload for all of them; {@code null} keeps the present ones
  * @param runAtMs not to be claimed in the new state before this time; 0 means now
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param priority a new priority; {@code null} keeps the present one
  * @param independent {@code true} decides each Flow on its own; otherwise one refused Flow refuses
  *     all of its partition
@@ -76,7 +77,8 @@ public record TransitionManyOptions(
      * @param payload a new payload for all of them
      * @param runAtMs not to be claimed in the new state before this time; 0 means now
      * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for
-     *     tests. 0 means the clock
+     *     tests, and ferricstore2 ignores it unless it was started with {@code --client-clock
+     *     true}. 0 means the clock
      * @param priority a new priority
      * @param independent {@code true} decides each Flow on its own; otherwise one refused Flow
      *     refuses all of its partition
@@ -201,7 +203,8 @@ public record TransitionManyOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -247,7 +250,8 @@ public record TransitionManyOptions(
         }
 
         /**
-         * Gives every Flow a named value that is stored already, in the same step.
+         * Gives every Flow a named value that is stored already, in the same step. It must be in
+         * the partition of the Flows.
          *
          * @param name the name in each Flow
          * @param ref the reference

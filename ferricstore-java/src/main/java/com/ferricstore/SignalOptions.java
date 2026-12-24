@@ -28,7 +28,8 @@ import java.util.Map;
  * @param ifStates only if the Flow is in one of these states; empty for any
  * @param transitionTo the state the Flow goes to; {@code null} leaves it where it is
  * @param runAtMs with a move: not to be claimed before this time, in milliseconds since 1970
- * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock
+ * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
+ *     started with {@code --client-clock true}); {@code null} means the clock
  * @param values named values to store with the Flow in the same step
  * @param valueRefs named values to store by reference in the same step
  * @param dropValues named values to remove
@@ -116,7 +117,8 @@ public record SignalOptions(
 
         /**
          * The event's own id. If the same event arrives twice, the second signal changes nothing
-         * and answers like the first.
+         * and answers like the first. FerricStore looks at {@link #ifState(String)} first: when the
+         * first signal moved the Flow on, the second throws a {@link FlowWrongStateException}.
          *
          * @param value an id that is different for every event. The same id with other content is
          *     refused
@@ -174,7 +176,8 @@ public record SignalOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder
@@ -197,7 +200,7 @@ public record SignalOptions(
         }
 
         /**
-         * Leaves a named value that is stored already.
+         * Leaves a named value that is stored already, in the Flow's partition.
          *
          * @param name the name in this Flow
          * @param value the reference

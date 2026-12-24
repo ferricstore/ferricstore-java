@@ -23,8 +23,9 @@ import java.util.Map;
  * @param payload a new payload for all of them; {@code null} keeps the present ones
  * @param ttlMs keep the Flows this long from now, in milliseconds; {@code null} means their
  *     retention
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param independent {@code true} decides each Flow on its own; otherwise one refused Flow refuses
  *     all of its partition
  * @param values named values to store with the Flow in the same step
@@ -139,7 +140,8 @@ public record FailManyOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -174,7 +176,8 @@ public record FailManyOptions(
         }
 
         /**
-         * Gives every Flow a named value that is stored already, in the same step.
+         * Gives every Flow a named value that is stored already, in the same step. It must be in
+         * the partition of the Flows.
          *
          * @param name the name in each Flow
          * @param ref the reference

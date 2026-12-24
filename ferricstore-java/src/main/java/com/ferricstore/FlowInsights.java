@@ -30,8 +30,8 @@ public final class FlowInsights {
     }
 
     /**
-     * Counts the Flows of a type in one state. To see all states of a type at once use {@link
-     * FerricStoreClient#flowInfo(String)}.
+     * Counts the Flows of a type in one state. To see at once how many of a queue wait, run and
+     * have ended use {@link FerricStoreClient#flowInfo(String)}.
      *
      * <p>Failed tickets of the region "eu":
      *

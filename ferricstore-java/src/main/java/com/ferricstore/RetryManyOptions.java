@@ -24,8 +24,9 @@ import java.util.Map;
  * @param error what went wrong, the same for all of them
  * @param payload a new payload for all of them; {@code null} keeps the present ones
  * @param runAtMs try again at this time, in milliseconds since 1970; 0 takes the wait of the policy
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param independent {@code true} decides each Flow on its own; otherwise one refused Flow refuses
  *     all of its partition
  * @param values must be empty: a retry cannot store named values
@@ -140,7 +141,8 @@ public record RetryManyOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder

@@ -71,7 +71,8 @@ public final class Workflow {
 
     /**
      * Creates a Flow in the first state. It is stored before this method returns. Starting the same
-     * Flow twice is fine and makes one.
+     * Flow twice is fine and makes one, as long as the payload has the same bytes: see {@link
+     * JsonCodec} for maps with several entries.
      *
      * <p>For a partition, a start time or attributes, create it yourself with {@link
      * FerricStoreClient#create(CreateOptions)} and the same type and state.

@@ -36,7 +36,29 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import javax.net.ssl.SSLContext;
 
-/** Ordered, binary-safe HTTP/HTTPS executor for FerricStore's stateless command endpoint. */
+/**
+ * Sends commands as web requests, for a client with an {@code http://} or {@code https://} address.
+ * Each command or pipeline is one request, so there is no connection that can be lost for good.
+ *
+ * <p>{@link FerricStoreClient#connect(String)} makes one for you. Make it yourself to put something
+ * around every command, such as logging, or to send commands without a client.
+ *
+ * <p>Transactions, Pub/Sub subscriptions, push subscriptions and {@code FETCH_OR_COMPUTE} need a
+ * connection of their own. They are refused here before anything is sent; use a {@link
+ * NativeExecutor}.
+ *
+ * <p>Ask whether the server answers:
+ *
+ * <pre>{@code
+ * HttpTransportOptions options = HttpTransportOptions.builder()
+ *         .username("orders-worker")
+ *         .password(System.getenv("FERRICSTORE_PASSWORD"))
+ *         .build();
+ * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com", options)) {
+ *     connection.execute(List.of("PING"));
+ * }
+ * }</pre>
+ */
 public final class HttpExecutor implements CommandExecutor, AutoCloseable {
     private static final EncodedBody EMPTY_BODY = new EncodedBody(new byte[0], 0);
     private static final ObjectMapper JSON = new ObjectMapper();

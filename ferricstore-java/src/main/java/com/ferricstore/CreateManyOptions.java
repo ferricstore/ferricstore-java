@@ -28,8 +28,9 @@ import java.util.Map;
  * @param type the kind of work
  * @param state the state they start in; {@code queued} when {@code null}
  * @param runAtMs not to be claimed before this time, in milliseconds since 1970; 0 means now
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests.
- *     0 means the clock
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
+ *     the clock
  * @param priority 0, 1 or 2; a higher one is claimed first. {@code null} means 0
  * @param idempotent {@code true} accepts Flows that exist already with the same content
  * @param independent {@code true} decides each Flow on its own; otherwise one that is refused can
@@ -155,7 +156,8 @@ public record CreateManyOptions(
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970; 0 means the clock of this machine
          * @return this builder
@@ -314,8 +316,8 @@ public record CreateManyOptions(
 
         /**
          * Gives every Flow a named value that is stored already: the way to share one large input.
-         * It is left out when an item has named values of its own; see {@link #value(String,
-         * Object)}.
+         * The value must be in the partition of the Flows. It is left out when an item has named
+         * values of its own; see {@link #value(String, Object)}.
          *
          * @param name the name in each Flow
          * @param ref the {@code ref} that {@link FerricStoreClient#valuePut(Object, String, String,
@@ -328,8 +330,9 @@ public record CreateManyOptions(
         }
 
         /**
-         * Gives every Flow several named values that are stored already. They are left out when an
-         * item has named values of its own; see {@link #value(String, Object)}.
+         * Gives every Flow several named values that are stored already, in the partition of the
+         * Flows. They are left out when an item has named values of its own; see {@link
+         * #value(String, Object)}.
          *
          * @param valueRefs names and references
          * @return this builder

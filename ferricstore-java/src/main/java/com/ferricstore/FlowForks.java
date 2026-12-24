@@ -165,8 +165,8 @@ public final class FlowForks {
      * @param runAtMs when the copies are due, in milliseconds since 1970; {@code null} means now
      * @param ttlMs how long to keep the copies, in milliseconds
      * @param attributes facts to add to the copies
-     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
-     *     server
+     * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      */
     public record ForkOptions(
             Integer count,
@@ -296,7 +296,8 @@ public final class FlowForks {
         }
 
         /**
-         * Sets the time the server takes as "now". Only for tests.
+         * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
+         * unless it was started with {@code --client-clock true}.
          *
          * @param value milliseconds since 1970
          * @return this builder

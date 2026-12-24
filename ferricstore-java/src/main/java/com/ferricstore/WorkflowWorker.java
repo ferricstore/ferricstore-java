@@ -127,6 +127,14 @@ public final class WorkflowWorker {
      * How many Flows of each state one {@link #runOnce()} handles at most. It claims only as many
      * at a time as it can start at once.
      *
+     * <p>A cron job that ships at most 500 orders each time it runs:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * int shipped = order.worker("shipper-1", null).concurrency(20).batchSize(500).runOnce();
+     * }</pre>
+     *
      * @param batchSize 1 or more; the default is 100
      * @return a new worker with this setting; the one you called stays as it is
      * @throws IllegalArgumentException if the number is not positive
@@ -153,6 +161,14 @@ public final class WorkflowWorker {
     /**
      * How many Flows run at the same time, each on a thread of its own. The next ones are claimed
      * when all of them have ended.
+     *
+     * <p>The carrier allows 16 connections, so call it for 16 orders at a time:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).concurrency(16);
+     * }</pre>
      *
      * @param concurrency 1 or more; the default is 1
      * @return a new worker with this setting; the one you called stays as it is
@@ -205,6 +221,16 @@ public final class WorkflowWorker {
     /**
      * Runs handlers on a pool of yours. The worker does not close it.
      *
+     * <p>Share a pool with the rest of the program:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * ExecutorService pool = Executors.newFixedThreadPool(8);
+     * order.worker("shipper-1", null).concurrency(8).executor(pool).runOnce();
+     * pool.shutdown();
+     * }</pre>
+     *
      * @param executor the pool; it must hand the work to another thread and not run it in the
      *     calling one
      * @return a new worker with this setting; the one you called stays as it is
@@ -235,6 +261,14 @@ public final class WorkflowWorker {
      * How long the worker holds a Flow, and what a step renews it to. Choose it longer than your
      * longest step usually takes: when it ends too early, another worker does the same step again.
      *
+     * <p>The carrier sometimes takes a minute to answer:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).leaseMs(180_000);
+     * }</pre>
+     *
      * @param value milliseconds; the default is 30,000
      * @return a new worker with this setting; the one you called stays as it is
      * @throws IllegalArgumentException if the number is not positive
@@ -261,6 +295,15 @@ public final class WorkflowWorker {
     /**
      * Whether to take over Flows whose worker has gone away. When no worker does, they stay stuck.
      *
+     * <p>Keep one worker for fresh orders only, while others clean up after crashes:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker express = order.worker("express-1", null).reclaimExpired(false);
+     * WorkflowWorker regular = order.worker("shipper-1", null);
+     * }</pre>
+     *
      * @param value {@code false} to take only fresh Flows; the default is {@code true}
      * @return a new worker with this setting; the one you called stays as it is
      */
@@ -285,6 +328,15 @@ public final class WorkflowWorker {
     /**
      * Takes Flows only from one partition. Without it the worker sees only Flows that were created
      * without a partition.
+     *
+     * <p>One worker for all customers, and one that only the largest customer gets:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker everybody = order.worker("shipper-1", null).partitionKey("ANY");
+     * WorkflowWorker reserved = order.worker("shipper-2", null).partitionKey("customer-7");
+     * }</pre>
      *
      * @param value the partition key; {@code "ANY"} takes Flows from all partitions
      * @return a new worker with this setting; the one you called stays as it is
@@ -354,6 +406,17 @@ public final class WorkflowWorker {
     /**
      * Limits the preference, so other Flows do not wait for ever: a Flow is not passed over for a
      * preferred one that became due this much later.
+     *
+     * <p>Prefer the model that is loaded, but let nobody wait ten seconds longer for it:
+     *
+     * <pre>{@code
+     * Workflow answer = new WorkflowClient(client).workflow("answer-question", "asked");
+     * answer.state("asked", ctx -> Outcomes.complete("42"));
+     * WorkflowWorker gpu = answer.worker("gpu-1", null)
+     *         .partitionKey("ANY")
+     *         .preferPartitions(List.of("model:llama"))
+     *         .preferWindowMs(10_000);
+     * }</pre>
      *
      * @param value milliseconds; the server's default is 60,000
      * @return a new worker with this setting; the one you called stays as it is

@@ -42,7 +42,30 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 
-/** Multiplexed TCP/TLS executor for FerricStore's native protocol v1. */
+/**
+ * The connection behind a client with a {@code ferric://} or {@code ferrics://} address. All
+ * commands of all threads share it, and a slow answer does not hold up the others.
+ *
+ * <p>{@link FerricStoreClient#connect(String)} makes one for you. Make it yourself to put something
+ * around every command, such as logging, or to send commands without a client.
+ *
+ * <p>It does not connect again after the connection was lost: every later command throws a {@link
+ * NativeProtocolException}. Close it then and make a new one.
+ *
+ * <p>Measure how long each command takes:
+ *
+ * <pre>{@code
+ * NativeExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388");
+ * FerricStoreClient measured = FerricStoreClient.fromExecutor(command -> {
+ *     long start = System.nanoTime();
+ *     Object answer = connection.execute(command);
+ *     System.out.println(command.get(0) + " took " + (System.nanoTime() - start) / 1_000 + " us");
+ *     return answer;
+ * });
+ * measured.get("order-1001", "customer-7");
+ * connection.close();
+ * }</pre>
+ */
 public final class NativeExecutor implements SessionCommandExecutor, SessionExecutorFactory {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
