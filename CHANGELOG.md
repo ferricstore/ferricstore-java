@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-24
+
 - `FlowQueryException`: a refused FQL1 query says what is wrong. The message carries the server's
   code, position, detail and hint, and `code()`, `detail()`, `hint()`, `position()`
   (`FlowQueryErrorPosition`, counted from 1) and `context()` give them one by one. `flowQuery`,
