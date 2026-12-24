@@ -7,6 +7,11 @@ import com.ferricstore.ZAddMember;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Writes one value of each key-value kind and reads some of them back.
+ *
+ * <p>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+ */
 public final class StoreUsageExample {
     private static final System.Logger LOG = System.getLogger(StoreUsageExample.class.getName());
 

@@ -9,6 +9,12 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Lets a document wait for a person: the Flow stays in {@code pending_review} until a signal says
+ * who approved it, and a worker then finishes it with that answer.
+ *
+ * <p>While it waits it holds no lease and no worker.
+ */
 public final class SignalsExample {
     private static final System.Logger LOG = System.getLogger(SignalsExample.class.getName());
 

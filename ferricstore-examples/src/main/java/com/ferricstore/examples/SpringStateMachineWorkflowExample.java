@@ -12,6 +12,12 @@ import java.util.Map;
 import org.springframework.statemachine.config.StateMachineBuilder;
 import org.springframework.statemachine.config.StateMachineFactory;
 
+/**
+ * Runs an order whose allowed steps are drawn as a Spring state machine.
+ *
+ * <p>The machine decides where an event leads; FerricStore stores the state, so the order goes on
+ * from there after a restart.
+ */
 public final class SpringStateMachineWorkflowExample {
     private SpringStateMachineWorkflowExample() {}
 
