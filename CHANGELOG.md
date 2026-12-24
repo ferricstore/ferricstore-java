@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Cancelling a request, or its timeout, while the request was being written no longer closes the
+  shared connection when the write completes: other requests on it failed with `native connection is
+  closed`. A write that stays blocked still closes it, a quarter of a second later.
+
 ## 0.9.0 - 2026-12-24
 
 - `FlowQueryException`: a refused FQL1 query says what is wrong. The message carries the server's
