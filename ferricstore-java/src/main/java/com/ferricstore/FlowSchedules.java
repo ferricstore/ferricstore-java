@@ -11,7 +11,30 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-/** Durable Flow schedule management. */
+/**
+ * Makes Flows at a time or again and again: every weekday at nine, every minute, once next Tuesday.
+ * The server keeps the schedule, so it goes on after a restart and you need no cron on a machine.
+ * Get it with {@link FerricStoreClient#flowSchedules()}.
+ *
+ * <p>For one piece of work at a later time you need no schedule: {@link
+ * com.ferricstore.CreateOptions.Builder#runAtMs(long)} does it.
+ *
+ * <p><strong>The payload of the target is stored as you give it, not encoded by the client's
+ * codec.</strong> Encode it yourself when your workers use a codec, as below.
+ *
+ * <p>A sales report on weekdays at nine, Rome time:
+ *
+ * <pre>{@code
+ * Map<String, Object> report = Map.of(
+ *         "type", "daily-report",
+ *         "payload", new JsonCodec().encode(Map.of("report", "sales")));
+ * client.flowSchedules().create("sales-report", FlowSchedules.CreateOptions.builder(report)
+ *         .cron("0 9 * * MON-FRI")
+ *         .timezone("Europe/Rome")
+ *         .overwrite(true)
+ *         .build());
+ * }</pre>
+ */
 public final class FlowSchedules {
     private static final Set<String> KINDS = Set.of("one_shot", "delay", "interval", "cron");
     private static final Set<String> LIST_STATES =
@@ -41,6 +64,30 @@ public final class FlowSchedules {
         this.executor = Objects.requireNonNull(executor, "executor");
     }
 
+    /**
+     * Makes a schedule, or replaces one.
+     *
+     * <p>Look into a mailbox every minute, but never twice at once:
+     *
+     * <pre>{@code
+     * client.flowSchedules().create("mailbox", FlowSchedules.CreateOptions.builder(
+     *                 Map.of("type", "check-mail"))
+     *         .everyMs(60_000)
+     *         .overlapPolicy("skip")
+     *         .overwrite(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @param options when, and which Flow to make
+     * @return the schedule; {@code next_run_at_ms} says when it is next due. Text in the answer is
+     *     undecoded {@code byte[]}.
+     * @throws FlowAlreadyExistsException if there is a schedule with this name and {@link
+     *     CreateOptionsBuilder#overwrite(boolean)} is not set
+     * @throws NativeServerException if the server cannot read the times or does not know the time
+     *     zone
+     * @throws IllegalArgumentException if the name is blank
+     */
     public Map<String, Object> create(String id, CreateOptions options) {
         FlowValidation.requireText(id, "schedule id");
         Objects.requireNonNull(options, "options");
@@ -65,11 +112,44 @@ public final class FlowSchedules {
         return Resp.parseKv(executor.execute(command));
     }
 
+    /**
+     * Reads one schedule. One that has ended can still be read for a while.
+     *
+     * <pre>{@code
+     * Map<String, Object> report = client.flowSchedules().get("sales-report");
+     * if (report != null) {
+     *     System.out.println("next: " + Instant.ofEpochMilli((Long) report.get("next_run_at_ms")));
+     * }
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @return the schedule, with {@code state}, {@code next_run_at_ms}, {@code fire_count}, {@code
+     *     last_target_id} and more, or {@code null} when there is none. Text in the answer is
+     *     undecoded {@code byte[]}.
+     */
     public Map<String, Object> get(String id) {
         FlowValidation.requireText(id, "schedule id");
         return Resp.optionalMap(executor.execute(args(FlowCommand.SCHEDULE_GET.wireName(), id)));
     }
 
+    /**
+     * Makes the schedule's Flow now, without waiting for its time: for trying a new schedule, or
+     * for a "run now" button.
+     *
+     * <pre>{@code
+     * Map<String, Object> run = client.flowSchedules().fire("sales-report", null, null);
+     * System.out.println("made " + new String((byte[]) run.get("target_id"), StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @param fireAtMs make it as if it were this time, in milliseconds since 1970; {@code null}
+     *     means now
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @return {@code fired}, {@code target_id} (the Flow it made) and {@code schedule}. Text in the
+     *     answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if there is no such schedule, or it is not active
+     */
     public Map<String, Object> fire(String id, Long fireAtMs, Long nowMs) {
         List<Object> command = scheduleOperation(FlowCommand.SCHEDULE_FIRE, id, nowMs);
         FlowValidation.requireOptionalExactNonNegative(fireAtMs, "fireAtMs");
@@ -77,16 +157,55 @@ public final class FlowSchedules {
         return Resp.parseKv(executor.execute(command));
     }
 
+    /**
+     * Stops a schedule until {@link #resume(String, Long)}, for example while the system it calls
+     * is down. Times that pass meanwhile make no Flows.
+     *
+     * <pre>{@code
+     * client.flowSchedules().pause("mailbox", null);
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @return the schedule, now {@code paused}. Text in the answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if there is no such schedule
+     */
     public Map<String, Object> pause(String id, Long nowMs) {
         return Resp.parseKv(
                 executor.execute(scheduleOperation(FlowCommand.SCHEDULE_PAUSE, id, nowMs)));
     }
 
+    /**
+     * Lets a paused schedule go on, from the next time it is due.
+     *
+     * <pre>{@code
+     * client.flowSchedules().resume("mailbox", null);
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @return the schedule, now {@code active}. Text in the answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if there is no such schedule
+     */
     public Map<String, Object> resume(String id, Long nowMs) {
         return Resp.parseKv(
                 executor.execute(scheduleOperation(FlowCommand.SCHEDULE_RESUME, id, nowMs)));
     }
 
+    /**
+     * Ends a schedule. The Flows it has made stay.
+     *
+     * <pre>{@code
+     * client.flowSchedules().delete("sales-report", null);
+     * }</pre>
+     *
+     * @param id the schedule's name
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @throws NativeServerException if there is no such schedule
+     */
     public void delete(String id, Long nowMs) {
         Object response =
                 executor.execute(scheduleOperation(FlowCommand.SCHEDULE_DELETE, id, nowMs));
@@ -95,6 +214,18 @@ public final class FlowSchedules {
         }
     }
 
+    /**
+     * Makes the Flows of every schedule that is due. The server does this by itself all the time,
+     * so you need it only in tests that set the clock.
+     *
+     * <pre>{@code
+     * Map<String, Object> done = client.flowSchedules().fireDue(null);
+     * System.out.println(done.get("fired") + " Flows made");
+     * }</pre>
+     *
+     * @param options how many schedules and as which worker; {@code null} for up to 100
+     * @return {@code claimed}, {@code fired}, {@code skipped}, {@code coalesced} and {@code errors}
+     */
     public Map<String, Object> fireDue(FireDueOptions options) {
         FireDueOptions effective = options == null ? FireDueOptions.builder().build() : options;
         List<Object> command = args(FlowCommand.SCHEDULE_FIRE_DUE.wireName());
@@ -106,6 +237,22 @@ public final class FlowSchedules {
         return Resp.parseKv(executor.execute(command));
     }
 
+    /**
+     * Lists schedules, the one that is due next first.
+     *
+     * <p>Which schedules make reports?
+     *
+     * <pre>{@code
+     * for (Map<String, Object> schedule : client.flowSchedules().list(
+     *         FlowSchedules.ListOptions.builder().targetType("daily-report").build())) {
+     *     System.out.println(new String((byte[]) schedule.get("id"), StandardCharsets.UTF_8));
+     * }
+     * }</pre>
+     *
+     * @param options which schedules; {@code null} for the first 100 active ones
+     * @return the schedules; empty when there are none. Text in the answer is undecoded {@code
+     *     byte[]}.
+     */
     public List<Map<String, Object>> list(ListOptions options) {
         ListOptions effective = options == null ? ListOptions.builder().build() : options;
         List<Object> command = args(FlowCommand.SCHEDULE_LIST.wireName());
@@ -128,6 +275,40 @@ public final class FlowSchedules {
         return args;
     }
 
+    /**
+     * When a schedule runs, and which Flow it makes. Build one with {@link #builder(Map)}.
+     *
+     * <p>A welcome mail one hour after sign-up:
+     *
+     * <pre>{@code
+     * FlowSchedules.CreateOptions.builder(Map.of("type", "welcome-mail", "id", "welcome-ann"))
+     *         .delayMs(3_600_000)
+     *         .build();
+     * }</pre>
+     *
+     * @param target the Flow to make: {@code type} (required), {@code state}, {@code id} or {@code
+     *     id_prefix}, {@code partition_key}, {@code priority}, {@code payload} and other settings
+     *     of a new Flow
+     * @param kind {@code cron}, {@code interval}, {@code delay} or {@code one_shot}; {@code null}
+     *     takes the kind from the other settings
+     * @param atMs once, at this time, in milliseconds since 1970
+     * @param delayMs once, this many milliseconds from now
+     * @param startAtMs with {@code everyMs}: the first time, in milliseconds since 1970
+     * @param everyMs again and again, with this many milliseconds between
+     * @param cron five fields: minute, hour, day of month, month, day of week
+     * @param timezone the time zone of the cron fields; {@code null} means UTC
+     * @param catchupPolicy with {@code everyMs}: {@code fire_once} is the only one, and the default
+     * @param overlapPolicy what to do when the last Flow has not ended: {@code allow}, {@code
+     *     skip}, {@code queue_after_previous} or {@code fail_schedule}
+     * @param overlapRetryMs with {@code queue_after_previous}: how long to wait before looking
+     *     again, in milliseconds
+     * @param maxFires end the schedule after this many Flows
+     * @param endAtMs end the schedule at this time, in milliseconds since 1970
+     * @param overwrite {@code true} replaces a schedule of the same name
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @param extraOptions other options of the server's command, by name
+     */
     public record CreateOptions(
             Map<String, ?> target,
             String kind,
@@ -145,6 +326,12 @@ public final class FlowSchedules {
             Boolean overwrite,
             Long nowMs,
             Map<String, ?> extraOptions) {
+        /**
+         * Checks that the settings fit together.
+         *
+         * @throws IllegalArgumentException if the target has no {@code type} or an unknown field,
+         *     or the times contradict each other
+         */
         public CreateOptions {
             target = ImmutableCopies.map(target);
             extraOptions = ImmutableCopies.map(extraOptions);
@@ -167,11 +354,42 @@ public final class FlowSchedules {
                             target);
         }
 
+        /**
+         * Starts the description of a schedule. Then say when: {@link
+         * CreateOptionsBuilder#cron(String)}, {@link CreateOptionsBuilder#everyMs(long)}, {@link
+         * CreateOptionsBuilder#delayMs(long)} or {@link CreateOptionsBuilder#atMs(long)}.
+         *
+         * <pre>{@code
+         * FlowSchedules.CreateOptions.builder(Map.of("type", "clean-uploads", "priority", 0))
+         *         .cron("30 3 * * *")
+         *         .build();
+         * }</pre>
+         *
+         * @param target the Flow to make each time. {@code type} is required. The ids of its Flows
+         *     are {@code <id_prefix>:<time>:<count>}, and the prefix is the schedule's name unless
+         *     you give {@code id_prefix}; an {@code id} is only for a schedule that runs once.
+         *     {@code payload} and {@code values} are stored as they are, not encoded by the
+         *     client's codec
+         * @return a new builder
+         */
         public static CreateOptionsBuilder builder(Map<String, ?> target) {
             return new CreateOptionsBuilder(target);
         }
     }
 
+    /**
+     * Collects the settings for {@link CreateOptions}. Every method returns the builder, so calls
+     * can be chained.
+     *
+     * <p>Every full hour, ten times at most:
+     *
+     * <pre>{@code
+     * FlowSchedules.CreateOptions.builder(Map.of("type", "check-delivery"))
+     *         .cron("0 * * * *")
+     *         .maxFires(10)
+     *         .build();
+     * }</pre>
+     */
     public static final class CreateOptionsBuilder {
         private final Map<String, ?> target;
         private String kind;
@@ -194,82 +412,190 @@ public final class FlowSchedules {
             this.target = target;
         }
 
+        /**
+         * Says which kind of schedule it is. You need it only when the other settings leave it
+         * open.
+         *
+         * @param value {@code cron}, {@code interval}, {@code delay} or {@code one_shot}
+         * @return this builder
+         */
         public CreateOptionsBuilder kind(String value) {
             kind = value;
             return this;
         }
 
+        /**
+         * Runs once, at a time.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public CreateOptionsBuilder atMs(long value) {
             atMs = value;
             return this;
         }
 
+        /**
+         * Runs once, some time from now.
+         *
+         * @param value milliseconds
+         * @return this builder
+         */
         public CreateOptionsBuilder delayMs(long value) {
             delayMs = value;
             return this;
         }
 
+        /**
+         * With {@link #everyMs(long)}: the first time. Without it the schedule starts at once.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public CreateOptionsBuilder startAtMs(long value) {
             startAtMs = value;
             return this;
         }
 
+        /**
+         * Runs again and again, with the same time between. When the server was down, one Flow
+         * makes up for all the times that were missed.
+         *
+         * @param value milliseconds, 1 or more
+         * @return this builder
+         */
         public CreateOptionsBuilder everyMs(long value) {
             everyMs = value;
             return this;
         }
 
+        /**
+         * Runs at times of the calendar.
+         *
+         * @param value five fields: minute, hour, day of month, month, day of week. {@code 0 9 * *
+         *     MON-FRI} is nine o'clock on weekdays
+         * @return this builder
+         */
         public CreateOptionsBuilder cron(String value) {
             cron = value;
             return this;
         }
 
+        /**
+         * The time zone of the {@link #cron(String)} fields. It follows summer time.
+         *
+         * @param value for example {@code Europe/Rome}; the default is UTC
+         * @return this builder
+         */
         public CreateOptionsBuilder timezone(String value) {
             timezone = value;
             return this;
         }
 
+        /**
+         * With {@link #everyMs(long)}: what happens with times that passed while the server was
+         * down. There is only one choice, so you can leave it out.
+         *
+         * @param value {@code fire_once}: one Flow for all of them
+         * @return this builder
+         */
         public CreateOptionsBuilder catchupPolicy(String value) {
             catchupPolicy = value;
             return this;
         }
 
+        /**
+         * What to do when it is time again and the last Flow has not ended yet.
+         *
+         * @param value {@code allow} (the default): make the next one all the same; {@code skip}:
+         *     leave this time out; {@code queue_after_previous}: make it when the last one has
+         *     ended; {@code fail_schedule}: stop the schedule for a person to look at
+         * @return this builder
+         */
         public CreateOptionsBuilder overlapPolicy(String value) {
             overlapPolicy = value;
             return this;
         }
 
+        /**
+         * With {@code queue_after_previous}: how long to wait before looking whether the last Flow
+         * has ended.
+         *
+         * @param value milliseconds; the server's default is 1,000, and it doubles up to 30 seconds
+         * @return this builder
+         */
         public CreateOptionsBuilder overlapRetryMs(long value) {
             overlapRetryMs = value;
             return this;
         }
 
+        /**
+         * Ends the schedule after a number of Flows. Only for schedules that repeat.
+         *
+         * @param value 1 or more; without this there is no limit
+         * @return this builder
+         */
         public CreateOptionsBuilder maxFires(long value) {
             maxFires = value;
             return this;
         }
 
+        /**
+         * Ends the schedule at a time. Only for schedules that repeat.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public CreateOptionsBuilder endAtMs(long value) {
             endAtMs = value;
             return this;
         }
 
+        /**
+         * Replaces a schedule of the same name. Set it when your program makes its schedules at
+         * every start.
+         *
+         * @param value {@code true} to replace; the default {@code false} refuses a name that is
+         *     taken
+         * @return this builder
+         */
         public CreateOptionsBuilder overwrite(boolean value) {
             overwrite = value;
             return this;
         }
 
+        /**
+         * Sets the time the server takes as "now". Only for tests.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public CreateOptionsBuilder nowMs(long value) {
             nowMs = value;
             return this;
         }
 
+        /**
+         * Sends an option of the server's command that this builder has no method for.
+         *
+         * @param name the option, such as {@code expected_version}, which replaces a schedule only
+         *     if nobody else has changed it
+         * @param value its value
+         * @return this builder
+         */
         public CreateOptionsBuilder extra(String name, Object value) {
             FlowValidation.requireText(name, "schedule option name");
             extraOptions.put(name, value);
             return this;
         }
 
+        /**
+         * Makes the options.
+         *
+         * @return the options, ready for {@link FlowSchedules#create(String, CreateOptions)}
+         * @throws IllegalArgumentException if the target has no {@code type} or an unknown field,
+         *     or the times contradict each other
+         */
         public CreateOptions build() {
             return new CreateOptions(
                     target,
@@ -291,8 +617,29 @@ public final class FlowSchedules {
         }
     }
 
+    /**
+     * How {@link FlowSchedules#fireDue(FireDueOptions)} goes through the due schedules.
+     *
+     * <pre>{@code
+     * FlowSchedules.FireDueOptions.builder().limit(10).build();
+     * }</pre>
+     *
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @param worker your name; {@code null} means the server's
+     * @param leaseMs how long one schedule may take to make its Flow, in milliseconds; {@code null}
+     *     means 30,000
+     * @param blockMs how long to wait when nothing is due, in milliseconds; {@code null} means not
+     *     at all
+     * @param limit how many schedules at most; {@code null} means 100
+     */
     public record FireDueOptions(
             Long nowMs, String worker, Long leaseMs, Long blockMs, Integer limit) {
+        /**
+         * Checks the values.
+         *
+         * @throws IllegalArgumentException if a number is out of range or the name is blank
+         */
         public FireDueOptions {
             FlowValidation.requireOptionalExactNonNegative(nowMs, "nowMs");
             if (worker != null) {
@@ -310,11 +657,32 @@ public final class FlowSchedules {
             }
         }
 
+        /**
+         * Starts the description.
+         *
+         * <pre>{@code
+         * FlowSchedules.FireDueOptions.builder().worker("test").build();
+         * }</pre>
+         *
+         * @return a new builder
+         */
         public static FireDueOptionsBuilder builder() {
             return new FireDueOptionsBuilder();
         }
     }
 
+    /**
+     * Collects the settings for {@link FireDueOptions}. Every method returns the builder, so calls
+     * can be chained.
+     *
+     * <p>A test that looks at tomorrow:
+     *
+     * <pre>{@code
+     * FlowSchedules.FireDueOptions.builder()
+     *         .nowMs(System.currentTimeMillis() + Duration.ofDays(1).toMillis())
+     *         .build();
+     * }</pre>
+     */
     public static final class FireDueOptionsBuilder {
         private Long nowMs;
         private String worker;
@@ -324,36 +692,89 @@ public final class FlowSchedules {
 
         private FireDueOptionsBuilder() {}
 
+        /**
+         * Sets the time the server takes as "now". Only for tests.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public FireDueOptionsBuilder nowMs(long value) {
             nowMs = value;
             return this;
         }
 
+        /**
+         * Your name, for the log of the server.
+         *
+         * @param value the name
+         * @return this builder
+         */
         public FireDueOptionsBuilder worker(String value) {
             worker = value;
             return this;
         }
 
+        /**
+         * How long one schedule may take to make its Flow.
+         *
+         * @param value milliseconds; the default is 30,000
+         * @return this builder
+         */
         public FireDueOptionsBuilder leaseMs(long value) {
             leaseMs = value;
             return this;
         }
 
+        /**
+         * Waits when nothing is due.
+         *
+         * @param value milliseconds
+         * @return this builder
+         */
         public FireDueOptionsBuilder blockMs(long value) {
             blockMs = value;
             return this;
         }
 
+        /**
+         * How many schedules to run at most.
+         *
+         * @param value 1 or more; the default is 100
+         * @return this builder
+         */
         public FireDueOptionsBuilder limit(int value) {
             limit = value;
             return this;
         }
 
+        /**
+         * Makes the options.
+         *
+         * @return the options, ready for {@link FlowSchedules#fireDue(FireDueOptions)}
+         * @throws IllegalArgumentException if a number is out of range or the name is blank
+         */
         public FireDueOptions build() {
             return new FireDueOptions(nowMs, worker, leaseMs, blockMs, limit);
         }
     }
 
+    /**
+     * Which schedules to list.
+     *
+     * <pre>{@code
+     * FlowSchedules.ListOptions.builder().state("failed").build();
+     * }</pre>
+     *
+     * @param kind only this kind: {@code cron}, {@code interval}, {@code delay} or {@code one_shot}
+     * @param state {@code active} (the default), {@code paused}, {@code running}, {@code
+     *     completed}, {@code failed}, {@code cancelled} or {@code all}
+     * @param timezone only schedules of this time zone
+     * @param targetType only schedules that make Flows of this type
+     * @param fromMs due not before this time, in milliseconds since 1970
+     * @param toMs due not after this time, in milliseconds since 1970
+     * @param count how many at most, up to 1,000; {@code null} means 100
+     * @param reverse {@code true} for the latest first
+     */
     public record ListOptions(
             String kind,
             String state,
@@ -363,6 +784,12 @@ public final class FlowSchedules {
             Long toMs,
             Integer count,
             Boolean reverse) {
+        /**
+         * Checks the values.
+         *
+         * @throws IllegalArgumentException if the kind or state is unknown, or a number is out of
+         *     range
+         */
         public ListOptions {
             if (kind != null && !KINDS.contains(kind)) {
                 throw new IllegalArgumentException(
@@ -381,11 +808,31 @@ public final class FlowSchedules {
             }
         }
 
+        /**
+         * Starts the description.
+         *
+         * <pre>{@code
+         * FlowSchedules.ListOptions.builder().state("all").count(500).build();
+         * }</pre>
+         *
+         * @return a new builder for the first 100 active schedules
+         */
         public static ListOptionsBuilder builder() {
             return new ListOptionsBuilder();
         }
     }
 
+    /**
+     * Collects the settings for {@link ListOptions}. Every method returns the builder, so calls can
+     * be chained.
+     *
+     * <p>What runs in the next hour?
+     *
+     * <pre>{@code
+     * long now = System.currentTimeMillis();
+     * FlowSchedules.ListOptions.builder().fromMs(now).toMs(now + 3_600_000).build();
+     * }</pre>
+     */
     public static final class ListOptionsBuilder {
         private String kind;
         private String state;
@@ -398,46 +845,102 @@ public final class FlowSchedules {
 
         private ListOptionsBuilder() {}
 
+        /**
+         * Lists one kind of schedule.
+         *
+         * @param value {@code cron}, {@code interval}, {@code delay} or {@code one_shot}
+         * @return this builder
+         */
         public ListOptionsBuilder kind(String value) {
             kind = value;
             return this;
         }
 
+        /**
+         * Lists schedules in one state.
+         *
+         * @param value {@code active} (the default), {@code paused}, {@code running}, {@code
+         *     completed}, {@code failed}, {@code cancelled} or {@code all}
+         * @return this builder
+         */
         public ListOptionsBuilder state(String value) {
             state = value;
             return this;
         }
 
+        /**
+         * Lists schedules of one time zone.
+         *
+         * @param value for example {@code Europe/Rome}
+         * @return this builder
+         */
         public ListOptionsBuilder timezone(String value) {
             timezone = value;
             return this;
         }
 
+        /**
+         * Lists schedules that make one kind of Flow.
+         *
+         * @param value the type
+         * @return this builder
+         */
         public ListOptionsBuilder targetType(String value) {
             targetType = value;
             return this;
         }
 
+        /**
+         * Lists schedules that are due at this time or later.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public ListOptionsBuilder fromMs(long value) {
             fromMs = value;
             return this;
         }
 
+        /**
+         * Lists schedules that are due at this time or earlier.
+         *
+         * @param value milliseconds since 1970
+         * @return this builder
+         */
         public ListOptionsBuilder toMs(long value) {
             toMs = value;
             return this;
         }
 
+        /**
+         * How many to list at most.
+         *
+         * @param value up to 1,000; the default is 100
+         * @return this builder
+         */
         public ListOptionsBuilder count(int value) {
             count = value;
             return this;
         }
 
+        /**
+         * Lists the latest first.
+         *
+         * @param value {@code true} to turn the order round
+         * @return this builder
+         */
         public ListOptionsBuilder reverse(boolean value) {
             reverse = value;
             return this;
         }
 
+        /**
+         * Makes the options.
+         *
+         * @return the options, ready for {@link FlowSchedules#list(ListOptions)}
+         * @throws IllegalArgumentException if the kind or state is unknown, or a number is out of
+         *     range
+         */
         public ListOptions build() {
             return new ListOptions(kind, state, timezone, targetType, fromMs, toMs, count, reverse);
         }
