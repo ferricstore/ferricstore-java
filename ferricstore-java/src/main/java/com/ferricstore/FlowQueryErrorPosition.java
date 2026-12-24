@@ -3,16 +3,35 @@ package com.ferricstore;
 import java.io.Serializable;
 
 /**
- * Where in an FQL1 query the server found a mistake, as a {@link FlowQueryException} reports it.
- * All three count from 1.
+ * The place in an FQL1 query where the server found a mistake. All three numbers start at 1.
  *
- * @param byteOffset 1-based UTF-8 byte in the query (wire field {@code byte})
- * @param line 1-based line in the query
- * @param column 1-based column in the line, in characters
+ * <p>Point at the mistake in the query text:
+ *
+ * <pre>{@code
+ * String query = "FROM runs WHERE state = 'failed' RETURN RECORDS";
+ * try {
+ *     client.flowQuery(query, Map.of());
+ * } catch (FlowQueryException mistake) {
+ *     if (mistake.position() != null) {
+ *         System.err.println(query);
+ *         System.err.println(" ".repeat(mistake.position().column() - 1) + "^");
+ *     }
+ * }
+ * }</pre>
+ *
+ * @param byteOffset the byte in the UTF-8 text of the query
+ * @param line the line of the query
+ * @param column the character in that line
+ * @see FlowQueryException#position()
  */
 public record FlowQueryErrorPosition(int byteOffset, int line, int column) implements Serializable {
     private static final long serialVersionUID = 1L;
 
+    /**
+     * Checks that all three numbers are at least 1.
+     *
+     * @throws IllegalArgumentException if one of them is smaller
+     */
     public FlowQueryErrorPosition {
         if (byteOffset < 1) {
             throw new IllegalArgumentException("byteOffset must be positive");

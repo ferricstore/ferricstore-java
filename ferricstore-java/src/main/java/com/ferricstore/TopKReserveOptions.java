@@ -54,6 +54,10 @@ public record TopKReserveOptions(Long width, Long depth) {
         private Long width;
         private Long depth;
 
+        /** Starts with a size chosen by the server. */
+        @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+        public Builder() {}
+
         /**
          * Sets how many counters each row has.
          *

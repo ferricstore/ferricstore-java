@@ -4,15 +4,37 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** A structured non-success response returned by the FerricStore native server. */
+/**
+ * The server answered a command on the native connection with an error that has no exception class
+ * of its own.
+ *
+ * <p>You also find it as the {@link #getCause()} of the more exact exceptions, where it holds
+ * everything the server said.
+ *
+ * <pre>{@code
+ * try {
+ *     client.command("INCR", "customer:7:name");
+ * } catch (NativeServerException refused) {
+ *     System.err.println(refused.getMessage() + ", status " + refused.status());
+ * }
+ * }</pre>
+ */
 public final class NativeServerException extends FerricStoreException
         implements RequestDeliveryFailure {
     private static final long serialVersionUID = 1L;
 
+    /** The status number of the answer. */
     private final int status;
+
     private final transient Object raw;
+
+    /** Whether the server called the error temporary, or {@code null} when it did not say. */
     private final Boolean retryable;
+
+    /** Whether the server is sure that nothing changed, or {@code null} when it did not say. */
     private final Boolean safeToRetry;
+
+    /** How long the server asked to wait, or {@code null} when it did not say. */
     private final Long retryAfterMs;
 
     NativeServerException(int status, Object raw) {
@@ -25,22 +47,51 @@ public final class NativeServerException extends FerricStoreException
         this.retryAfterMs = optionalLong(fields.get("retry_after_ms"));
     }
 
+    /**
+     * The kind of error as the number the native protocol uses for it.
+     *
+     * @return the status number: 1 for an error in the command, 2 for a failed sign-in, 3 for a
+     *     missing permission, 4 for a busy server, 5 for a server that sends you elsewhere, 6 for a
+     *     request it cannot read
+     */
     public int status() {
         return status;
     }
 
+    /**
+     * Everything the server sent with the error.
+     *
+     * @return the answer, undecoded; often a map with {@code code} and {@code message}
+     */
     public Object raw() {
         return raw;
     }
 
+    /**
+     * Whether the same command can succeed later.
+     *
+     * @return {@code true} or {@code false} as the server said it, or {@code null} when it did not
+     *     say
+     */
     public Boolean retryable() {
         return retryable;
     }
 
+    /**
+     * Whether the server is sure that nothing was changed.
+     *
+     * @return {@code true} if sending the command again cannot do the work twice, or {@code null}
+     *     when the server did not say
+     */
     public Boolean safeToRetry() {
         return safeToRetry;
     }
 
+    /**
+     * How long the server asks you to wait before the next try.
+     *
+     * @return milliseconds, or {@code null} when it did not say
+     */
     public Long retryAfterMs() {
         return retryAfterMs;
     }

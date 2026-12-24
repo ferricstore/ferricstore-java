@@ -263,16 +263,61 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         // Production requests do not need a lifecycle test barrier.
     }
 
+    /**
+     * Makes an executor for an {@code http://} or {@code https://} address with the default
+     * settings. Nothing is sent yet, so a wrong address shows with the first command.
+     *
+     * <pre>{@code
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com")) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param endpoint the address of the server, without credentials in it
+     * @return the executor; close it when you are done
+     * @throws IllegalArgumentException if the address is not a valid HTTP address or contains
+     *     credentials
+     */
     public static HttpExecutor connect(String endpoint) {
         return connect(endpoint, HttpTransportOptions.defaults());
     }
 
+    /**
+     * Makes an executor for an {@code http://} or {@code https://} address with your own settings.
+     * Nothing is sent yet, so a wrong address or password shows with the first command.
+     *
+     * <pre>{@code
+     * HttpTransportOptions options =
+     *         HttpTransportOptions.builder().requestTimeout(Duration.ofSeconds(5)).build();
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com", options)) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param endpoint the address of the server, without credentials in it
+     * @param options sign-in, timeouts and limits
+     * @return the executor; close it when you are done
+     * @throws IllegalArgumentException if the address is not a valid HTTP address or contains
+     *     credentials, or if a password would travel over {@code http://} without permission
+     */
     public static HttpExecutor connect(String endpoint, HttpTransportOptions options) {
         Objects.requireNonNull(options, "HTTP transport options");
         return new HttpExecutor(endpoint, options);
     }
 
-    /** Returns the protocol version observed on the most recent HTTP response, if any. */
+    /**
+     * The HTTP version of the newest answer. Use it to check that HTTP/2 works through your
+     * gateway.
+     *
+     * <pre>{@code
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com")) {
+     *     connection.execute(List.of("PING"));
+     *     System.out.println(connection.observedVersion());
+     * }
+     * }</pre>
+     *
+     * @return the version, or {@code null} before the first answer
+     */
     public HttpClient.Version observedVersion() {
         return observedVersion.get();
     }

@@ -22,6 +22,10 @@ import java.nio.charset.StandardCharsets;
  * }</pre>
  */
 public final class RawCodec implements Codec {
+    /** Makes a codec; it has no settings, so one can be shared by the whole program. */
+    @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+    public RawCodec() {}
+
     /**
      * Returns bytes as they are, and the UTF-8 text of anything else.
      *

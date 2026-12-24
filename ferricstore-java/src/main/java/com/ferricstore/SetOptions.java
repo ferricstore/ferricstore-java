@@ -92,6 +92,10 @@ public record SetOptions(
         private boolean get;
         private boolean keepTtl;
 
+        /** Starts with nothing set. */
+        @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+        public Builder() {}
+
         /**
          * Makes the value expire after a number of seconds.
          *

@@ -76,6 +76,10 @@ public record XAddOptions(
         private boolean noMkStream;
         private boolean approximate;
 
+        /** Starts with an ID chosen by the server and no limit. */
+        @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+        public Builder() {}
+
         /**
          * Sets the ID yourself, for example to copy a stream.
          *

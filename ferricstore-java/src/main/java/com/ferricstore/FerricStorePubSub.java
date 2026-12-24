@@ -7,7 +7,36 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** Native pushed Pub/Sub session backed by one owned TCP/TLS connection. */
+/**
+ * Receives messages that other programs publish on a channel, at the moment they are published.
+ *
+ * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong> It also
+ * needs the native protocol ({@code ferric://}). Every session opens a connection of its own.
+ *
+ * <p>A message goes only to those who listen at that moment. Nobody keeps it, so a program that was
+ * away has missed it. Use it for "look again" signals, such as clearing a cache. When every message
+ * counts, use a {@link StreamStore stream}; when it is work to do, use a Flow.
+ *
+ * <p>One thread should read from a session.
+ *
+ * <p>Clear a price from the local cache as soon as another server changes it:
+ *
+ * <pre>{@code
+ * Map<String, Integer> cache = new HashMap<>();
+ * try (FerricStorePubSub session = client.pubsubSession()) {
+ *     session.subscribe("prices:changed");
+ *     while (running()) {
+ *         PubSubMessage changed = session.getMessage(Duration.ofSeconds(1));
+ *         if (changed != null) {
+ *             cache.remove(String.valueOf(changed.message()));
+ *         }
+ *     }
+ * }
+ * }</pre>
+ *
+ * @see FerricStoreClient#pubsubSession()
+ * @see FerricStoreClient#publish(String, Object)
+ */
 public final class FerricStorePubSub implements AutoCloseable {
     private final SessionCommandExecutor executor;
     private final Codec codec;
@@ -22,25 +51,109 @@ public final class FerricStorePubSub implements AutoCloseable {
         this.codec = Objects.requireNonNull(codec, "codec");
     }
 
+    /**
+     * Starts listening to one or more channels.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.subscribe("orders:paid", "orders:cancelled");
+     *     PubSubMessage first = session.getMessage(Duration.ofSeconds(1));
+     * }
+     * }</pre>
+     *
+     * @param channels the exact channel names, at least one; use {@link #psubscribe(String...)} for
+     *     patterns
+     * @return the server's confirmation: for each channel a list of {@code subscribe}, the channel,
+     *     and the number of subscriptions
+     * @throws IllegalArgumentException if no channel is given or a name is blank
+     * @throws IllegalStateException if the session is closed
+     */
     public Object subscribe(String... channels) {
         return subscription("SUBSCRIBE", true, channels);
     }
 
+    /**
+     * Stops listening to channels.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.subscribe("orders:paid", "orders:cancelled");
+     *     session.unsubscribe("orders:cancelled");
+     * }
+     * }</pre>
+     *
+     * @param channels the channels to leave; none given means all channels of {@link
+     *     #subscribe(String...)}
+     * @return the server's confirmation
+     * @throws IllegalStateException if the session is closed
+     */
     public Object unsubscribe(String... channels) {
         return subscription("UNSUBSCRIBE", false, channels);
     }
 
+    /**
+     * Starts listening to every channel whose name fits a pattern, also channels that do not exist
+     * yet.
+     *
+     * <p>Follow all orders of one shop:
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.psubscribe("shop-7:orders:*");
+     *     PubSubMessage news = session.getMessage(Duration.ofSeconds(1));
+     *     if (news != null) {
+     *         System.out.println(news.channel() + ": " + news.message());
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param patterns the patterns, at least one; {@code *} stands for any text and {@code ?} for
+     *     one character
+     * @return the server's confirmation
+     * @throws IllegalArgumentException if no pattern is given or one is blank
+     * @throws IllegalStateException if the session is closed
+     */
     public Object psubscribe(String... patterns) {
         return subscription("PSUBSCRIBE", true, patterns);
     }
 
+    /**
+     * Stops listening to patterns.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.psubscribe("shop-7:orders:*", "shop-7:returns:*");
+     *     session.punsubscribe("shop-7:returns:*");
+     * }
+     * }</pre>
+     *
+     * @param patterns the patterns to leave, written exactly as when you subscribed; none given
+     *     means all patterns
+     * @return the server's confirmation
+     * @throws IllegalStateException if the session is closed
+     */
     public Object punsubscribe(String... patterns) {
         return subscription("PUNSUBSCRIBE", false, patterns);
     }
 
     /**
-     * Subscribes to shard channels (SSUBSCRIBE), a namespace apart from {@link #subscribe}'s: only
-     * SPUBLISH reaches them, and their messages arrive with kind {@code smessage}.
+     * Starts listening to shard channels: a second, separate set of channels that {@link
+     * FerricStoreClient#spublish(String, Object)} writes to.
+     *
+     * <p>A message published with {@code publish} never arrives here, also when the name is the
+     * same. The messages have the kind {@code smessage}.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.ssubscribe("cache:prices");
+     *     PubSubMessage changed = session.getMessage(Duration.ofSeconds(1));
+     * }
+     * }</pre>
+     *
+     * @param channels the shard channels, at least one
+     * @return the server's confirmation
+     * @throws IllegalArgumentException if no channel is given or a name is blank
+     * @throws IllegalStateException if the session is closed
      */
     public Object ssubscribe(String... channels) {
         if (channels.length > 0) {
@@ -49,11 +162,46 @@ public final class FerricStorePubSub implements AutoCloseable {
         return subscription("SSUBSCRIBE", true, channels);
     }
 
+    /**
+     * Stops listening to shard channels.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.ssubscribe("cache:prices", "cache:stock");
+     *     session.sunsubscribe("cache:stock");
+     * }
+     * }</pre>
+     *
+     * @param channels the shard channels to leave; none given means all of them
+     * @return the server's confirmation
+     * @throws IllegalStateException if the session is closed
+     */
     public Object sunsubscribe(String... channels) {
         return subscription("SUNSUBSCRIBE", false, channels);
     }
 
-    /** Waits for one pushed message, returning {@code null} when the timeout expires. */
+    /**
+     * Waits for the next message.
+     *
+     * <p>Look for a signal between two pieces of work, without waiting:
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.subscribe("reports:stop");
+     *     if (session.getMessage(Duration.ZERO) != null) {
+     *         return;
+     *     }
+     *     sendDailyReport();
+     * }
+     * }</pre>
+     *
+     * @param timeout how long to wait; zero only looks at what has already arrived
+     * @return the message, or {@code null} when none came in time
+     * @throws IllegalArgumentException if the time is negative
+     * @throws IllegalStateException if the session is closed
+     * @throws FerricStoreException if the connection breaks; the session is then closed, so open a
+     *     new one and subscribe again
+     */
     public PubSubMessage getMessage(Duration timeout) {
         requireOpen();
         Objects.requireNonNull(timeout, "timeout");
@@ -96,6 +244,7 @@ public final class FerricStorePubSub implements AutoCloseable {
         return null;
     }
 
+    /** Ends all subscriptions and closes the connection. Closing twice does nothing. */
     @Override
     public void close() {
         if (closed) {

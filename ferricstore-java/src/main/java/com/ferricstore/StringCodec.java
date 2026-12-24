@@ -20,6 +20,10 @@ import java.nio.charset.StandardCharsets;
  * }</pre>
  */
 public final class StringCodec implements Codec {
+    /** Makes a codec; it has no settings, so one can be shared by the whole program. */
+    @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+    public StringCodec() {}
+
     /**
      * Returns the UTF-8 bytes of the value's text form.
      *

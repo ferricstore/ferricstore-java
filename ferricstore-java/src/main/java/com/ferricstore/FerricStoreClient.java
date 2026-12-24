@@ -26,6 +26,42 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
+/**
+ * The connection to a FerricStore server, and the starting point for everything this SDK does.
+ *
+ * <p>Make one client when your program starts, share it between all threads, and close it at the
+ * end. It is thread-safe, and commands from many threads travel over the same connection.
+ *
+ * <p>Where to go from here:
+ *
+ * <ul>
+ *   <li>Run work in the background: {@link QueueClient} for one-step jobs, {@link WorkflowClient}
+ *       for work with several steps
+ *   <li>Handle Flows yourself: {@link #create(CreateOptions)}, {@link #claimJobs(ClaimDueOptions)},
+ *       {@link #complete(CompleteOptions)}
+ *   <li>Find Flows: {@link #get(String, String)}, {@link #flowQuery(String, Map)}, {@link
+ *       #history(String, String, int)}
+ *   <li>Start work at a time or again and again: {@link #flowSchedules()}
+ *   <li>Store other data, on FerricStore (Elixir) only: {@link #kv()}, {@link #hash()}, {@link
+ *       #lists()} and the other stores
+ * </ul>
+ *
+ * <p>There are two servers. FerricStore (Elixir) has Flows and key-value commands. ferricstore2
+ * (Rust) has only Flows, and answers any other command with an error.
+ *
+ * <p>Give a job to whoever is free, and look at it later:
+ *
+ * <pre>{@code
+ * try (FerricStoreClient client =
+ *         FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec())) {
+ *     client.create(CreateOptions.builder("order-1001", "ship-order")
+ *             .payload(Map.of("address", "12 Elm Street"))
+ *             .build());
+ *     FlowRecord order = client.get("order-1001", null);
+ *     System.out.println(order.state());
+ * }
+ * }</pre>
+ */
 public final class FerricStoreClient implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_FLOW_QUERY_BYTES = 16 * 1024;
@@ -81,10 +117,61 @@ public final class FerricStoreClient implements AutoCloseable {
         this.flowForks = new FlowForks(executor);
     }
 
+    /**
+     * Connects with the {@link RawCodec}: you get values back as {@code byte[]}, exactly as they
+     * are stored.
+     *
+     * <p>For objects, use {@link #connect(String, Codec)} with a {@link JsonCodec}.
+     *
+     * <pre>{@code
+     * try (FerricStoreClient bytes = FerricStoreClient.connect("ferric://127.0.0.1:6388")) {
+     *     bytes.ping();
+     * }
+     * }</pre>
+     *
+     * @param ferricUri the address of the server; see {@link #connect(String, Codec)}
+     * @return the client; close it when your program ends
+     * @throws IllegalArgumentException if the address is not valid
+     * @throws NativeProtocolException if the server cannot be reached
+     */
     public static FerricStoreClient connect(String ferricUri) {
         return connect(ferricUri, new RawCodec());
     }
 
+    /**
+     * Connects to a server and chooses how your values are stored.
+     *
+     * <p>The start of the address decides how the client talks to the server:
+     *
+     * <ul>
+     *   <li>{@code ferric://[user:password@]host[:port]}: the native protocol. The fastest, and the
+     *       only one with transactions, Pub/Sub and push subscriptions. The default port is 6388.
+     *   <li>{@code ferrics://}: the same over TLS.
+     *   <li>{@code http://} and {@code https://}: ordinary web requests. Credentials go into {@link
+     *       HttpTransportOptions}, never into the address.
+     * </ul>
+     *
+     * <strong>A native client whose connection was lost, for example because the server restarted,
+     * does not connect again.</strong> Its commands then fail with a {@link
+     * NativeProtocolException}: close it and connect a new one. An HTTP client has no such
+     * connection and goes on.
+     *
+     * <pre>{@code
+     * try (FerricStoreClient orders = FerricStoreClient.connect(
+     *         "ferric://127.0.0.1:6388", new JsonCodec())) {
+     *     orders.create(CreateOptions.builder("order-1001", "ship-order")
+     *             .payload(Map.of("address", "12 Elm Street"))
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param ferricUri the address of the server
+     * @param codec how your objects become bytes and back; {@code null} means {@link RawCodec}.
+     *     Every program that reads the same Flows needs the same one
+     * @return the client; close it when your program ends
+     * @throws IllegalArgumentException if the address is not valid
+     * @throws NativeProtocolException if the server cannot be reached
+     */
     public static FerricStoreClient connect(String ferricUri, Codec codec) {
         String scheme = endpointScheme(ferricUri);
         if ("http".equals(scheme) || "https".equals(scheme)) {
@@ -96,7 +183,27 @@ public final class FerricStoreClient implements AutoCloseable {
         throw unsupportedScheme();
     }
 
-    /** Connects by URL scheme while applying HTTP-only transport options when applicable. */
+    /**
+     * Connects over HTTP or HTTPS with your own settings: sign-in, timeouts, limits, TLS.
+     *
+     * <pre>{@code
+     * HttpTransportOptions options = HttpTransportOptions.builder()
+     *         .username("orders-worker")
+     *         .password(System.getenv("FERRICSTORE_PASSWORD"))
+     *         .build();
+     * try (FerricStoreClient orders =
+     *         FerricStoreClient.connect("https://flows.example.com", new JsonCodec(), options)) {
+     *     orders.ping();
+     * }
+     * }</pre>
+     *
+     * @param endpoint an {@code http://} or {@code https://} address without credentials in it
+     * @param codec how your objects become bytes and back; {@code null} means {@link RawCodec}
+     * @param httpOptions the settings of the connection
+     * @return the client; close it when your program ends
+     * @throws IllegalArgumentException if the address does not start with {@code http://} or {@code
+     *     https://}
+     */
     public static FerricStoreClient connect(
             String endpoint, Codec codec, HttpTransportOptions httpOptions) {
         String scheme = endpointScheme(endpoint);
@@ -111,7 +218,29 @@ public final class FerricStoreClient implements AutoCloseable {
         throw unsupportedScheme();
     }
 
-    /** Connects to native TCP/TLS with optional caller-provided TLS trust/key material. */
+    /**
+     * Connects with the native protocol and your own settings: certificates and how many commands
+     * may wait for an answer.
+     *
+     * <p>A server whose certificate comes from your own certificate authority:
+     *
+     * <pre>{@code
+     * NativeTransportOptions options =
+     *         NativeTransportOptions.builder().sslContext(SSLContext.getDefault()).build();
+     * try (FerricStoreClient orders = FerricStoreClient.connect(
+     *         "ferrics://flows.example.com:6388", new JsonCodec(), options)) {
+     *     orders.ping();
+     * }
+     * }</pre>
+     *
+     * @param endpoint a {@code ferric://} or {@code ferrics://} address
+     * @param codec how your objects become bytes and back; {@code null} means {@link RawCodec}
+     * @param nativeOptions the settings of the connection
+     * @return the client; close it when your program ends
+     * @throws IllegalArgumentException if the address does not start with {@code ferric://} or
+     *     {@code ferrics://}, or if the settings are {@code null}
+     * @throws NativeProtocolException if the server cannot be reached
+     */
     public static FerricStoreClient connect(
             String endpoint, Codec codec, NativeTransportOptions nativeOptions) {
         if (nativeOptions == null) {
@@ -129,19 +258,71 @@ public final class FerricStoreClient implements AutoCloseable {
         throw unsupportedScheme();
     }
 
+    /**
+     * Makes a client on top of your own {@link CommandExecutor}, with the {@link RawCodec}. Use it
+     * in tests, where the executor answers without a server.
+     *
+     * <p>Test code that reads an order, with an answer you choose:
+     *
+     * <pre>{@code
+     * CommandExecutor pretend = args -> List.of("id", "order-1001", "state", "completed");
+     * FerricStoreClient fake = FerricStoreClient.fromExecutor(pretend);
+     * String state = fake.get("order-1001", null).state();
+     * }</pre>
+     *
+     * @param executor receives every command and returns the answer
+     * @return the client. Closing it does not close the executor, because you made that yourself
+     */
     public static FerricStoreClient fromExecutor(CommandExecutor executor) {
         return fromExecutor(executor, new RawCodec());
     }
 
+    /**
+     * Makes a client on top of your own {@link CommandExecutor}, for tests or to put logging and
+     * metrics around every command.
+     *
+     * <pre>{@code
+     * CommandExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388");
+     * CommandExecutor logged = args -> {
+     *     System.out.println("sending " + args.get(0));
+     *     return connection.execute(args);
+     * };
+     * FerricStoreClient orders = FerricStoreClient.fromExecutor(logged, new JsonCodec());
+     * }</pre>
+     *
+     * @param executor receives every command and returns the answer
+     * @param codec how your objects become bytes and back; {@code null} means {@link RawCodec}
+     * @return the client. Closing it does not close the executor, because you made that yourself
+     */
     public static FerricStoreClient fromExecutor(CommandExecutor executor, Codec codec) {
         return new FerricStoreClient(executor, null, codec);
     }
 
+    /**
+     * The codec of this client. Use it to decode the answers of methods that return plain {@code
+     * byte[]}.
+     *
+     * <pre>{@code
+     * Object answer = client.command("GET", "cart:42");
+     * Object cart = answer == null ? null : client.codec().decode((byte[]) answer);
+     * }</pre>
+     *
+     * @return the codec given to {@code connect}
+     */
     public Codec codec() {
         return codec;
     }
 
-    /** Returns the HTTP version observed for this client, or {@code null} for native clients. */
+    /**
+     * The HTTP version of the newest answer, to check that HTTP/2 works through your gateway.
+     *
+     * <pre>{@code
+     * System.out.println("this client speaks " + client.observedHttpVersion());
+     * }</pre>
+     *
+     * @return the version; {@code null} before the first answer, and always for a {@code ferric://}
+     *     client
+     */
     public java.net.http.HttpClient.Version observedHttpVersion() {
         return executor instanceof HttpExecutor http ? http.observedVersion() : null;
     }
@@ -150,25 +331,87 @@ public final class FerricStoreClient implements AutoCloseable {
         return executor;
     }
 
+    /**
+     * Sends any command and returns the answer as it comes. Use it for commands that have no method
+     * here yet.
+     *
+     * <p>The codec is not used: arguments go out as they are, and text comes back as {@code
+     * byte[]}.
+     *
+     * <pre>{@code
+     * long keys = (Long) client.command("DBSIZE");
+     * }</pre>
+     *
+     * @param args the command name and its arguments: text, numbers or {@code byte[]}
+     * @return the answer: {@code byte[]}, a number, a list, a map or {@code null}
+     * @throws FerricStoreException if the server refuses the command
+     */
     public Object command(Object... args) {
         return command(args(args));
     }
 
+    /**
+     * Sends any command, given as a list, and returns the answer as it comes. Handy when the number
+     * of arguments is only known while the program runs.
+     *
+     * <pre>{@code
+     * List<Object> command = new ArrayList<>(List.of("DEL"));
+     * command.addAll(List.of("cart:41", "cart:42"));
+     * Object removed = client.command(command);
+     * }</pre>
+     *
+     * @param args the command name and its arguments: text, numbers or {@code byte[]}
+     * @return the answer: {@code byte[]}, a number, a list, a map or {@code null}
+     * @throws FerricStoreException if the server refuses the command
+     */
     public Object command(List<Object> args) {
         return executor.execute(copyArgs(args));
     }
 
-    /** Executes any FerricStore command without blocking for its response. */
+    /**
+     * Sends any command and goes on without waiting for the answer.
+     *
+     * <pre>{@code
+     * client.commandAsync("PING").thenAccept(pong -> System.out.println("the server is up"));
+     * }</pre>
+     *
+     * @param args the command name and its arguments: text, numbers or {@code byte[]}
+     * @return a future with the answer as it comes; it fails with a {@link FerricStoreException}
+     *     when the server refuses the command
+     */
     public CompletableFuture<Object> commandAsync(Object... args) {
         return commandAsync(args(args));
     }
 
-    /** Executes any FerricStore command without blocking for its response. */
+    /**
+     * Sends any command, given as a list, and goes on without waiting for the answer.
+     *
+     * <pre>{@code
+     * List<Object> command = List.of("DEL", "cart:41", "cart:42");
+     * client.commandAsync(command).thenAccept(removed -> System.out.println(removed));
+     * }</pre>
+     *
+     * @param args the command name and its arguments: text, numbers or {@code byte[]}
+     * @return a future with the answer as it comes; it fails with a {@link FerricStoreException}
+     *     when the server refuses the command
+     */
     public CompletableFuture<Object> commandAsync(List<Object> args) {
         return executor.executeAsync(copyArgs(args));
     }
 
-    /** Executes a catalogued Flow command with transport-independent arguments. */
+    /**
+     * Sends a Flow command by its constant, so a typing mistake in the name cannot happen. Use it
+     * for an option that the typed methods do not offer yet.
+     *
+     * <pre>{@code
+     * Object counts = client.command(FlowCommand.INFO, "ship-order");
+     * }</pre>
+     *
+     * @param command the Flow command
+     * @param args its arguments, in the order of the server's command reference
+     * @return the answer as it comes, not decoded
+     * @throws FerricStoreException if the server refuses the command
+     */
     public Object command(FlowCommand command, Object... args) {
         List<Object> values = new ArrayList<>(args.length + 1);
         values.add(command.wireName());
@@ -176,7 +419,18 @@ public final class FerricStoreClient implements AutoCloseable {
         return executor.execute(values);
     }
 
-    /** Executes a catalogued Flow command without blocking for its response. */
+    /**
+     * Sends a Flow command by its constant and goes on without waiting for the answer.
+     *
+     * <pre>{@code
+     * client.commandAsync(FlowCommand.INFO, "ship-order")
+     *         .thenAccept(counts -> System.out.println("the queue was counted"));
+     * }</pre>
+     *
+     * @param command the Flow command
+     * @param args its arguments, in the order of the server's command reference
+     * @return a future with the answer as it comes, not decoded
+     */
     public CompletableFuture<Object> commandAsync(FlowCommand command, Object... args) {
         List<Object> values = new ArrayList<>(args.length + 1);
         values.add(command.wireName());
@@ -184,11 +438,43 @@ public final class FerricStoreClient implements AutoCloseable {
         return executor.executeAsync(values);
     }
 
+    /**
+     * Sends many commands in one go and returns all answers, which saves a round trip for each.
+     *
+     * <p>The commands are independent: one that is refused does not undo or stop the others. For
+     * all or nothing use {@link #transaction()}. Many Flows are made faster with {@link
+     * #createMany(CreateManyOptions)}.
+     *
+     * <pre>{@code
+     * List<Object> values = client.pipeline(List.of(
+     *         List.of("GET", "stock:pen"),
+     *         List.of("GET", "stock:ink")));
+     * }</pre>
+     *
+     * @param commands the commands, each a name with its arguments
+     * @return one undecoded answer for each command, in the order of the commands
+     * @throws FerricStoreException if a command was refused: the first refusal, although the others
+     *     may have been carried out
+     */
     public List<Object> pipeline(List<List<Object>> commands) {
         return executor.pipeline(commands.stream().map(FerricStoreClient::copyArgs).toList());
     }
 
-    /** Executes a command pipeline without blocking for its response. */
+    /**
+     * Sends many commands in one go and goes on without waiting for the answers. The commands are
+     * independent of each other.
+     *
+     * <pre>{@code
+     * client.pipelineAsync(List.of(
+     *         List.of("SET", "stock:pen", "12"),
+     *         List.of("SET", "stock:ink", "3")))
+     *         .thenRun(() -> System.out.println("the stock is saved"));
+     * }</pre>
+     *
+     * @param commands the commands, each a name with its arguments
+     * @return a future with one undecoded answer for each command, in order; it fails when a
+     *     command was refused, although the others may have been carried out
+     */
     public CompletableFuture<List<Object>> pipelineAsync(List<List<Object>> commands) {
         return executor.pipelineAsync(commands.stream().map(FerricStoreClient::copyArgs).toList());
     }
@@ -247,62 +533,212 @@ public final class FerricStoreClient implements AutoCloseable {
         return AsyncFutures.map(future, Resp::map, FlowQueryException::translateThrowable);
     }
 
+    /**
+     * Single values under a key: caches, sessions, counters. Needs the FerricStore (Elixir) server;
+     * ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.kv().set("cart:42", Map.of("items", 3));
+     * }</pre>
+     *
+     * @return the key-value commands of this client
+     */
     public KeyValueStore kv() {
         return kv;
     }
 
+    /**
+     * Objects with named fields that you read and change one by one, such as a customer's profile.
+     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.hash().hset("customer:7", Map.of("name", "Ada", "city", "Rome"));
+     * }</pre>
+     *
+     * @return the hash commands of this client
+     */
     public HashStore hash() {
         return hash;
     }
 
+    /**
+     * Ordered lists that you add to and take from at both ends, such as the last ten pages a
+     * visitor saw. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.lists().rpush("visited:42", "/pens");
+     * }</pre>
+     *
+     * @return the list commands of this client
+     */
     public ListStore lists() {
         return lists;
     }
 
+    /**
+     * Collections without duplicates and without order, such as the tags of an article. Needs the
+     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.sets().sadd("tags:pen", "office", "blue");
+     * }</pre>
+     *
+     * @return the set commands of this client
+     */
     public SetStore sets() {
         return sets;
     }
 
+    /**
+     * Members kept in the order of a number, such as a high-score list. Needs the FerricStore
+     * (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.zset().zadd("highscore", List.of(new ZAddMember(4200, "ada")));
+     * }</pre>
+     *
+     * @return the sorted-set commands of this client
+     */
     public SortedSetStore zset() {
         return zset;
     }
 
+    /**
+     * Logs of events that several programs read at their own speed. Needs the FerricStore (Elixir)
+     * server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.stream().xadd("events:orders", "*", Map.of("order_id", "order-1001"));
+     * }</pre>
+     *
+     * @return the stream commands of this client
+     */
     public StreamStore stream() {
         return stream;
     }
 
+    /**
+     * One yes or no per number in very little memory, such as "was customer 1234 here today". Needs
+     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.bitmap().setbit("visited:2030-04-01", 1234, 1);
+     * }</pre>
+     *
+     * @return the bitmap commands of this client
+     */
     public BitmapStore bitmap() {
         return bitmap;
     }
 
+    /**
+     * Counts different things approximately in little memory, such as the visitors of a page. Needs
+     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.hyperloglog().pfadd("visitors:2030-04-01", "customer-7");
+     * }</pre>
+     *
+     * @return the HyperLogLog commands of this client
+     */
     public HyperLogLogStore hyperloglog() {
         return hyperloglog;
     }
 
+    /**
+     * Places on a map, and what is near a point. Needs the FerricStore (Elixir) server;
+     * ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.geo().geoadd("shops", List.of(new GeoMember(12.4964, 41.9028, "Rome")));
+     * }</pre>
+     *
+     * @return the geo commands of this client
+     */
     public GeoStore geo() {
         return geo;
     }
 
+    /**
+     * JSON documents that you read and change in parts. Needs the FerricStore (Elixir) server;
+     * ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.json().set("order:1001", "$", "{\"status\":\"paid\"}");
+     * }</pre>
+     *
+     * @return the JSON commands of this client
+     */
     public JsonStore json() {
         return json;
     }
 
+    /**
+     * Answers "have I seen this before?" in little memory, with now and then a wrong yes. Needs the
+     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * boolean first = client.bloom().add("seen:urls", "https://example.com/pens");
+     * }</pre>
+     *
+     * @return the Bloom filter commands of this client
+     */
     public BloomFilterStore bloom() {
         return bloom;
     }
 
+    /**
+     * Like a Bloom filter, but members can be removed again. Needs the FerricStore (Elixir) server;
+     * ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.cuckoo().add("coupons:used", "SPRING-10");
+     * }</pre>
+     *
+     * @return the cuckoo filter commands of this client
+     */
     public CuckooFilterStore cuckoo() {
         return cuckoo;
     }
 
+    /**
+     * Counts how often things happen in a fixed amount of memory; a count may be a little too high.
+     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * List<Object> times = client.cms().query("searches", "blue pen");
+     * }</pre>
+     *
+     * @return the Count-Min Sketch commands of this client
+     */
     public CountMinSketchStore cms() {
         return cms;
     }
 
+    /**
+     * Keeps the most frequent items of a long flow of data, such as today's top searches. Needs the
+     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * List<Object> top = client.topk().list("searches:today", false);
+     * }</pre>
+     *
+     * @return the Top-K commands of this client
+     */
     public TopKStore topk() {
         return topk;
     }
 
+    /**
+     * Percentiles of many measurements in little memory, such as "95 of 100 requests took less than
+     * …". Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * List<Object> p95 = client.tdigest().quantile("latency:checkout", 0.95);
+     * }</pre>
+     *
+     * @return the t-digest commands of this client
+     */
     public TDigestStore tdigest() {
         return tdigest;
     }
@@ -556,42 +992,175 @@ public final class FerricStoreClient implements AutoCloseable {
         return flowForks;
     }
 
+    /**
+     * Starts a transaction: key-value commands that take effect together. Needs the FerricStore
+     * (Elixir) server and a {@code ferric://} address; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * try (FerricStoreTransaction sale = client.transaction()) {
+     *     sale.command("DECR", "{pen}:stock").command("INCR", "{pen}:sold");
+     *     sale.execute();
+     * }
+     * }</pre>
+     *
+     * @return the transaction, on a connection of its own
+     * @throws IllegalStateException if this client uses HTTP
+     */
     public FerricStoreTransaction transaction() {
         return transaction(List.of());
     }
 
+    /**
+     * Starts a transaction that is only carried out when nobody else changes the given keys in the
+     * meantime.
+     *
+     * <p>Use it for "read, think, write": read the value after this call, add your commands, and
+     * execute. If the result is empty, someone was faster and nothing was done, so start again.
+     * Needs the FerricStore (Elixir) server and a {@code ferric://} address.
+     *
+     * <pre>{@code
+     * try (FerricStoreTransaction sale = client.transaction(List.of("{pen}:stock"))) {
+     *     if (client.kv().get("{pen}:stock") != null) {
+     *         sale.command("DECR", "{pen}:stock").command("INCR", "{pen}:sold");
+     *     }
+     *     boolean done = !sale.execute().isEmpty();
+     * }
+     * }</pre>
+     *
+     * @param watchKeys the keys to watch; all in the same hash slot, so give them a common part in
+     *     braces
+     * @return the transaction, on a connection of its own
+     * @throws IllegalStateException if this client uses HTTP
+     * @throws IllegalArgumentException if the keys are in different hash slots
+     */
     public FerricStoreTransaction transaction(List<String> watchKeys) {
         return new FerricStoreTransaction(sessionFactory(), codec, List.copyOf(watchKeys));
     }
 
+    /**
+     * Opens a session that listens to messages of other programs. Needs the FerricStore (Elixir)
+     * server and a {@code ferric://} address; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * try (FerricStorePubSub session = client.pubsubSession()) {
+     *     session.subscribe("prices:changed");
+     *     PubSubMessage changed = session.getMessage(Duration.ofSeconds(1));
+     * }
+     * }</pre>
+     *
+     * @return the session, on a connection of its own; close it when you stop listening
+     * @throws IllegalStateException if this client uses HTTP
+     */
     public FerricStorePubSub pubsubSession() {
         return new FerricStorePubSub(sessionFactory(), codec);
     }
 
+    /**
+     * Asks the server for a sign of life. Use it for the health check of your program.
+     *
+     * <pre>{@code
+     * try {
+     *     client.ping();
+     * } catch (FerricStoreException down) {
+     *     System.err.println("the server does not answer: " + down.getMessage());
+     * }
+     * }</pre>
+     *
+     * @return {@code PONG} as {@code byte[]}
+     * @throws FerricStoreException if the server does not answer
+     */
     public Object ping() {
         return command("PING");
     }
 
+    /**
+     * Asks the server for a sign of life and gets your own text back, so you can match answer and
+     * question.
+     *
+     * <pre>{@code
+     * byte[] same = (byte[]) client.ping("check-17");
+     * }</pre>
+     *
+     * @param message the text to get back
+     * @return the text as {@code byte[]}
+     * @throws FerricStoreException if the server does not answer
+     */
     public Object ping(Object message) {
         return command("PING", message);
     }
 
+    /**
+     * Sends a text to the server and gets it back, to test a connection by hand. Needs the
+     * FerricStore (Elixir) server; ferricstore2 knows {@link #ping(Object)}.
+     *
+     * <pre>{@code
+     * byte[] same = (byte[]) client.echo("hello");
+     * }</pre>
+     *
+     * @param message the text to get back
+     * @return the text as {@code byte[]}
+     */
     public Object echo(Object message) {
         return command("ECHO", message);
     }
 
+    /**
+     * Counts all keys of the server. Needs the FerricStore (Elixir) server; ferricstore2 has only
+     * Flows.
+     *
+     * <pre>{@code
+     * System.out.println(client.dbsize() + " keys");
+     * }</pre>
+     *
+     * @return the number of keys
+     */
     public long dbsize() {
         return Resp.number(command("DBSIZE"));
     }
 
+    /**
+     * <strong>Removes every key of the server.</strong> There is no way back; use it between tests
+     * only. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.flushdb();
+     * }</pre>
+     *
+     * @param options leave them out; {@code ASYNC} and {@code SYNC} are accepted and do the same
+     * @return {@code true} when everything is removed
+     */
     public boolean flushdb(Object... options) {
         return CommandArgs.ok(command(prefix("FLUSHDB", options)));
     }
 
+    /**
+     * <strong>Removes every key of the server</strong>, exactly like {@link #flushdb(Object...)}.
+     * It exists for programs that expect both names.
+     *
+     * <pre>{@code
+     * client.flushall();
+     * }</pre>
+     *
+     * @param options leave them out; {@code ASYNC} and {@code SYNC} are accepted and do the same
+     * @return {@code true} when everything is removed
+     */
     public boolean flushall(Object... options) {
         return CommandArgs.ok(command(prefix("FLUSHALL", options)));
     }
 
+    /**
+     * Describes the commands the server knows. Use it to see whether a server is new enough for a
+     * command. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * List<?> known = (List<?>) client.commandInfo("CAS");
+     * boolean hasCas = known.get(0) != null;
+     * }</pre>
+     *
+     * @param names the commands to describe; none given means all of them
+     * @return a list with one description for each command, {@code null} for a command the server
+     *     does not know
+     */
     public Object commandInfo(String... names) {
         List<Object> command = args("COMMAND");
         if (names.length > 0) {
@@ -601,35 +1170,115 @@ public final class FerricStoreClient implements AutoCloseable {
         return command(command);
     }
 
+    /**
+     * Looks at the commands that took the server unusually long. Needs the FerricStore (Elixir)
+     * server.
+     *
+     * <pre>{@code
+     * List<?> slowest = (List<?>) client.slowlog("GET", 10);
+     * }</pre>
+     *
+     * @param subcommand {@code GET} for the entries, {@code LEN} for their number, {@code RESET} to
+     *     empty the log
+     * @param arguments for {@code GET}, how many entries
+     * @return for {@code GET} a list of entries: number, time in microseconds since 1970, duration
+     *     in microseconds, and the command
+     */
     public Object slowlog(String subcommand, Object... arguments) {
         List<Object> command = args("SLOWLOG", subcommand);
         command.addAll(List.of(arguments));
         return command(command);
     }
 
+    /**
+     * Tells how much memory a key needs, to find the ones that are too large. Needs the FerricStore
+     * (Elixir) server.
+     *
+     * <pre>{@code
+     * Long bytes = (Long) client.memory("USAGE", "cart:42");
+     * }</pre>
+     *
+     * @param subcommand {@code USAGE}
+     * @param arguments the key
+     * @return the estimated number of bytes as a {@code Long}
+     */
     public Object memory(String subcommand, Object... arguments) {
         List<Object> command = args("MEMORY", subcommand);
         command.addAll(List.of(arguments));
         return command(command);
     }
 
+    /**
+     * Reads or changes settings of the running server. Needs the FerricStore (Elixir) server and a
+     * user who may do this.
+     *
+     * <pre>{@code
+     * List<?> namesAndValues = (List<?>) client.config("GET", "slowlog*");
+     * }</pre>
+     *
+     * @param subcommand {@code GET}, {@code SET}, {@code RESETSTAT} or {@code REWRITE}
+     * @param arguments for {@code GET} a pattern of names; for {@code SET} a name and its new value
+     * @return for {@code GET} a flat list of names and values, each a {@code byte[]}; otherwise
+     *     {@code OK}
+     */
     public Object config(String subcommand, Object... arguments) {
         List<Object> command = args("CONFIG", subcommand);
         command.addAll(List.of(arguments));
         return command(command);
     }
 
+    /**
+     * Sends a message to everyone who listens on a channel at this moment. It is not stored. Needs
+     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.publish("prices:changed", "pen");
+     * }</pre>
+     *
+     * @param channel the channel, any name you like
+     * @param message the content; encoded by the client's codec
+     * @return how many listeners got it; 0 means that nobody did
+     * @throws IllegalArgumentException if the channel is blank
+     * @see #pubsubSession()
+     */
     public long publish(String channel, Object message) {
         FlowValidation.requireText(channel, "channel");
         return Resp.number(command("PUBLISH", channel, codec.encode(message)));
     }
 
-    /** Publishes to a shard channel (SPUBLISH), a namespace apart from {@link #publish}'s. */
+    /**
+     * Sends a message on a shard channel. Only listeners of {@link
+     * FerricStorePubSub#ssubscribe(String...)} get it, not those of {@link
+     * FerricStorePubSub#subscribe(String...)}. Needs the FerricStore (Elixir) server; ferricstore2
+     * has only Flows.
+     *
+     * <pre>{@code
+     * client.spublish("cache:prices", "pen");
+     * }</pre>
+     *
+     * @param channel the shard channel
+     * @param message the content; encoded by the client's codec
+     * @return how many listeners got it
+     * @throws IllegalArgumentException if the channel is blank
+     */
     public long spublish(String channel, Object message) {
         FlowValidation.requireText(channel, "channel");
         return Resp.number(command("SPUBLISH", channel, codec.encode(message)));
     }
 
+    /**
+     * Tells who listens to which channel, for example to skip work that nobody would hear about.
+     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * List<?> channelAndListeners = (List<?>) client.pubsub("NUMSUB", "prices:changed");
+     * }</pre>
+     *
+     * @param subcommand {@code CHANNELS} for the names in use, {@code NUMSUB} for listeners per
+     *     channel, {@code NUMPAT} for the number of patterns
+     * @param arguments a pattern for {@code CHANNELS}, channels for {@code NUMSUB}
+     * @return a list, or a number for {@code NUMPAT}
+     */
     public Object pubsub(String subcommand, Object... arguments) {
         List<Object> command = args("PUBSUB", subcommand);
         command.addAll(List.of(arguments));
@@ -1708,6 +2357,28 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.parseKv(command(cmd));
     }
 
+    /**
+     * Changes a value only if it is still the one you read ("compare and swap"), so two programs
+     * cannot overwrite each other's change. Needs the FerricStore (Elixir) server; ferricstore2 has
+     * only Flows.
+     *
+     * <p>Only one of many callers may close the order:
+     *
+     * <pre>{@code
+     * boolean mine = client.cas("order:1001:status", "open", "closing", null);
+     * if (mine) {
+     *     System.out.println("this program closes the order");
+     * }
+     * }</pre>
+     *
+     * @param key the key
+     * @param expected the value you think is stored; compared after the codec has made it bytes, so
+     *     an object must become the same bytes each time
+     * @param value the new value
+     * @param exSeconds remove the key after this many seconds; {@code null} keeps it
+     * @return {@code true} if the value was changed; {@code false} if another value is stored or
+     *     the key does not exist
+     */
     public boolean cas(String key, Object expected, Object value, Long exSeconds) {
         List<Object> cmd = args("CAS", key, codec.encode(expected), codec.encode(value));
         append(cmd, "EX", exSeconds);
@@ -1715,18 +2386,95 @@ public final class FerricStoreClient implements AutoCloseable {
         return Boolean.TRUE.equals(response) || "1".equals(Resp.string(response));
     }
 
+    /**
+     * Takes a lock that all programs can see, so that only one does a piece of work at a time.
+     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <p>The lock ends by itself after {@code ttlMs}, so a crashed program does not block the
+     * others for ever. For the same reason, work that takes longer must {@link #extendLock(String,
+     * String, long)}. For work that must be finished by someone after a crash, a Flow is the better
+     * tool.
+     *
+     * <pre>{@code
+     * String me = "importer-" + UUID.randomUUID();
+     * try {
+     *     client.lock("import:prices", me, 60_000);
+     *     try {
+     *         importPrices(List.of());
+     *     } finally {
+     *         client.unlock("import:prices", me);
+     *     }
+     * } catch (LockHeldException someoneElse) {
+     *     System.out.println("the import runs already");
+     * }
+     * }</pre>
+     *
+     * @param key the name of the lock
+     * @param owner who takes it; different for every program and run, because the same owner may
+     *     take it again
+     * @param ttlMs how long the lock holds, in milliseconds
+     * @return {@code true} when you have it; also when this owner had it already, which starts the
+     *     time anew
+     * @throws LockHeldException if another owner has it
+     */
     public boolean lock(String key, String owner, long ttlMs) {
         return CommandArgs.ok(command("LOCK", key, owner, ttlMs));
     }
 
+    /**
+     * Gives a lock back before its time is up. Needs the FerricStore (Elixir) server; ferricstore2
+     * has only Flows.
+     *
+     * <pre>{@code
+     * client.unlock("import:prices", "server-3");
+     * }</pre>
+     *
+     * @param key the name of the lock
+     * @param owner the same owner as in {@link #lock(String, String, long)}
+     * @return 1; also when the lock was gone already
+     * @throws LockNotOwnedException if another owner has it now
+     */
     public long unlock(String key, String owner) {
         return Resp.number(command("UNLOCK", key, owner));
     }
 
+    /**
+     * Holds a lock for longer. Call it from time to time while long work runs. Needs the
+     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <pre>{@code
+     * client.extendLock("import:prices", "server-3", 60_000);
+     * }</pre>
+     *
+     * @param key the name of the lock
+     * @param owner the same owner as in {@link #lock(String, String, long)}
+     * @param ttlMs how long to hold it from now, in milliseconds
+     * @return 1
+     * @throws LockNotOwnedException if you do not have the lock any more; stop the work it protects
+     */
     public long extendLock(String key, String owner, long ttlMs) {
         return Resp.number(command("EXTEND", key, owner, ttlMs));
     }
 
+    /**
+     * Counts a request and says whether it is still within the limit, for example five sign-ups per
+     * minute for one address. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <p>A refused request is not counted. To let only so many Flows run at once, use {@link
+     * #flowGovernance()} instead.
+     *
+     * <pre>{@code
+     * if (!client.ratelimitAdd("signup:203.0.113.7", 60_000, 5, 1).allowed()) {
+     *     System.out.println("too many tries, please wait");
+     * }
+     * }</pre>
+     *
+     * @param key what the limit is for, such as one customer or one address
+     * @param windowMs the length of the window in milliseconds
+     * @param max how much is allowed in one window
+     * @param count how much this request uses; usually 1
+     * @return whether the request may go on, and when to try again
+     */
     public RateLimitResult ratelimitAdd(String key, long windowMs, long max, long count) {
         List<Object> response = Resp.list(command("RATELIMIT.ADD", key, windowMs, max, count));
         String status = response.isEmpty() ? "" : Resp.string(response.get(0));
@@ -1742,10 +2490,53 @@ public final class FerricStoreClient implements AutoCloseable {
                 Map.of("response", response));
     }
 
+    /**
+     * Tells how the server keeps one key: its type, size, remaining time, and whether it is in
+     * memory. Use it to find out why a key is slow or large. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * Object size = client.keyInfo("cart:42").get("value_size");
+     * }</pre>
+     *
+     * @param key the key
+     * @return {@code type}, {@code value_size}, {@code ttl_ms}, {@code hot_cache_status} and {@code
+     *     last_write_shard}, each as {@code byte[]}; the type is {@code none} when there is no such
+     *     key
+     */
     public Map<String, Object> keyInfo(String key) {
         return Resp.parseKv(command("FERRICSTORE.KEY_INFO", key));
     }
 
+    /**
+     * Reads a cached value, or tells exactly one caller to compute it while the others wait for the
+     * result.
+     *
+     * <p>It protects a slow source: when a popular entry expires, one program does the work and not
+     * all of them at once. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     *
+     * <p>When {@link FetchOrComputeResult#shouldCompute()} is {@code true} it is your task: finish
+     * with {@link #fetchOrComputeResult(String, Object, Object, long)}, or with {@link
+     * #fetchOrComputeError(String, Object, String)} so that the others need not wait in vain. Not
+     * possible over HTTP.
+     *
+     * <pre>{@code
+     * FetchOrComputeResult report = client.fetchOrCompute("report:april", 30_000, null);
+     * Object value = report.value();
+     * if (report.shouldCompute()) {
+     *     value = Map.of("orders", 42);
+     *     client.fetchOrComputeResult("report:april", report.ownershipToken(), value, 3_600_000);
+     * }
+     * }</pre>
+     *
+     * @param key the key of the cached value
+     * @param ttlMs how long the caller who computes may take, in milliseconds
+     * @param hint a note for the one who computes, such as which query to run; {@code null} for
+     *     none
+     * @return the stored value, or the task to compute it. While another caller computes, this call
+     *     waits for that result, at most until that caller's time is up
+     * @throws IllegalArgumentException if the time is not positive
+     * @throws FerricStoreException if the caller who computed the value reported an error
+     */
     public FetchOrComputeResult fetchOrCompute(String key, long ttlMs, String hint) {
         if (ttlMs <= 0) {
             throw new IllegalArgumentException("FETCH_OR_COMPUTE ttlMs must be positive");
@@ -1774,6 +2565,27 @@ public final class FerricStoreClient implements AutoCloseable {
         return new FetchOrComputeResult(status, null, computeHint, token, false, true);
     }
 
+    /**
+     * Stores the value you computed after {@link #fetchOrCompute(String, long, String)} and hands
+     * it to everyone who waits for it.
+     *
+     * <pre>{@code
+     * FetchOrComputeResult report = client.fetchOrCompute("report:april", 30_000, null);
+     * if (report.shouldCompute()) {
+     *     client.fetchOrComputeResult(
+     *             "report:april", report.ownershipToken(), Map.of("orders", 42), 3_600_000);
+     * }
+     * }</pre>
+     *
+     * @param key the same key
+     * @param ownershipToken the token from {@link FetchOrComputeResult#ownershipToken()}
+     * @param value the value; encoded by the client's codec
+     * @param ttlMs how long the value stays in the cache, in milliseconds
+     * @return {@code true} when it is stored
+     * @throws IllegalArgumentException if the time is not positive
+     * @throws LockNotOwnedException if you took too long and the task is no longer yours; the value
+     *     is not stored
+     */
     public boolean fetchOrComputeResult(
             String key, Object ownershipToken, Object value, long ttlMs) {
         if (ttlMs <= 0) {
@@ -1788,76 +2600,296 @@ public final class FerricStoreClient implements AutoCloseable {
                         ttlMs));
     }
 
+    /**
+     * Says that computing the value failed, so those who wait get an error at once and the next
+     * caller may try.
+     *
+     * <pre>{@code
+     * FetchOrComputeResult report = client.fetchOrCompute("report:april", 30_000, null);
+     * if (report.shouldCompute()) {
+     *     client.fetchOrComputeError("report:april", report.ownershipToken(), "the database is down");
+     * }
+     * }</pre>
+     *
+     * @param key the same key
+     * @param ownershipToken the token from {@link FetchOrComputeResult#ownershipToken()}
+     * @param message why it failed; the waiting callers see it
+     * @return {@code true} when the server took note
+     */
     public boolean fetchOrComputeError(String key, Object ownershipToken, String message) {
         return CommandArgs.ok(
                 command("FETCH_OR_COMPUTE_ERROR", key, ownershipToken(ownershipToken), message));
     }
 
+    /**
+     * Shows for every shard of the server whether it is healthy, its role, and its keys and memory.
+     * For an operator to read. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * byte[] text = (byte[]) client.clusterHealth().get("value");
+     * System.out.println(new String(text, StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @return a map with one entry, {@code value}: a text with one block per shard, as {@code
+     *     byte[]}
+     */
     public Map<String, Object> clusterHealth() {
         return Resp.parseKv(command("CLUSTER.HEALTH"));
     }
 
+    /**
+     * Shows keys and memory for every shard, and the totals. For an operator to read. Needs the
+     * FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * byte[] text = (byte[]) client.clusterStats().get("value");
+     * System.out.println(new String(text, StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @return a map with one entry, {@code value}: a text, as {@code byte[]}
+     */
     public Map<String, Object> clusterStats() {
         return Resp.parseKv(command("CLUSTER.STATS"));
     }
 
+    /**
+     * Tells in which hash slot a key lives. Keys that you change in one transaction must share a
+     * slot. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * boolean together = client.clusterKeyslot("{pen}:stock") == client.clusterKeyslot("{pen}:sold");
+     * }</pre>
+     *
+     * @param key the key; when it has a part in braces, only that part counts
+     * @return the slot, from 0
+     */
     public long clusterKeyslot(String key) {
         return Resp.number(command("CLUSTER.KEYSLOT", key));
     }
 
+    /**
+     * Tells which shard has which hash slots. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * List<?> ranges = (List<?>) client.clusterSlots();
+     * }</pre>
+     *
+     * @return a list of ranges, each with the first slot, the last slot and the shard
+     */
     public Object clusterSlots() {
         return command("CLUSTER.SLOTS");
     }
 
+    /**
+     * Shows the members of the cluster, and which one leads each shard. For an operator to read.
+     * Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * byte[] text = (byte[]) client.clusterStatus().get("value");
+     * System.out.println(new String(text, StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @return a map with one entry, {@code value}: a text, as {@code byte[]}
+     */
     public Map<String, Object> clusterStatus() {
         return Resp.parseKv(command("CLUSTER.STATUS"));
     }
 
+    /**
+     * Tells what this server does in its cluster. Both servers know this command.
+     *
+     * <pre>{@code
+     * String role = new String((byte[]) client.clusterRole(), StandardCharsets.UTF_8);
+     * }</pre>
+     *
+     * @return as {@code byte[]}: {@code voter} for a member that takes part in decisions, also a
+     *     server on its own; {@code replica} or another name for a member that only copies
+     */
     public Object clusterRole() {
         return command("CLUSTER.ROLE");
     }
 
+    /**
+     * Adds a node to the cluster. A task for an operator. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * client.clusterJoin("ferricstore@node-3", false);
+     * }</pre>
+     *
+     * @param node the name of the new node; the server must know it already
+     * @param replace {@code true} to take the place of an older member with this name whose data is
+     *     lost
+     * @return {@code true} when it is a member
+     * @throws FerricStoreException if the node is not known or cannot join
+     */
     public boolean clusterJoin(String node, boolean replace) {
         return CommandArgs.ok(
                 replace ? command("CLUSTER.JOIN", node, "REPLACE") : command("CLUSTER.JOIN", node));
     }
 
+    /**
+     * Takes the server you are connected to out of its cluster in an orderly way. A task for an
+     * operator. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * client.clusterLeave();
+     * }</pre>
+     *
+     * @return {@code true} when it has left
+     * @throws FerricStoreException if it cannot leave
+     */
     public boolean clusterLeave() {
         return CommandArgs.ok(command("CLUSTER.LEAVE"));
     }
 
+    /**
+     * Makes another node the leader of one shard, for example before you take a machine down. Needs
+     * the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * client.clusterFailover(0, "ferricstore@node-2");
+     * }</pre>
+     *
+     * @param shardIndex the shard, from 0
+     * @param targetNode the node that shall lead it
+     * @return {@code true} when the change is made
+     * @throws FerricStoreException if the shard or the node does not exist
+     */
     public boolean clusterFailover(long shardIndex, String targetNode) {
         return CommandArgs.ok(command("CLUSTER.FAILOVER", shardIndex, targetNode));
     }
 
+    /**
+     * Makes a member that only copies one that takes part in decisions. A task for an operator.
+     * Both servers know this command.
+     *
+     * <pre>{@code
+     * client.clusterPromote("ferricstore@node-3");
+     * }</pre>
+     *
+     * @param node the name of the member
+     * @return {@code true} when the cluster has accepted it
+     * @throws FerricStoreException if the node is unknown, or if this server is on its own
+     */
     public boolean clusterPromote(String node) {
         return CommandArgs.ok(command("CLUSTER.PROMOTE", node));
     }
 
+    /**
+     * Makes a member only copy, without a say in decisions. A task for an operator. Both servers
+     * know this command.
+     *
+     * <pre>{@code
+     * client.clusterDemote("ferricstore@node-3");
+     * }</pre>
+     *
+     * @param node the name of the member
+     * @return {@code true} when the cluster has accepted it
+     * @throws FerricStoreException if the node is unknown, or if too few members would be left to
+     *     decide
+     */
     public boolean clusterDemote(String node) {
         return CommandArgs.ok(command("CLUSTER.DEMOTE", node));
     }
 
+    /**
+     * Reads or sets how writes with a certain key prefix are grouped. A longer window means more
+     * writes per second and a longer wait for each. Needs the FerricStore (Elixir) server.
+     *
+     * <p>Sessions shall be stored quickly, statistics may wait a little:
+     *
+     * <pre>{@code
+     * client.ferricstoreConfig("SET", "session", "window_ms", 1);
+     * client.ferricstoreConfig("SET", "statistics", "window_ms", 5);
+     * }</pre>
+     *
+     * @param args {@code GET} with an optional prefix, {@code SET} with prefix, {@code window_ms}
+     *     and the milliseconds, or {@code RESET} with a prefix
+     * @return the settings for {@code GET}, otherwise {@code OK}
+     */
     public Object ferricstoreConfig(Object... args) {
         return command(prefix("FERRICSTORE.CONFIG", args));
     }
 
+    /**
+     * Reads the server's metrics in the text form of Prometheus. Needs the FerricStore (Elixir)
+     * server.
+     *
+     * <pre>{@code
+     * byte[] text = (byte[]) client.ferricstoreMetrics().get("value");
+     * System.out.println(new String(text, StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @param args leave them out
+     * @return a map with one entry, {@code value}: the metrics text, as {@code byte[]}
+     */
     public Map<String, Object> ferricstoreMetrics(Object... args) {
         return Resp.parseKv(command(prefix("FERRICSTORE.METRICS", args)));
     }
 
+    /**
+     * Tells how many reads were answered from memory and how many had to go to disk, in total and
+     * for each key prefix. Use it to see whether the server has enough memory. Needs the
+     * FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * Object fromMemory = client.ferricstoreHotness("TOP", 5).get("hot_read_pct");
+     * }</pre>
+     *
+     * @param args {@code TOP} and a number for how many prefixes to look at; 10 unless given
+     * @return {@code hot_reads}, {@code cold_reads}, {@code hot_read_pct}, {@code
+     *     cold_reads_per_second} and {@code top_n}. Each prefix has a row of its own with {@code
+     *     prefix}, {@code hot}, {@code cold} and {@code cold_pct}; a map can hold only the last
+     *     row, so use {@link #command(Object...)} with {@code FERRICSTORE.HOTNESS} to see them all
+     */
     public Map<String, Object> ferricstoreHotness(Object... args) {
         return Resp.parseKv(command(prefix("FERRICSTORE.HOTNESS", args)));
     }
 
+    /**
+     * Removes the files of large values that no key uses any more. The server does this by itself;
+     * call it to free disk space now. Needs the FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * List<?> freed = (List<?>) client.ferricstoreBlobgc();
+     * }</pre>
+     *
+     * @param args leave them out
+     * @return a flat list of names and numbers about what was removed
+     */
     public Object ferricstoreBlobgc(Object... args) {
         return command(prefix("FERRICSTORE.BLOBGC", args));
     }
 
+    /**
+     * Checks the server's stored data for damage. Needs the FerricStore (Elixir) server. It reads a
+     * lot, so run it when there is little to do.
+     *
+     * <pre>{@code
+     * Map<?, ?> report = (Map<?, ?>) client.ferricstoreDoctor("CHECK");
+     * }</pre>
+     *
+     * @param args {@code CHECK} to check now and wait for the answer, or {@code START}, {@code
+     *     CHECK} to do it in the background
+     * @return for {@code CHECK} a map with {@code status}, the single {@code checks}, and {@code
+     *     duration_ms}
+     */
     public Object ferricstoreDoctor(Object... args) {
         return command(prefix("FERRICSTORE.DOCTOR", args));
     }
 
+    /**
+     * Reads facts about the running server: version, uptime, memory, number of clients. Needs the
+     * FerricStore (Elixir) server.
+     *
+     * <pre>{@code
+     * System.out.println(client.serverInfo("server"));
+     * }</pre>
+     *
+     * @param section one part, such as {@code server}, {@code clients}, {@code memory} or {@code
+     *     stats}; {@code null} for all
+     * @return lines of {@code name:value}
+     */
     public String serverInfo(String section) {
         return Resp.string(section == null ? command("INFO") : command("INFO", section));
     }
@@ -1870,6 +2902,13 @@ public final class FerricStoreClient implements AutoCloseable {
                 "connection-affine sessions require the native TCP/TLS transport");
     }
 
+    /**
+     * Closes the connection. Commands that still wait for an answer fail. Closing twice does
+     * nothing.
+     *
+     * <p>Stop your workers and push subscriptions first, so they can hand back what they hold. A
+     * client made with {@code fromExecutor} leaves the executor open.
+     */
     @Override
     public void close() {
         if (closeable == null) {

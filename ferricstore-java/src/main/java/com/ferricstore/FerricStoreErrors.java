@@ -2,7 +2,30 @@ package com.ferricstore;
 
 import java.util.Locale;
 
-/** Gives a refusal the server answered the exception type of what it refused. */
+/**
+ * Chooses the exception for what a server refused; the SDK uses it itself and it has nothing for
+ * you to call.
+ *
+ * <p>What you catch is one of these, all of them a {@link FerricStoreException}:
+ *
+ * <ul>
+ *   <li>{@link StaleLeaseException}: your claim on a Flow is gone, stop working on it
+ *   <li>{@link FlowNotFoundException}, {@link FlowAlreadyExistsException}, {@link
+ *       FlowWrongStateException}: the Flow is not what you expected
+ *   <li>{@link OverloadedException}: the server is busy, wait and try again
+ *   <li>{@link LockHeldException}, {@link LockNotOwnedException}: someone else has the lock
+ *   <li>{@link InvalidCommandException}: the command is wrong, sending it again does not help
+ *   <li>{@link FlowQueryException}: a query has a mistake, with its place
+ * </ul>
+ *
+ * <pre>{@code
+ * try {
+ *     client.lock("import:prices", "server-3", 60_000);
+ * } catch (LockHeldException someoneElse) {
+ *     System.out.println("another server imports the prices");
+ * }
+ * }</pre>
+ */
 public final class FerricStoreErrors {
     private FerricStoreErrors() {}
 

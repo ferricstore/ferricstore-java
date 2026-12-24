@@ -1,14 +1,40 @@
 package com.ferricstore;
 
-/** The server refused a command because it is too busy; {@link #getCause()} is its answer. */
+/**
+ * The server is too busy for this command right now and did not carry it out. Wait a moment and
+ * send it again.
+ *
+ * <p>Workers of this SDK wait and try again by themselves. In your own code wait at least {@link
+ * #retryAfterMs()}, and longer after each new refusal. {@link #getCause()} is the server's own
+ * answer.
+ *
+ * <pre>{@code
+ * try {
+ *     client.create(CreateOptions.builder("order-1001", "ship-order").build());
+ * } catch (OverloadedException busy) {
+ *     long wait = busy.retryAfterMs() == null ? 1_000 : busy.retryAfterMs();
+ *     System.out.println("try again in " + wait + " ms");
+ * }
+ * }</pre>
+ */
 public class OverloadedException extends FerricStoreException implements RequestDeliveryFailure {
     private static final long serialVersionUID = 1L;
 
+    /**
+     * Makes the exception; the SDK does this when the server says it is busy.
+     *
+     * @param message what the server said
+     * @param cause the server's answer
+     */
     public OverloadedException(String message, Throwable cause) {
         super(message, cause);
     }
 
-    /** How long the server asks to wait before trying again; {@code null} when it did not say. */
+    /**
+     * How long the server asks you to wait before the next try.
+     *
+     * @return milliseconds, or {@code null} when the server did not say
+     */
     public Long retryAfterMs() {
         if (getCause() instanceof NativeServerException answer) {
             return answer.retryAfterMs();

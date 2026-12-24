@@ -68,6 +68,10 @@ public record ZAddOptions(
         private boolean ch;
         private boolean incr;
 
+        /** Starts with nothing set. */
+        @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+        public Builder() {}
+
         /**
          * Only adds new values and never changes a score.
          *

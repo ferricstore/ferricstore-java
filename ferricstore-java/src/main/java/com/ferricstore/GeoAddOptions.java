@@ -53,6 +53,10 @@ public record GeoAddOptions(boolean nx, boolean xx, boolean ch) {
         private boolean xx;
         private boolean ch;
 
+        /** Starts with nothing set. */
+        @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+        public Builder() {}
+
         /**
          * Only adds new places and never moves one.
          *
