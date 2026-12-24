@@ -480,22 +480,37 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Executes an FQL1 query via {@code FLOW.QUERY} and returns its versioned result envelope.
+     * Finds Flows by what they are: their type, state, times and attributes. The language is called
+     * FQL1; it looks like SQL but starts with {@code FROM} and has its own rules.
      *
-     * <p>Collection queries ({@code RETURN RECORDS}) and counts ({@code RETURN COUNT}) on {@code
-     * FROM runs} require exactly one {@code partition_key = @param} equality predicate. Point reads
-     * ({@code RETURN RECORD}) and {@code FROM events} queries require {@code run_id = @id}. Queries
-     * may also be prefixed with {@code EXPLAIN} or {@code EXPLAIN ANALYZE} (without {@code
-     * CURSOR}).
+     * <p>A query needs exactly one {@code partition_key =}, or a {@code run_id =}. A page also
+     * needs {@code ORDER BY} with a direction and a {@code LIMIT} of 1 to 100. Give what comes from
+     * a user as a parameter, so it can never change the query.
      *
-     * @param query non-blank FQL1 query string (at most 16,384 UTF-8 bytes)
-     * @param params bind parameter map without {@code @} prefixes; {@code null} is treated as an
-     *     empty map
-     * @return versioned result envelope (typically {@code ferric.flow.query.result/v1})
-     * @throws IllegalArgumentException if {@code query} is blank or exceeds 16 KiB, or if {@code
-     *     params} contains a blank key or {@code null} value
-     * @throws FlowQueryException if the server rejects the query with a structured FQL1 or query
-     *     engine diagnostic
+     * <p>The latest failed orders of a customer:
+     *
+     * <pre>{@code
+     * Map<String, Object> page = client.flowQuery(
+     *         "FROM runs WHERE partition_key = @customer AND type = 'ship-order' AND state = 'failed' "
+     *                 + "ORDER BY updated_at_ms DESC LIMIT 25 RETURN RECORDS (run_id, attempts)",
+     *         Map.of("customer", "customer-7"));
+     * for (Object record : (List<?>) page.get("records")) {
+     *     Map<?, ?> order = (Map<?, ?>) record;
+     *     System.out.println(new String((byte[]) order.get("id"), StandardCharsets.UTF_8)
+     *             + " after " + order.get("attempts") + " tries");
+     * }
+     * }</pre>
+     *
+     * @param query the query, up to 16,384 bytes
+     * @param params the values of the {@code @names} in the query, without the {@code @}; {@code
+     *     null} for none
+     * @return the answer: {@code records} and {@code page} (with {@code has_more} and a {@code
+     *     cursor}) for a page, {@code result} for a count. Text in the answer is undecoded {@code
+     *     byte[]}.
+     * @throws FlowQueryException if the query is wrong; it says what is wrong, where, and what to
+     *     write instead
+     * @throws IllegalArgumentException if the query is blank or too long, or a parameter has no
+     *     name or no value
      */
     public Map<String, Object> flowQuery(String query, Map<String, ?> params) {
         validateFlowQuery(query);
@@ -508,17 +523,26 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Executes an FQL1 query via {@code FLOW.QUERY} without blocking for its response.
+     * Runs a query without waiting for the answer. See {@link #flowQuery(String, Map)} for the
+     * language.
      *
-     * <p>Validation errors are thrown synchronously; server-side query diagnostics complete the
-     * returned future exceptionally with {@link FlowQueryException}.
+     * <p>How many orders are open?
      *
-     * @param query non-blank FQL1 query string (at most 16,384 UTF-8 bytes)
-     * @param params bind parameter map without {@code @} prefixes; {@code null} is treated as an
-     *     empty map
-     * @return future resolving to the versioned query result envelope
-     * @throws IllegalArgumentException if {@code query} is blank or exceeds 16 KiB, or if {@code
-     *     params} contains a blank key or {@code null} value
+     * <pre>{@code
+     * client.flowQueryAsync(
+     *                 "FROM runs WHERE partition_key = @customer AND state IN ('paid', 'packed') RETURN COUNT",
+     *                 Map.of("customer", "customer-7"))
+     *         .thenAccept(answer ->
+     *                 System.out.println(((Map<?, ?>) answer.get("result")).get("value") + " open"));
+     * }</pre>
+     *
+     * @param query the query, up to 16,384 bytes
+     * @param params the values of the {@code @names} in the query, without the {@code @}; {@code
+     *     null} for none
+     * @return a future with the answer. It fails with a {@link FlowQueryException} when the server
+     *     refuses the query
+     * @throws IllegalArgumentException if the query is blank or too long, or a parameter has no
+     *     name or no value
      */
     public CompletableFuture<Map<String, Object>> flowQueryAsync(
             String query, Map<String, ?> params) {
@@ -743,44 +767,203 @@ public final class FerricStoreClient implements AutoCloseable {
         return tdigest;
     }
 
+    /**
+     * Special ways to move Flows through their steps. Most programs use {@link
+     * #advance(ClaimedFlow, String)} or a {@link Workflow} instead.
+     *
+     * @return the commands; they share this client's connection
+     */
     public FlowSteps flowSteps() {
         return flowSteps;
     }
 
-    /** Atomically advances a claimed workflow and returns its refreshed lease and fence. */
+    /**
+     * Moves a Flow you hold to its next state and keeps it, so you can do the next step at once.
+     * {@link #transition(TransitionOptions)} is for a step that somebody else may do.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     ClaimedItem packed = client.advance(order, "packed");
+     *     ClaimedItem labelled = client.advance(packed, "labelled");
+     *     client.complete(CompleteOptions.builder(
+     *                     labelled.id(), labelled.leaseToken(), labelled.fencingToken())
+     *             .partitionKey(labelled.partitionKey())
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param toState the next state
+     * @return the Flow <strong>with new tokens</strong> and a new lease of 30 seconds. The old
+     *     tokens are worth nothing any more
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public ClaimedItem advance(ClaimedFlow job, String toState) {
         return durableSteps.advance(DurableSteps.compact(job), toState);
     }
 
-    /** Atomically advances a claimed workflow using explicit lease timing controls. */
+    /**
+     * Moves a Flow you hold to its next state and keeps it for as long as you say.
+     *
+     * <pre>{@code
+     * for (FlowRecord video : client.claimDue(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").partitionKey("ANY").build())) {
+     *     ClaimedItem encoding = client.advance(
+     *             video, "encoding", DurableStepOptions.builder().leaseMs(600_000).build());
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param toState the next state
+     * @param options how long to hold the Flow
+     * @return the Flow <strong>with new tokens</strong> and a new lease
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public ClaimedItem advance(ClaimedFlow job, String toState, DurableStepOptions options) {
         return durableSteps.advance(DurableSteps.compact(job), toState, options);
     }
 
-    /** Atomically advances a claimed workflow without blocking for its response. */
+    /**
+     * Moves a Flow you hold to its next state and keeps it, without waiting for the server.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.advanceAsync(order, "packed")
+     *             .thenAccept(packed -> System.out.println("now in " + packed.runState()));
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param toState the next state
+     * @return a future with the Flow and its new tokens. It fails with the exceptions that {@link
+     *     #advance(ClaimedFlow, String)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public CompletableFuture<ClaimedItem> advanceAsync(ClaimedFlow job, String toState) {
         return durableSteps.advanceAsync(DurableSteps.compact(job), toState);
     }
 
-    /** Asynchronously advances a claim using explicit lease timing controls. */
+    /**
+     * Moves a Flow you hold to its next state and keeps it for as long as you say, without waiting
+     * for the server.
+     *
+     * <pre>{@code
+     * DurableStepOptions tenMinutes = DurableStepOptions.builder().leaseMs(600_000).build();
+     * for (FlowRecord video : client.claimDue(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").partitionKey("ANY").build())) {
+     *     client.advanceAsync(video, "encoding", tenMinutes);
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param toState the next state
+     * @param options how long to hold the Flow
+     * @return a future with the Flow and its new tokens. It fails with the exceptions that {@link
+     *     #advance(ClaimedFlow, String)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public CompletableFuture<ClaimedItem> advanceAsync(
             ClaimedFlow job, String toState, DurableStepOptions options) {
         return durableSteps.advanceAsync(DurableSteps.compact(job), toState, options);
     }
 
     /**
-     * Executes and journals a named closure, advances the workflow, and returns its stored result.
+     * Does a piece of work and stores its result with the Flow, so it is not done again when the
+     * worker crashes later. The Flow moves to its next state in the same moment.
      *
-     * <p>The name must remain stable across retries. External operations must also use a stable
-     * provider idempotency key because a worker can stop after the external call succeeds but
-     * before FerricStore commits the journal entry.
+     * <p>The first time, {@code run} is called and its result stored. If the result is stored
+     * already, {@code run} is not called and you get the stored one. Between the work and the
+     * storing there is a small gap: a worker can crash after the card was charged and before the
+     * result was stored. So give the other system the same idempotency key every time.
+     *
+     * <p>This form gives the result as the codec decodes it. Name the class with {@link
+     * #step(ClaimedFlow, String, Callable, String, Class)} when you want your own type.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     DurableStepResult<Object> label = client.step(
+     *             order, "buy-label:v1", () -> "label for " + order.id(), "labelled");
+     *     System.out.println(label.result() + (label.replayed() ? " (bought before)" : ""));
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws FerricStoreException if the work returned {@code null}, threw a checked exception, or
+     *     was stored before by a step that led to another state
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
      */
     public DurableStepResult<Object> step(
             ClaimedFlow job, String name, Callable<?> run, String toState) {
         return durableSteps.step(DurableSteps.compact(job), name, run, toState);
     }
 
-    /** Executes a durable step using explicit lease timing controls. */
+    /**
+     * Does a piece of work, stores its result with the Flow, and holds the Flow for as long as you
+     * say. See {@link #step(ClaimedFlow, String, Callable, String)}.
+     *
+     * <p>The lease is renewed before the work starts and again when the result is stored.
+     *
+     * <pre>{@code
+     * DurableStepOptions fiveMinutes = DurableStepOptions.builder().leaseMs(300_000).build();
+     * for (FlowRecord video : client.claimDue(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").partitionKey("ANY").build())) {
+     *     client.step(video, "encode:v1", () -> "s3://videos/" + video.id(), "encoded", fiveMinutes);
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public DurableStepResult<Object> step(
             ClaimedFlow job,
             String name,
@@ -790,7 +973,37 @@ public final class FerricStoreClient implements AutoCloseable {
         return durableSteps.step(DurableSteps.compact(job), name, run, toState, options);
     }
 
-    /** Executes a durable step and decodes both first-run and replay results as {@code type}. */
+    /**
+     * Does a piece of work, stores its result with the Flow, and gives you the result as your own
+     * type, the first time and when it is read back. See {@link #step(ClaimedFlow, String,
+     * Callable, String)} for how a step works.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     DurableStepResult<String> charge = client.step(
+     *             order, "charge:v1", () -> "receipt-" + order.id(), "charged", String.class);
+     *     ClaimedItem charged = charge.job(); // use this for the next command
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}, unless the class is {@code Void.class}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> DurableStepResult<T> step(
             ClaimedFlow job,
             String name,
@@ -800,7 +1013,37 @@ public final class FerricStoreClient implements AutoCloseable {
         return step(job, name, run, toState, type, DurableStepOptions.defaults());
     }
 
-    /** Executes a typed durable step using explicit lease timing controls. */
+    /**
+     * Does a piece of work, stores its result as your own type, and holds the Flow for as long as
+     * you say. See {@link #step(ClaimedFlow, String, Callable, String)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions fiveMinutes = DurableStepOptions.builder().leaseMs(300_000).build();
+     * for (FlowRecord video : client.claimDue(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").partitionKey("ANY").build())) {
+     *     DurableStepResult<String> encoded = client.step(video, "encode:v1",
+     *             () -> "s3://videos/" + video.id(), "encoded", String.class, fiveMinutes);
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}, unless the class is {@code Void.class}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> DurableStepResult<T> step(
             ClaimedFlow job,
             String name,
@@ -811,7 +1054,43 @@ public final class FerricStoreClient implements AutoCloseable {
         return durableSteps.step(DurableSteps.compact(job), name, run, toState, options, type);
     }
 
-    /** Executes a durable step with a caller-supplied replay decoder. */
+    /**
+     * Does a piece of work and reads its stored result with a decoder of yours, for types a class
+     * cannot name, such as {@code List<Order>}. See {@link #step(ClaimedFlow, String, Callable,
+     * String)}.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<List<String>> names = bytes -> {
+     *     try {
+     *         return List.of(new ObjectMapper().readValue(bytes, String[].class));
+     *     } catch (java.io.IOException broken) {
+     *         throw new FerricStoreException("cannot read the stored names", broken);
+     *     }
+     * };
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     List<String> boxes = client.step(
+     *             order, "pack:v1", () -> List.of("box-1", "box-2"), "packed", names).result();
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> DurableStepResult<T> step(
             ClaimedFlow job,
             String name,
@@ -821,7 +1100,37 @@ public final class FerricStoreClient implements AutoCloseable {
         return step(job, name, run, toState, resultDecoder, DurableStepOptions.defaults());
     }
 
-    /** Executes a custom-decoded durable step using explicit lease timing controls. */
+    /**
+     * Does a piece of work, reads its stored result with a decoder of yours, and holds the Flow for
+     * as long as you say. See {@link #step(ClaimedFlow, String, Callable, String)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions aMinute = DurableStepOptions.builder().leaseMs(60_000).build();
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     int weight = client.step(order, "weigh:v1", () -> 1200, "weighed",
+     *             bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8)), aMinute).result();
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow
+     * @return the result, whether it was stored before, and the Flow with new tokens
+     * @throws StaleLeaseException if you do not hold the Flow any more
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way, so nobody knows whether it was stored. Do not go on: let the lease end, and
+     *     the next claim finds out
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> DurableStepResult<T> step(
             ClaimedFlow job,
             String name,
@@ -834,7 +1143,34 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Asynchronous durable-step API with the same replay and fencing semantics as {@link #step}.
+     * Does a piece of work that ends later, stores its result with the Flow and moves the Flow on,
+     * without blocking a thread. It works like {@link #step(ClaimedFlow, String, Callable,
+     * String)}.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "buy-label:v1",
+     *                     () -> CompletableFuture.supplyAsync(() -> "label for " + order.id()),
+     *                     "labelled")
+     *             .thenAccept(label -> System.out.println(label.result()));
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
      */
     public CompletableFuture<DurableStepResult<Object>> stepAsync(
             ClaimedFlow job,
@@ -844,7 +1180,36 @@ public final class FerricStoreClient implements AutoCloseable {
         return durableSteps.stepAsync(DurableSteps.compact(job), name, run, toState);
     }
 
-    /** Asynchronously executes a durable step using explicit lease timing controls. */
+    /**
+     * Does a piece of work that ends later, and holds the Flow for as long as you say. See {@link
+     * #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions fiveMinutes = DurableStepOptions.builder().leaseMs(300_000).build();
+     * for (FlowRecord video : client.claimDue(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").partitionKey("ANY").build())) {
+     *     client.stepAsync(video, "encode:v1",
+     *             () -> CompletableFuture.supplyAsync(() -> "s3://videos/" + video.id()),
+     *             "encoded", fiveMinutes);
+     * }
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public CompletableFuture<DurableStepResult<Object>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -855,9 +1220,36 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Asynchronously executes a durable step and invokes the user closure on a caller-owned
-     * executor. The executor must dispatch instead of running the closure inline; the SDK rejects
-     * inline execution before application code runs and does not close the executor.
+     * Does a piece of work that ends later, started on a pool of yours. Use it when starting the
+     * work blocks. See {@link #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "buy-label:v1",
+     *             () -> CompletableFuture.completedFuture("label for " + order.id()),
+     *             "labelled", DurableStepOptions.defaults(), pool).join();
+     * }
+     * pool.shutdown();
+     * }</pre>
+     *
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread;
+     *     one that runs it in the calling thread is refused before your code runs. It is not closed
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
      */
     public CompletableFuture<DurableStepResult<Object>> stepAsync(
             ClaimedFlow job,
@@ -870,7 +1262,36 @@ public final class FerricStoreClient implements AutoCloseable {
                 DurableSteps.compact(job), name, run, toState, options, closureExecutor);
     }
 
-    /** Asynchronously executes a durable step with a type-safe replay result. */
+    /**
+     * Does a piece of work that ends later and gives you the result as your own type. See {@link
+     * #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     CompletableFuture<DurableStepResult<String>> charge = client.stepAsync(order, "charge:v1",
+     *             () -> CompletableFuture.supplyAsync(() -> "receipt-" + order.id()),
+     *             "charged", String.class);
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -887,7 +1308,38 @@ public final class FerricStoreClient implements AutoCloseable {
                 java.util.concurrent.ForkJoinPool.commonPool());
     }
 
-    /** Asynchronously executes a typed durable step with explicit timing controls. */
+    /**
+     * Does a piece of work that ends later, with the result as your own type, and holds the Flow
+     * for as long as you say. See {@link #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions aMinute = DurableStepOptions.builder().leaseMs(60_000).build();
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "charge:v1",
+     *             () -> CompletableFuture.supplyAsync(() -> "receipt-" + order.id()),
+     *             "charged", String.class, aMinute);
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -905,7 +1357,40 @@ public final class FerricStoreClient implements AutoCloseable {
                 java.util.concurrent.ForkJoinPool.commonPool());
     }
 
-    /** Asynchronously executes a typed durable closure on a caller-owned, dispatching executor. */
+    /**
+     * Does a piece of work that ends later, with the result as your own type, started on a pool of
+     * yours. See {@link #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "charge:v1",
+     *             () -> CompletableFuture.completedFuture("receipt-" + order.id()),
+     *             "charged", String.class, DurableStepOptions.defaults(), pool).join();
+     * }
+     * pool.shutdown();
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread;
+     *     one that runs it in the calling thread is refused before your code runs. It is not closed
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -918,7 +1403,37 @@ public final class FerricStoreClient implements AutoCloseable {
                 DurableSteps.compact(job), name, run, toState, options, closureExecutor, type);
     }
 
-    /** Asynchronously executes a durable step with a caller-supplied replay decoder. */
+    /**
+     * Does a piece of work that ends later and reads its stored result with a decoder of yours. See
+     * {@link #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<Integer> grams =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "weigh:v1",
+     *             () -> CompletableFuture.completedFuture(1200), "weighed", grams);
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -935,7 +1450,39 @@ public final class FerricStoreClient implements AutoCloseable {
                 java.util.concurrent.ForkJoinPool.commonPool());
     }
 
-    /** Asynchronously executes a custom-decoded durable step with explicit timing controls. */
+    /**
+     * Does a piece of work that ends later, reads its stored result with a decoder of yours, and
+     * holds the Flow for as long as you say. See {@link #stepAsync(ClaimedFlow, String, Supplier,
+     * String)}.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<Integer> grams =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "weigh:v1", () -> CompletableFuture.completedFuture(1200),
+     *             "weighed", grams, DurableStepOptions.builder().leaseMs(60_000).build());
+     * }
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already. It is called on the common pool of the JVM, so it must not
+     *     block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
+     */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
             String name,
@@ -954,8 +1501,39 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Asynchronously executes a custom-decoded durable closure on a caller-owned, dispatching
-     * executor.
+     * Does a piece of work that ends later, with a decoder of yours, started on a pool of yours.
+     * See {@link #stepAsync(ClaimedFlow, String, Supplier, String)}.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * DurableResultDecoder<Integer> grams =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.stepAsync(order, "weigh:v1", () -> CompletableFuture.completedFuture(1200),
+     *             "weighed", grams, DurableStepOptions.defaults(), pool).join();
+     * }
+     * pool.shutdown();
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param job the Flow you hold. It must know the state it was claimed from: a {@link
+     *     FlowRecord} from {@link #claimDue(ClaimDueOptions)} does, a {@link ClaimedItem} only with
+     *     {@link ClaimDueOptions.Builder#includeState(boolean)}
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread;
+     *     one that runs it in the calling thread is refused before your code runs. It is not closed
+     * @return a future with the result, whether it was stored before, and the Flow with new tokens.
+     *     It fails with the exceptions that {@link #step(ClaimedFlow, String, Callable, String,
+     *     Class)} throws
+     * @throws IllegalArgumentException if the Flow does not say which state it was claimed from, or
+     *     a name is blank
      */
     public <T> CompletableFuture<DurableStepResult<T>> stepAsync(
             ClaimedFlow job,
@@ -975,19 +1553,38 @@ public final class FerricStoreClient implements AutoCloseable {
                 resultDecoder);
     }
 
+    /**
+     * Counts Flows and lists their attributes, for a dashboard.
+     *
+     * @return the commands; they share this client's connection
+     */
     public FlowInsights flowInsights() {
         return flowInsights;
     }
 
+    /**
+     * Makes Flows at a time or again and again, such as a report on weekdays at nine.
+     *
+     * @return the commands; they share this client's connection
+     */
     public FlowSchedules flowSchedules() {
         return flowSchedules;
     }
 
+    /**
+     * Approvals, budgets, limits and circuits that all your workers share.
+     *
+     * @return the commands; they share this client's connection
+     */
     public FlowGovernance flowGovernance() {
         return flowGovernance;
     }
 
-    /** Flow forks: FLOW.FORK, FLOW.FORK.GET and FLOW.FORK.CANCEL (FerricStore 0.12.25+). */
+    /**
+     * Tries another prompt or a fix on copies of a Flow, without touching the original.
+     *
+     * @return the commands; they share this client's connection
+     */
     public FlowForks flowForks() {
         return flowForks;
     }
@@ -1285,6 +1882,27 @@ public final class FerricStoreClient implements AutoCloseable {
         return command(command);
     }
 
+    /**
+     * Creates one Flow: a durable piece of work that a worker will claim.
+     *
+     * <p>The order is stored before you answer the customer, so it survives a crash:
+     *
+     * <pre>{@code
+     * client.create(CreateOptions.builder("order-1001", "ship-order")
+     *         .partitionKey("customer-7")
+     *         .payload(Map.of("items", List.of("lamp"), "address", "12 Elm Street"))
+     *         .idempotent(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flow; {@link CreateOptions#builder(String, String)} makes them
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws FlowAlreadyExistsException if the id is taken and {@link
+     *     CreateOptions.Builder#idempotent(boolean)} is not set
+     * @throws NativeServerException if the id is taken by a Flow with other content although {@code
+     *     idempotent} is set, with the text "flow idempotency conflict"
+     * @throws OverloadedException if the server is too busy; try again later
+     */
     public Object create(CreateOptions options) {
         long now = options.nowMs() == 0 ? nowMs() : options.nowMs();
         long runAt = options.runAtMs() == 0 ? now : options.runAtMs();
@@ -1317,6 +1935,22 @@ public final class FerricStoreClient implements AutoCloseable {
                 : response;
     }
 
+    /**
+     * Creates one Flow under another id than the options carry, so one set of options serves for
+     * many.
+     *
+     * <pre>{@code
+     * CreateOptions reminder = CreateOptions.builder("", "send-reminder").priority(1).build();
+     * client.enqueue("reminder-ann", reminder);
+     * client.enqueue("reminder-bob", reminder);
+     * }</pre>
+     *
+     * @param id the name of the Flow
+     * @param options everything else; the id in them is ignored
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws FlowAlreadyExistsException if the id is taken and the options do not say {@code
+     *     idempotent}
+     */
     public Object enqueue(String id, CreateOptions options) {
         CreateOptions.Builder builder =
                 CreateOptions.builder(id, options.type())
@@ -1346,6 +1980,34 @@ public final class FerricStoreClient implements AutoCloseable {
         return create(builder.build());
     }
 
+    /**
+     * Creates many Flows with one request, which is much faster than one by one.
+     *
+     * <p><strong>Look at the answer.</strong> When some Flows were refused, for example because
+     * their id is taken, this method does not throw: it returns a list that says which.
+     *
+     * <p>A newsletter with one mail for each reader:
+     *
+     * <pre>{@code
+     * List<CreateItem> mails = List.of(
+     *         new CreateItem("letter-5-ann", "ann@example.com"),
+     *         new CreateItem("letter-5-bob", "bob@example.com"));
+     * Object answer = client.createMany(
+     *         CreateManyOptions.builder("send-email", mails).independent(true).build());
+     * if (answer instanceof List<?> results) {
+     *     long refused = results.stream().filter(result -> result instanceof List<?>).count();
+     *     System.out.println(refused + " of " + results.size() + " mails were not created");
+     * }
+     * }</pre>
+     *
+     * @param options the Flows; {@link CreateManyOptions#builder(String, List)} makes them
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws FlowAlreadyExistsException if all Flows are in one partition you named, {@code
+     *     independent} is not set and an id is taken; then none was created
+     * @throws IllegalArgumentException if the items do not fit together
+     */
     public Object createMany(CreateManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1413,6 +2075,28 @@ public final class FerricStoreClient implements AutoCloseable {
         return command(cmd);
     }
 
+    /**
+     * Creates a Flow and claims it in the same step, for work you begin at once. If your program
+     * crashes, the lease ends and another worker goes on.
+     *
+     * <p>An agent answers a question right away:
+     *
+     * <pre>{@code
+     * FlowRecord question = client.startAndClaim(
+     *         StartAndClaimOptions.builder("question-7", "answer-question", "thinking", "agent-1")
+     *                 .payload("Why is the sky blue?")
+     *                 .build());
+     * client.complete(CompleteOptions.builder(
+     *                 question.id(), question.leaseToken(), question.fencingToken())
+     *         .partitionKey(question.partitionKey())
+     *         .result("Scattering.")
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flow, its first state and your name
+     * @return the Flow with your tokens. Its payload is {@code null} here: you have it already
+     * @throws FlowAlreadyExistsException if the id is taken
+     */
     public FlowRecord startAndClaim(StartAndClaimOptions options) {
         List<Object> cmd =
                 args(
@@ -1450,11 +2134,60 @@ public final class FerricStoreClient implements AutoCloseable {
         return record;
     }
 
+    /**
+     * Stores a value on its own, so many Flows can use it without a copy each. With an owner it
+     * becomes a named value of that Flow.
+     *
+     * <p>One contract, a thousand mails about it:
+     *
+     * <pre>{@code
+     * Map<String, Object> contract = client.valuePut("a very long text", null, null, null, 86_400_000L);
+     * String reference = new String((byte[]) contract.get("ref"), StandardCharsets.UTF_8);
+     * client.create(CreateOptions.builder("contract-mail-1", "send-email")
+     *         .valueRef("contract", reference)
+     *         .build());
+     * }</pre>
+     *
+     * @param value any object your codec can encode
+     * @param name with an owner: the name in that Flow; otherwise {@code null}
+     * @param ownerFlowId the Flow it belongs to; {@code null} for a value of its own
+     * @param partitionKey the partition of the owner, or where to keep the value; {@code null} for
+     *     none
+     * @param ttlMs how long to keep it, in milliseconds; {@code null} keeps it with its owner, or
+     *     without an end
+     * @return {@code ref}, the reference for {@link #valueMGet(List)} and {@code valueRef}, and
+     *     facts about the value. Text in the answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if the owner has another value under this name already
+     */
     public Map<String, Object> valuePut(
             Object value, String name, String ownerFlowId, String partitionKey, Long ttlMs) {
         return valuePut(value, name, ownerFlowId, partitionKey, ttlMs, null);
     }
 
+    /**
+     * Stores a value, and says whether it may replace one that is there.
+     *
+     * <p>Keep a draft with the Flow and change it as you go:
+     *
+     * <pre>{@code
+     * client.valuePut("Dear Ann,", "draft", "letter-5", "letters", null, true);
+     * client.valuePut("Dear Ann, welcome!", "draft", "letter-5", "letters", null, true);
+     * }</pre>
+     *
+     * @param value any object your codec can encode
+     * @param name with an owner: the name in that Flow; otherwise {@code null}
+     * @param ownerFlowId the Flow it belongs to; {@code null} for a value of its own
+     * @param partitionKey the partition of the owner, or where to keep the value; {@code null} for
+     *     none
+     * @param ttlMs how long to keep it, in milliseconds; {@code null} keeps it with its owner, or
+     *     without an end
+     * @param override {@code true} replaces a value with the same name; {@code null} or {@code
+     *     false} refuses to
+     * @return {@code ref}, the reference for {@link #valueMGet(List)} and {@code valueRef}, and
+     *     facts about the value. Text in the answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if the owner has another value under this name and {@code
+     *     override} is not {@code true}
+     */
     public Map<String, Object> valuePut(
             Object value,
             String name,
@@ -1471,10 +2204,46 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.parseKv(command(cmd));
     }
 
+    /**
+     * Reads stored values by their references: payloads, results, errors and named values. Any of
+     * them, of any size.
+     *
+     * <p>What came out of the order?
+     *
+     * <pre>{@code
+     * FlowRecord order = client.get("order-1001", "customer-7");
+     * if (order != null && order.raw().get("result_ref") instanceof byte[] reference) {
+     *     Object result = client.valueMGet(
+     *             List.of(new String(reference, StandardCharsets.UTF_8))).get(0);
+     * }
+     * }</pre>
+     *
+     * @param refs the references, such as {@link FlowRecord#payloadRef()}, or {@code result_ref}
+     *     and {@code error_ref} in {@link FlowRecord#raw()}
+     * @return the values in the same order, decoded; {@code null} for one that is gone
+     */
     public List<Object> valueMGet(List<String> refs) {
         return valueMGet(refs, null);
     }
 
+    /**
+     * Reads stored values by their references, but leaves out large ones.
+     *
+     * <pre>{@code
+     * FlowRecord order = client.get("order-1001", "customer-7");
+     * if (order != null && order.payloadRef() != null) {
+     *     Object payload = client.valueMGet(List.of(order.payloadRef()), 10_000L).get(0);
+     *     if (payload instanceof Map<?, ?> large && Boolean.TRUE.equals(large.get("value_omitted"))) {
+     *         System.out.println("too large to show: " + large.get("value_size") + " bytes");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param refs the references
+     * @param maxBytes the largest value to bring; {@code null} for no limit
+     * @return the values in the same order, decoded; {@code null} for one that is gone, and a map
+     *     with {@code ref}, {@code value_size} and {@code value_omitted} for one that is too large
+     */
     public List<Object> valueMGet(List<String> refs, Long maxBytes) {
         if (refs.isEmpty()) {
             return List.of();
@@ -1487,6 +2256,25 @@ public final class FerricStoreClient implements AutoCloseable {
                 .toList();
     }
 
+    /**
+     * Tells a Flow that something happened and leaves values with it. This short form cannot move
+     * the Flow: pass {@code null} for {@code transitionTo}, or use {@link #signal(String,
+     * SignalOptions)}.
+     *
+     * <pre>{@code
+     * client.signal("ticket-9", "customer-wrote", null, "customer-7", Map.of("last-mail", "any news?"));
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param signal what happened, a name of your own
+     * @param transitionTo {@code null}; the server refuses a move that does not say from which
+     *     state
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @param values named values to leave with the Flow; {@code null} for none
+     * @return {@code OK} as {@code byte[]}
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     */
     public Object signal(
             String id,
             String signal,
@@ -1496,6 +2284,27 @@ public final class FerricStoreClient implements AutoCloseable {
         return signal(id, signal, transitionTo, partitionKey, values, List.of());
     }
 
+    /**
+     * Tells a Flow that something happened and moves it on.
+     *
+     * <p>The payment came in, so the order can be packed:
+     *
+     * <pre>{@code
+     * client.signal("order-1001", "paid", "paid", "customer-7",
+     *         Map.of("receipt", "R-556"), List.of("waiting-for-payment"));
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param signal what happened, a name of your own
+     * @param transitionTo the state the Flow goes to; {@code null} leaves it where it is
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @param values named values to leave with the Flow; {@code null} for none
+     * @param ifStates only if the Flow is in one of these states; needed with {@code transitionTo}
+     * @return {@code OK} as {@code byte[]}
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     * @throws FlowWrongStateException if the Flow is in none of these states
+     */
     public Object signal(
             String id,
             String signal,
@@ -1512,6 +2321,30 @@ public final class FerricStoreClient implements AutoCloseable {
         return signal(id, options.build());
     }
 
+    /**
+     * Tells a waiting Flow that something happened outside: the money arrived, a person decided, a
+     * parcel was scanned. No worker needs to hold the Flow for this.
+     *
+     * <p>Give the event's own id as {@link SignalOptions.Builder#idempotencyKey(String)}, and an
+     * event that arrives twice counts once.
+     *
+     * <pre>{@code
+     * client.signal("order-1001", SignalOptions.builder("paid")
+     *         .partitionKey("customer-7")
+     *         .ifState("waiting-for-payment")
+     *         .transitionTo("paid")
+     *         .idempotencyKey("evt_81")
+     *         .build());
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param options what happened, and what the Flow does then
+     * @return {@code OK} as {@code byte[]}
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     * @throws FlowWrongStateException if the Flow is in none of the states that {@link
+     *     SignalOptions.Builder#ifState(String)} allows
+     * @throws NativeServerException if the idempotency key was used before with other content
+     */
     public Object signal(String id, SignalOptions options) {
         List<Object> cmd = args("FLOW.SIGNAL", id, "SIGNAL", options.signal());
         append(cmd, "PARTITION", options.partitionKey());
@@ -1530,6 +2363,37 @@ public final class FerricStoreClient implements AutoCloseable {
         return command(cmd);
     }
 
+    /**
+     * Takes Flows that are ready, with their payloads, and holds them for you. Nobody else gets
+     * them until your lease ends.
+     *
+     * <p>End each of them with {@link #complete(CompleteOptions)}, {@link #retry(RetryOptions)},
+     * {@link #fail(FailOptions)} or {@link #transition(TransitionOptions)}, and pass on its
+     * partition key and both tokens. If you do nothing, or your program crashes, another worker
+     * gets the Flow when the lease ends.
+     *
+     * <p>A {@link QueueWorker} or a {@link WorkflowWorker} does this loop for you.
+     *
+     * <pre>{@code
+     * ClaimDueOptions next = ClaimDueOptions.builder("send-email", "mailer-1")
+     *         .partitionKey("ANY")
+     *         .limit(10)
+     *         .blockMs(5_000)
+     *         .build();
+     * for (FlowRecord mail : client.claimDue(next)) {
+     *     sendEmail(String.valueOf(mail.payload()));
+     *     client.complete(CompleteOptions.builder(mail.id(), mail.leaseToken(), mail.fencingToken())
+     *             .partitionKey(mail.partitionKey())
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options which Flows, how many, and for how long
+     * @return the Flows you hold now; empty when nothing was ready
+     * @throws IllegalArgumentException if the options do not fit together, or use {@link
+     *     ClaimDueOptions.Builder#valueMaxBytes(long)}
+     * @throws OverloadedException if the server is too busy; wait a little and ask again
+     */
     public List<FlowRecord> claimDue(ClaimDueOptions options) {
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", options);
         return OmittedPayloads.hydrate(
@@ -1545,6 +2409,23 @@ public final class FerricStoreClient implements AutoCloseable {
                                         records, options, codec, this::commandAsync));
     }
 
+    /**
+     * Takes Flows that are ready in the short form: only id, partition and tokens. Faster than
+     * {@link #claimDue(ClaimDueOptions)} when the id tells you what to do.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> photos = client.claimJobs(ClaimDueOptions.builder("resize-photo", "worker-1")
+     *         .partitionKey("ANY")
+     *         .limit(50)
+     *         .build());
+     * photos.forEach(photo -> System.out.println("resize " + photo.id()));
+     * client.completeMany(CompleteManyOptions.builder(photos).independent(true).build());
+     * }</pre>
+     *
+     * @param options which Flows, how many, and for how long
+     * @return the Flows you hold now, without payload and type; empty when nothing was ready
+     * @throws IllegalArgumentException if the options do not fit together
+     */
     public List<ClaimedItem> claimJobs(ClaimDueOptions options) {
         ClaimDueOptions jobOptions = jobOnly(options);
         if (executor instanceof NativeExecutor nativeExecutor
@@ -1559,13 +2440,29 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Completes a batch of claimed jobs and claims the next batch in one native round trip when the
-     * server advertises {@code flow_complete_and_claim_v1} and both sides fit the compact wire
-     * format; otherwise runs {@link #completeMany(CompleteManyOptions)} then {@link
-     * #claimJobs(ClaimDueOptions)} (unless {@link CompleteAndClaimOptions#noFallback()} is set).
+     * Reports finished Flows and takes the next ones, in one request where the connection can do
+     * it. It saves a busy worker half of its requests.
      *
-     * <p>The choice between fused and two-call execution is made locally before sending anything so
-     * a request the server may already have executed is never sent twice.
+     * <p>Both halves are apart: when completing fails you may still have got new work, so look at
+     * {@link CompleteAndClaimResult#claimed()} in any case. Over HTTP, and with options that one
+     * request cannot hold, two requests are sent instead.
+     *
+     * <pre>{@code
+     * ClaimDueOptions next = ClaimDueOptions.builder("resize-photo", "worker-1").limit(50).build();
+     * List<ClaimedItem> photos = client.claimJobs(next);
+     * while (!photos.isEmpty()) {
+     *     photos.forEach(photo -> System.out.println("resize " + photo.id()));
+     *     CompleteAndClaimResult round = client.completeAndClaim(CompleteAndClaimOptions.builder(next)
+     *             .complete(CompleteManyOptions.builder(photos).independent(true).build())
+     *             .build());
+     *     photos = round.claimed();
+     * }
+     * }</pre>
+     *
+     * @param options the finished Flows and the next claim
+     * @return both results, with their errors
+     * @throws FlowCompleteAndClaimUnsupportedException if one request is not possible and {@link
+     *     CompleteAndClaimOptions.Builder#noFallback(boolean)} is set
      */
     public CompleteAndClaimResult completeAndClaim(CompleteAndClaimOptions options) {
         return AsyncFutures.await(
@@ -1575,7 +2472,22 @@ public final class FerricStoreClient implements AutoCloseable {
                                 "FLOW.COMPLETE_AND_CLAIM was interrupted while waiting", error));
     }
 
-    /** Asynchronous variant of {@link #completeAndClaim(CompleteAndClaimOptions)}. */
+    /**
+     * Reports finished Flows and takes the next ones without waiting. See {@link
+     * #completeAndClaim(CompleteAndClaimOptions)}.
+     *
+     * <p>Ask for the next batch while you still work on this one:
+     *
+     * <pre>{@code
+     * ClaimDueOptions next = ClaimDueOptions.builder("resize-photo", "worker-1").limit(50).build();
+     * CompletableFuture<CompleteAndClaimResult> coming =
+     *         client.completeAndClaimAsync(CompleteAndClaimOptions.builder(next).build());
+     * coming.thenAccept(round -> System.out.println(round.claimed().size() + " more photos"));
+     * }</pre>
+     *
+     * @param options the finished Flows and the next claim
+     * @return a future with both results
+     */
     public CompletableFuture<CompleteAndClaimResult> completeAndClaimAsync(
             CompleteAndClaimOptions options) {
         Objects.requireNonNull(options, "options");
@@ -1610,8 +2522,20 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Opens a credit-based push subscription (ADR-037) on a native connection whose server
-     * advertises {@code flow_push_batch_v1}.
+     * Lets the server send you work as soon as it is there, instead of asking for it. It needs a
+     * native connection ({@code ferric://} or {@code ferrics://}).
+     *
+     * <pre>{@code
+     * ClaimDueOptions photos = ClaimDueOptions.builder("resize-photo", "worker-1").build();
+     * try (FlowPushSubscription work = client.openPushSubscription(
+     *         PushSubscriptionOptions.builder(photos).initialCredits(8).build())) {
+     *     List<ClaimedItem> batch = work.nextBatch(Duration.ofSeconds(5));
+     * }
+     * }</pre>
+     *
+     * @param options which work, and how much at a time
+     * @return the subscription; close it when you stop
+     * @throws FlowPushUnsupportedException if the connection is HTTP, or the server cannot push
      */
     public FlowPushSubscription openPushSubscription(PushSubscriptionOptions options) {
         Objects.requireNonNull(options, "options");
@@ -1622,17 +2546,76 @@ public final class FerricStoreClient implements AutoCloseable {
         return nativeExecutor.openPushSubscription(options);
     }
 
+    /**
+     * Takes only Flows whose worker has gone away, for a clean-up job of its own. {@link
+     * #claimDue(ClaimDueOptions)} takes them too, so most programs do not need this.
+     *
+     * <pre>{@code
+     * for (FlowRecord lost : client.reclaim(
+     *         ClaimDueOptions.builder("encode-video", "rescuer").limit(10).build())) {
+     *     System.out.println(lost.id() + " was dropped by a worker");
+     * }
+     * }</pre>
+     *
+     * @param options which Flows, how many, and for how long; one state only, not {@link
+     *     ClaimDueOptions.Builder#states(List)}
+     * @return the Flows you hold now; empty when no lease has ended
+     * @throws IllegalArgumentException if the options do not fit together
+     */
     public List<FlowRecord> reclaim(ClaimDueOptions options) {
         List<Object> cmd = reclaimCommand(options);
         return OmittedPayloads.hydrate(
                 Resp.records(command(cmd), codec), options, codec, this::command);
     }
 
+    /**
+     * Takes only Flows whose worker has gone away, in the short form without payloads.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> lost = client.reclaimJobs(
+     *         ClaimDueOptions.builder("encode-video", "rescuer").limit(10).build());
+     * }</pre>
+     *
+     * @param options which Flows, how many, and for how long; one state only
+     * @return the Flows you hold now; empty when no lease has ended
+     * @throws IllegalArgumentException if the options do not fit together
+     */
     public List<ClaimedItem> reclaimJobs(ClaimDueOptions options) {
         List<Object> cmd = reclaimCommand(jobOnly(options));
         return Resp.claimedItems(command(cmd));
     }
 
+    /**
+     * Holds a claimed Flow for longer. Call it well before the lease ends, for example after a
+     * third of it. <strong>Workers do not do this for you</strong>, so a long job must do it
+     * itself.
+     *
+     * <p>Encode for as long as it takes, and say so every ten seconds:
+     *
+     * <pre>{@code
+     * ScheduledExecutorService heartbeat = Executors.newSingleThreadScheduledExecutor();
+     * for (FlowRecord video : client.claimDue(ClaimDueOptions.builder("encode-video", "gpu-1").build())) {
+     *     ScheduledFuture<?> beat = heartbeat.scheduleAtFixedRate(() -> client.extendLease(
+     *                     video.id(), video.leaseToken(), video.fencingToken(), 30_000, video.partitionKey()),
+     *             10, 10, TimeUnit.SECONDS);
+     *     try {
+     *         System.out.println("encoding " + video.id());
+     *     } finally {
+     *         beat.cancel(false);
+     *     }
+     * }
+     * heartbeat.shutdown();
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param leaseToken the token of your claim
+     * @param fencingToken the number of your claim
+     * @param leaseMs how long you hold it from now, in milliseconds
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @return the Flow as a {@link Map} of its fields, undecoded. Your tokens stay the same
+     * @throws StaleLeaseException if you do not hold the Flow any more: stop working on it
+     */
     public Object extendLease(
             String id, String leaseToken, long fencingToken, long leaseMs, String partitionKey) {
         List<Object> cmd =
@@ -1650,6 +2633,27 @@ public final class FerricStoreClient implements AutoCloseable {
         return command(cmd);
     }
 
+    /**
+     * Moves a Flow to its next state, where any worker can take it. Your claim ends.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "packer-1").state("paid").partitionKey("ANY").build())) {
+     *     client.transition(TransitionOptions.builder(
+     *                     order.id(), "running", "packed", order.leaseToken(), order.fencingToken())
+     *             .partitionKey(order.partitionKey())
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, your tokens and the two states
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws FlowWrongStateException if the Flow is not in {@code fromState}. A Flow you have
+     *     claimed is {@code running}
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     */
     public Object transition(TransitionOptions options) {
         Object response = command(transitionCommand(options));
         return options.returnRecord()
@@ -1657,6 +2661,26 @@ public final class FerricStoreClient implements AutoCloseable {
                 : response;
     }
 
+    /**
+     * Ends a claimed Flow successfully. Completing it a second time with the same tokens is fine
+     * and changes nothing, so you can try again when a connection broke.
+     *
+     * <pre>{@code
+     * for (FlowRecord mail : client.claimDue(ClaimDueOptions.builder("send-email", "mailer-1").build())) {
+     *     sendEmail(String.valueOf(mail.payload()));
+     *     client.complete(CompleteOptions.builder(mail.id(), mail.leaseToken(), mail.fencingToken())
+     *             .partitionKey(mail.partitionKey())
+     *             .result("sent")
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, your tokens and the result
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     */
     public Object complete(CompleteOptions options) {
         Object response = command(completeCommand(options));
         return options.returnRecord()
@@ -1664,6 +2688,29 @@ public final class FerricStoreClient implements AutoCloseable {
                 : response;
     }
 
+    /**
+     * Reports a try that failed for a reason that may pass. The Flow waits a little and can then be
+     * claimed again, in the state you claimed it from.
+     *
+     * <p>The type's {@link RetryPolicy} says how often and after which wait: 3 retries after 1, 2
+     * and 4 seconds unless you change it. When they are used up, the Flow fails.
+     *
+     * <pre>{@code
+     * for (FlowRecord mail : client.claimDue(ClaimDueOptions.builder("send-email", "mailer-1").build())) {
+     *     client.retry(RetryOptions.builder(mail.id(), mail.leaseToken(), mail.fencingToken())
+     *             .partitionKey(mail.partitionKey())
+     *             .error("the mail server answered 503")
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, your tokens and the error
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     * @throws UnsupportedOperationException if the options hold named values
+     */
     public Object retry(RetryOptions options) {
         Object response = command(retryCommand(options));
         return options.returnRecord()
@@ -1672,13 +2719,53 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Hands a claimed Flow back with no attempt spent. Needs {@code ferricstore2} 0.2.11 or newer.
-     * Repeating the same release is safe.
+     * Hands a claimed Flow back because you cannot do it now, without counting a failed try: a rate
+     * limit, a machine that shuts down. Releasing twice with the same tokens is fine.
+     *
+     * <p><strong>Give a time</strong> with {@link ReleaseOptions.Builder#runAtMs(long)} when the
+     * reason lasts. Without one the Flow is ready at once, and you may get the same one again.
+     *
+     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12.26 does not know the
+     * command.
+     *
+     * <pre>{@code
+     * for (FlowRecord job : client.claimDue(ClaimDueOptions.builder("sync-contacts", "w1").build())) {
+     *     client.release(ReleaseOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
+     *             .partitionKey(job.partitionKey())
+     *             .reason("rate limited")
+     *             .runAtMs(System.currentTimeMillis() + 30_000)
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, your tokens, the reason and the time
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     * @throws NativeServerException if the server does not know the command
      */
     public void release(ReleaseOptions options) {
         command(releaseCommand(options));
     }
 
+    /**
+     * Ends a claimed Flow as failed, because another try would not help.
+     *
+     * <pre>{@code
+     * for (FlowRecord photo : client.claimDue(ClaimDueOptions.builder("resize-photo", "w1").build())) {
+     *     client.fail(FailOptions.builder(photo.id(), photo.leaseToken(), photo.fencingToken())
+     *             .partitionKey(photo.partitionKey())
+     *             .error("the file is not an image")
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, your tokens and the error
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     */
     public Object fail(FailOptions options) {
         Object response = command(failCommand(options));
         return options.returnRecord()
@@ -1805,6 +2892,27 @@ public final class FerricStoreClient implements AutoCloseable {
         return cmd;
     }
 
+    /**
+     * Ends a Flow because nobody wants it any more. You need not hold it.
+     *
+     * <pre>{@code
+     * FlowRecord order = client.get("order-1001", "customer-7");
+     * if (order != null) {
+     *     client.cancel(CancelOptions.builder(order.id(), order.fencingToken())
+     *             .leaseToken(order.leaseToken())
+     *             .partitionKey(order.partitionKey())
+     *             .reason("the customer changed their mind")
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the Flow, its fencing token and the reason
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord} when the options ask for it
+     * @throws StaleLeaseException if a worker holds the Flow and you did not give its present lease
+     *     token
+     * @throws FlowWrongStateException if the Flow is not in a state that allows this
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     */
     public Object cancel(CancelOptions options) {
         List<Object> cmd =
                 args(
@@ -1826,6 +2934,26 @@ public final class FerricStoreClient implements AutoCloseable {
                 : response;
     }
 
+    /**
+     * Ends many claimed Flows successfully with one request.
+     *
+     * <p>Without {@code independent}, one lost claim refuses all Flows of its partition, and this
+     * method throws or answers with a list. With it each Flow counts for itself.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> photos = client.claimJobs(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").limit(100).build());
+     * Object answer = client.completeMany(
+     *         CompleteManyOptions.builder(photos).independent(true).build());
+     * }</pre>
+     *
+     * @param options the Flows with their tokens, and the result
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Object completeMany(CompleteManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1833,6 +2961,29 @@ public final class FerricStoreClient implements AutoCloseable {
         return recordsOrResponse(command(completeManyCommand(options)));
     }
 
+    /**
+     * Moves many Flows to another state with one request.
+     *
+     * <pre>{@code
+     * List<FencedItem> photos = client.claimJobs(
+     *                 ClaimDueOptions.builder("resize-photo", "worker-1").limit(100).build())
+     *         .stream()
+     *         .map(photo -> new FencedItem(
+     *                 photo.id(), photo.fencingToken(), photo.leaseToken(), photo.partitionKey()))
+     *         .toList();
+     * client.transitionMany(
+     *         TransitionManyOptions.builder("running", "resized", photos).independent(true).build());
+     * }</pre>
+     *
+     * @param options the Flows with their tokens, and the two states
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws FlowWrongStateException if a Flow is not in {@code fromState} and the Flows were not
+     *     decided one by one
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Object transitionMany(TransitionManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1857,6 +3008,26 @@ public final class FerricStoreClient implements AutoCloseable {
         return recordsOrResponse(command(cmd));
     }
 
+    /**
+     * Reports a failed try for many claimed Flows with one request.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> mails = client.claimJobs(
+     *         ClaimDueOptions.builder("send-email", "mailer-1").limit(100).build());
+     * client.retryMany(RetryManyOptions.builder(mails)
+     *         .error("the mail server is down")
+     *         .independent(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flows with their tokens, and the error
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws UnsupportedOperationException if the options hold named values
+     */
     public Object retryMany(RetryManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1879,8 +3050,26 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Hands claimed Flows back with no attempt spent. Needs {@code ferricstore2} 0.2.11 or newer.
-     * Unless the options are independent, the server takes all of them or none.
+     * Hands many claimed Flows back without counting a failed try, for example when your program
+     * stops. Without {@code independent} the server takes all of them or none.
+     *
+     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12.26 does not know the
+     * command.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> notStarted = client.claimJobs(
+     *         ClaimDueOptions.builder("encode-video", "gpu-1").limit(5).build());
+     * ReleaseManyResult back = client.releaseMany(ReleaseManyOptions.builder(notStarted)
+     *         .reason("shutting down")
+     *         .independent(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flows with their tokens, the reason and the time
+     * @return how many were handed back, and which were refused
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     * @throws NativeServerException if the server does not know the command
      */
     public ReleaseManyResult releaseMany(ReleaseManyOptions options) {
         if (options.items().isEmpty()) {
@@ -1898,6 +3087,25 @@ public final class FerricStoreClient implements AutoCloseable {
         return FlowReleases.parse(command(cmd), options.items());
     }
 
+    /**
+     * Ends many claimed Flows as failed with one request.
+     *
+     * <pre>{@code
+     * List<ClaimedItem> scans = client.claimJobs(
+     *         ClaimDueOptions.builder("scan-page", "scanner-1").limit(20).build());
+     * client.failMany(FailManyOptions.builder(scans)
+     *         .error("the document is encrypted")
+     *         .independent(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flows with their tokens, and the error
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Object failMany(FailManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1917,6 +3125,26 @@ public final class FerricStoreClient implements AutoCloseable {
         return recordsOrResponse(command(cmd));
     }
 
+    /**
+     * Ends many Flows that nobody wants any more with one request. Flows that a worker holds are
+     * refused; end those with {@link #cancel(CancelOptions)}.
+     *
+     * <pre>{@code
+     * client.cancelMany(CancelManyOptions.builder(List.of(
+     *                 new FencedItem("promo-ann", 0, "april-sale"),
+     *                 new FencedItem("promo-bob", 0, "april-sale")))
+     *         .reason("the sale is over")
+     *         .independent(true)
+     *         .build());
+     * }</pre>
+     *
+     * @param options the Flows with their fencing tokens, and the reason
+     * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
+     *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
+     *     list of {@code error} and the reason. An empty list when there was nothing to send
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Object cancelMany(CancelManyOptions options) {
         if (options.items().isEmpty()) {
             return List.of();
@@ -1935,6 +3163,20 @@ public final class FerricStoreClient implements AutoCloseable {
         return recordsOrResponse(command(cmd));
     }
 
+    /**
+     * Reads one Flow: where it is, who holds it, how often it was tried. It does not bring the
+     * payload, the result and the error; {@link #valueMGet(List)} reads them by their references.
+     *
+     * <pre>{@code
+     * FlowRecord order = client.get("order-1001", "customer-7");
+     * System.out.println(order == null ? "no such order" : "the order is " + order.state());
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one. With a wrong or missing one the Flow is not found
+     * @return the Flow, or {@code null} when there is none in this partition
+     */
     public FlowRecord get(String id, String partitionKey) {
         List<Object> cmd = args("FLOW.GET", id);
         append(cmd, "PARTITION", partitionKey);
@@ -1942,20 +3184,65 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Lists durable runs of {@code type} in {@code partitionKey} and {@code state} (defaults to
-     * {@code "queued"} when {@code state} is {@code null}), ordered by {@code updated_at_ms ASC}.
+     * Lists Flows of a type in one state, the one that changed longest ago first. The records come
+     * without lease tokens and payloads. Read one with {@link #get(String, String)}, or its payload
+     * with {@link #valueMGet(List)}.
      *
-     * @param type non-blank Flow type name
-     * @param state optional state name; defaults to {@code "queued"} when {@code null}
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return matching Flow records decoded with the client codec
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <p>For other filters, an order of your own and more than 100, use {@link #flowQuery(String,
+     * Map)}.
+     *
+     * <p>Which orders of this customer wait to be packed?
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.list("ship-order", "paid", "customer-7", 20)) {
+     *     System.out.println(order.id());
+     * }
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param state the state; {@code null} means {@code queued}. Flows that a worker holds are
+     *     {@code running}
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the Flows; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> list(String type, String state, String partitionKey, int count) {
         return queryRecords(FlowQueries.list(type, state, partitionKey, count));
     }
 
+    /**
+     * Puts a Flow that has ended back to an earlier event of its history, so its work is done again
+     * from there: after you fixed the bug that made it fail.
+     *
+     * <p>Run a failed order again from its beginning:
+     *
+     * <pre>{@code
+     * List<Object> events = client.history("order-1001", "customer-7", 100);
+     * String created = new String((byte[]) ((List<?>) events.get(0)).get(0), StandardCharsets.UTF_8);
+     * client.rewind("order-1001", created, "customer-7", "failed", null, "fixed the address", null, false);
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param toEvent the id of the event to go back to; the Flow gets the state and the payload it
+     *     had then
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @param expectState only if the Flow is in this state now; {@code null} for any
+     * @param runAtMs not to be claimed before this time, in milliseconds since 1970; {@code null}
+     *     means now
+     * @param reason why, kept in the history; {@code null} for none
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @param returnRecord {@code true} to get the {@link FlowRecord} back
+     * @return {@code OK} as {@code byte[]}, or the {@link FlowRecord}
+     * @throws FlowNotFoundException if there is no such Flow in this partition
+     * @throws FlowWrongStateException if it is not in {@code expectState}
+     * @throws NativeServerException if a worker holds the Flow, or it has a parent or children
+     */
     public Object rewind(
             String id,
             String toEvent,
@@ -1984,44 +3271,76 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Lists terminal runs ({@code completed}, {@code failed}, or {@code cancelled}) for {@code
-     * type} in {@code partitionKey}, ordered by {@code updated_at_ms ASC}.
+     * Lists Flows of a type that have ended, the one that ended first comes first. The records come
+     * without lease tokens and payloads. Read one with {@link #get(String, String)}, or its payload
+     * with {@link #valueMGet(List)}.
      *
-     * @param type non-blank Flow type name
-     * @param state {@code "completed"}, {@code "failed"}, {@code "cancelled"}, {@code "any"}, or
-     *     {@code null} for all terminal states
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return matching terminal Flow records
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <pre>{@code
+     * int done = client.terminals("ship-order", "completed", "customer-7", 100).size();
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param state {@code completed}, {@code failed} or {@code cancelled}; {@code null} or {@code
+     *     any} for all three
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the Flows; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> terminals(String type, String state, String partitionKey, int count) {
         return queryRecords(FlowQueries.terminals(type, state, partitionKey, count));
     }
 
     /**
-     * Lists failed runs for {@code type} in {@code partitionKey}, ordered by {@code updated_at_ms
-     * ASC}.
+     * Lists Flows of a type that have failed for good, the one that failed first comes first. The
+     * records come without lease tokens and payloads. Read one with {@link #get(String, String)},
+     * or its payload with {@link #valueMGet(List)}.
      *
-     * @param type non-blank Flow type name
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return failed Flow records
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <pre>{@code
+     * for (FlowRecord order : client.failures("ship-order", "customer-7", 20)) {
+     *     if (order.raw().get("error_ref") instanceof byte[] error) {
+     *         System.out.println(order.id() + ": " + client.valueMGet(
+     *                 List.of(new String(error, StandardCharsets.UTF_8))).get(0));
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the Flows; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> failures(String type, String partitionKey, int count) {
         return queryRecords(FlowQueries.failures(type, partitionKey, count));
     }
 
     /**
-     * Lists child runs with {@code parent_flow_id = parentFlowId} in {@code partitionKey}, ordered
-     * by {@code updated_at_ms DESC}.
+     * Lists the children of a Flow, the one that changed last first. The records come without lease
+     * tokens and payloads. Read one with {@link #get(String, String)}, or its payload with {@link
+     * #valueMGet(List)}. Their results come at once with {@link #childResults(String, String,
+     * String)}.
      *
-     * @param parentFlowId required non-blank parent Flow id
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return matching child Flow records
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <pre>{@code
+     * for (FlowRecord parcel : client.byParent("order-1001", "customer-7", 20)) {
+     *     System.out.println(parcel.id() + " is " + parcel.state());
+     * }
+     * }</pre>
+     *
+     * @param parentFlowId the Flow that started them
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the children; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> byParent(String parentFlowId, String partitionKey, int count) {
         return queryRecords(
@@ -2029,14 +3348,22 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Lists runs sharing {@code root_flow_id = rootFlowId} in {@code partitionKey}, ordered by
-     * {@code updated_at_ms ASC}.
+     * Lists a whole family: the first Flow, its children, their children and so on. The records
+     * come without lease tokens and payloads. Read one with {@link #get(String, String)}, or its
+     * payload with {@link #valueMGet(List)}.
      *
-     * @param rootFlowId required non-blank root Flow id
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return matching Flow records in the root tree
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <pre>{@code
+     * int family = client.byRoot("order-1001", "customer-7", 100).size();
+     * }</pre>
+     *
+     * @param rootFlowId the Flow it all started with
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the Flows, the one that changed longest ago first; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> byRoot(String rootFlowId, String partitionKey, int count) {
         return queryRecords(
@@ -2044,14 +3371,24 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Lists runs matching {@code correlation_id = correlationId} in {@code partitionKey}, ordered
-     * by {@code updated_at_ms DESC}.
+     * Lists the Flows that carry an id of yours, such as the number of the web request that made
+     * them. The records come without lease tokens and payloads. Read one with {@link #get(String,
+     * String)}, or its payload with {@link #valueMGet(List)}.
      *
-     * @param correlationId required non-blank correlation id
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @return matching correlated Flow records
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <pre>{@code
+     * for (FlowRecord work : client.byCorrelation("request-4711", "customer-7", 50)) {
+     *     System.out.println(work.type() + " " + work.id() + " is " + work.state());
+     * }
+     * }</pre>
+     *
+     * @param correlationId the id you gave with {@link CreateOptions.Builder#correlationId(String)}
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @return the Flows, the one that changed last first; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> byCorrelation(String correlationId, String partitionKey, int count) {
         return queryRecords(
@@ -2059,17 +3396,33 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Lists {@code running} runs whose {@code lease_deadline_ms} expired at or before {@code nowMs
-     * - olderThanMs} in {@code partitionKey}, ordered by {@code lease_deadline_ms ASC}.
+     * Lists Flows whose worker holds them although the lease has ended: a crash, or a lease that is
+     * too short. They are taken over by themselves as long as some worker claims, so a list that
+     * stays full means that no worker is running. The records come without lease tokens and
+     * payloads. Read one with {@link #get(String, String)}, or its payload with {@link
+     * #valueMGet(List)}.
      *
-     * @param type non-blank Flow type name
-     * @param partitionKey required non-blank partition key
-     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
-     * @param olderThanMs optional minimum lease expiration age in milliseconds (defaults to {@code
-     *     0})
-     * @param nowMs optional reference timestamp in milliseconds (defaults to current epoch millis)
-     * @return matching stuck Flow records
-     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     * <p>An alarm for videos that nobody has taken over for a minute:
+     *
+     * <pre>{@code
+     * List<FlowRecord> stuck = client.stuck("encode-video", "studio", 20, 60_000L, null);
+     * if (!stuck.isEmpty()) {
+     *     System.err.println(stuck.size() + " videos are stuck, is a worker running?");
+     * }
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param partitionKey the partition to look in; it is required. The server looks through one
+     *     partition at a time
+     * @param count how many at most, 1 to 100; 0 means 100
+     * @param olderThanMs only leases that ended at least this long ago, in milliseconds; {@code
+     *     null} means 0
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of
+     *     this machine
+     * @return the Flows, the longest stuck first; empty when there are none
+     * @throws IllegalArgumentException if a name or the partition key is blank, or the count is out
+     *     of range
+     * @throws FlowQueryException if the server refuses the query
      */
     public List<FlowRecord> stuck(
             String type, String partitionKey, int count, Long olderThanMs, Long nowMs) {
@@ -2080,12 +3433,26 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads durable lifecycle history entries for a Flow via {@code FLOW.HISTORY}.
+     * Reads what happened to a Flow: when it was created, claimed, retried, and by whom. Look here
+     * first when a Flow did not do what you expect.
      *
-     * @param id required non-blank Flow id
-     * @param partitionKey optional partition key
-     * @param count maximum history entries to return (must be positive)
-     * @return ordered list of history event entries returned by the server
+     * <pre>{@code
+     * for (Object entry : client.history("order-1001", "customer-7", 20)) {
+     *     List<?> event = (List<?>) entry;
+     *     Map<?, ?> fields = (Map<?, ?>) event.get(1);
+     *     System.out.println(new String((byte[]) event.get(0), StandardCharsets.UTF_8) + " "
+     *             + new String((byte[]) fields.get("event"), StandardCharsets.UTF_8));
+     * }
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @param count how many events at most, 1 to 10,000; when there are more you get the newest
+     * @return the events, oldest first. Each is a list of its id and a {@link Map} of fields;
+     *     <strong>all of it is text in undecoded {@code byte[]}</strong>, numbers too. Empty when
+     *     there is no such Flow in this partition
+     * @throws IllegalArgumentException if the count is not positive
      */
     public List<Object> history(String id, String partitionKey, int count) {
         return history(
@@ -2093,13 +3460,23 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads durable lifecycle history entries for a Flow via {@code FLOW.HISTORY} with explicit
-     * range, filter, ordering, and payload options.
+     * Reads a part of what happened to a Flow, for example only its failed tries, with their
+     * errors.
      *
-     * @param id required non-blank Flow id
-     * @param options history query options (range bounds, reverse ordering, event/worker filters,
-     *     named values, and payload byte cap)
-     * @return ordered list of history event entries returned by the server
+     * <pre>{@code
+     * List<Object> tries = client.history("order-1001", HistoryOptions.builder()
+     *         .partitionKey("customer-7")
+     *         .event("retry")
+     *         .values(true)
+     *         .build());
+     * System.out.println(tries.size() + " tries failed");
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param options which events
+     * @return the events, each a list of its id and a {@link Map} of fields, all of it text in
+     *     undecoded {@code byte[]}. Empty when there is no such Flow in this partition, or no such
+     *     event
      */
     public List<Object> history(String id, HistoryOptions options) {
         FlowValidation.requireText(id, "flow id");
@@ -2121,10 +3498,49 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.list(command(cmd));
     }
 
+    /**
+     * Counts the Flows of a type in every state at once. It counts only Flows that were created
+     * without a partition; use {@link FlowInsights#stats(String, FlowInsights.StatsOptions)} for a
+     * partition.
+     *
+     * <pre>{@code
+     * Map<String, Object> mails = client.flowInfo("send-email");
+     * System.out.println(mails.get("queued") + " wait, " + mails.get("failed") + " failed");
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @return {@code queued}, {@code running}, {@code completed}, {@code failed}, {@code cancelled}
+     *     and {@code inflight}, each a {@link Long}, and {@code type}
+     */
     public Map<String, Object> flowInfo(String type) {
         return Resp.parseKv(command("FLOW.INFO", type));
     }
 
+    /**
+     * Starts children of a Flow with the server's defaults. <strong>Both servers refuse this short
+     * form today</strong>: a parent must say to which states it goes afterwards, and only {@link
+     * #spawnChildren(SpawnChildrenOptions)} can say that. Use that one.
+     *
+     * <pre>{@code
+     * client.spawnChildren(SpawnChildrenOptions.builder(
+     *                 "order-1001", List.of(new ChildSpec("order-1001-rome", "pack-parcel", "lamp")))
+     *         .partitionKey("customer-7")
+     *         .fencingToken(0)
+     *         .waitState("packing")
+     *         .success("packed")
+     *         .failure("needs-help")
+     *         .build());
+     * }</pre>
+     *
+     * @param parentFlowId the Flow that starts the children
+     * @param children the children
+     * @param partitionKey the parent's partition
+     * @param leaseToken the token of your claim of the parent; {@code null} when nobody holds it
+     * @param fencingToken the parent's fencing token
+     * @return {@code OK} as {@code byte[]}
+     * @throws NativeServerException always, with "exhaust_to must include success and failure
+     *     states"
+     */
     public Object spawnChildren(
             String parentFlowId,
             List<ChildSpec> children,
@@ -2141,6 +3557,39 @@ public final class FerricStoreClient implements AutoCloseable {
         return spawnChildren(builder.build());
     }
 
+    /**
+     * Starts children of a Flow and lets the Flow wait for them, in one step: all of it happens or
+     * nothing. The parent goes on by itself when the last child has ended.
+     *
+     * <p>In a {@link WorkflowHandler}, return {@link Outcomes#waitForChildren(List, String, String,
+     * String)} instead.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     client.spawnChildren(SpawnChildrenOptions.builder(order.id(), List.of(
+     *                     new ChildSpec(order.id() + "-rome", "pack-parcel", "lamp"),
+     *                     new ChildSpec(order.id() + "-oslo", "pack-parcel", "chair")))
+     *             .partitionKey(order.partitionKey())
+     *             .leaseToken(order.leaseToken())
+     *             .fencingToken(order.fencingToken())
+     *             .waitState("packing")
+     *             .success("packed")
+     *             .failure("needs-help")
+     *             .build());
+     * }
+     * }</pre>
+     *
+     * @param options the parent, the children, and what the parent does afterwards
+     * @return {@code OK} as {@code byte[]}
+     * @throws FlowAlreadyExistsException if the id of a child is taken
+     * @throws NativeServerException if something required is missing, a child is in a partition
+     *     that is kept elsewhere ({@code CROSSSLOT}), or the parent has a group with this name
+     *     already
+     * @throws IllegalArgumentException if only some of the children name a partition
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Object spawnChildren(SpawnChildrenOptions options) {
         return command(spawnChildrenCommand(options));
     }
@@ -2150,14 +3599,40 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads one of a parent's child groups: each child's status and its decoded result or error,
-     * ordered by child id. Returns null when the parent or the group does not exist.
+     * Reads how far the children of a Flow are, with the result or error of each.
+     *
+     * <pre>{@code
+     * ChildGroupResults parcels = client.childResults("order-1001", "customer-7", null);
+     * if (parcels != null) {
+     *     parcels.children().forEach(parcel ->
+     *             System.out.println(parcel.id() + ": " + parcel.status() + " " + parcel.result()));
+     * }
+     * }</pre>
+     *
+     * @param parentFlowId the Flow that started the children
+     * @param partitionKey the parent's partition; {@code null} for a Flow created without one
+     * @param groupId the name of the group; {@code null} means {@code default}
+     * @return the group, or {@code null} when there is no such Flow or group
      */
     public ChildGroupResults childResults(
             String parentFlowId, String partitionKey, String groupId) {
         return childResults(parentFlowId, partitionKey, groupId, null);
     }
 
+    /**
+     * Reads how far the children of a Flow are, but leaves out large results.
+     *
+     * <pre>{@code
+     * ChildGroupResults parcels = client.childResults("order-1001", "customer-7", null, 10_000L);
+     * }</pre>
+     *
+     * @param parentFlowId the Flow that started the children
+     * @param partitionKey the parent's partition; {@code null} for a Flow created without one
+     * @param groupId the name of the group; {@code null} means {@code default}
+     * @param maxBytes the largest result or error to bring; {@code null} for no limit. One that is
+     *     larger comes as a map with {@code ref}, {@code value_size} and {@code value_omitted}
+     * @return the group, or {@code null} when there is no such Flow or group
+     */
     public ChildGroupResults childResults(
             String parentFlowId, String partitionKey, String groupId, Long maxBytes) {
         List<Object> cmd = args("FLOW.GET", parentFlowId);
@@ -2238,6 +3713,26 @@ public final class FerricStoreClient implements AutoCloseable {
         return cmd;
     }
 
+    /**
+     * Sets the rules for a kind of work: how often to retry, how long to keep finished Flows, which
+     * attributes to search by. Do it once when your program starts. Setting the same rules again
+     * changes nothing.
+     *
+     * <p>Mails are worth ten tries, up to an hour apart:
+     *
+     * <pre>{@code
+     * client.installPolicy("send-email", FlowPolicyOptions.builder()
+     *         .retry(new RetryPolicy(10, "exponential", 1_000L, 3_600_000L, 20, "failed"))
+     *         .build());
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param options the rules; rules that you do not name stay as they are
+     * @return the rules as they are now, as a {@link Map}. Text in the answer is undecoded {@code
+     *     byte[]}.
+     * @throws NativeServerException if a rule is out of range, or {@link
+     *     FlowPolicyOptions.Builder#expectedGeneration(long)} does not fit
+     */
     public Object installPolicy(String type, FlowPolicyOptions options) {
         List<Object> cmd = args("FLOW.POLICY.SET", type);
         append(cmd, "EXPECTED_GENERATION", options.expectedGeneration());
@@ -2282,12 +3777,60 @@ public final class FerricStoreClient implements AutoCloseable {
         return mode == null ? null : mode.name();
     }
 
+    /**
+     * Reads the rules for a kind of work.
+     *
+     * <pre>{@code
+     * Map<?, ?> retry = (Map<?, ?>) client.policyGet("send-email", null).get("retry");
+     * System.out.println("retries: " + retry.get("max_retries"));
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param state the rules that count in this state; {@code null} for the type itself
+     * @return the rules; the server's defaults and a {@code generation} of 0 when none were set.
+     *     Text in the answer is undecoded {@code byte[]}.
+     */
     public Map<String, Object> policyGet(String type, String state) {
         List<Object> cmd = args("FLOW.POLICY.GET", type);
         append(cmd, "STATE", state);
         return Resp.parseKv(command(cmd));
     }
 
+    /**
+     * Writes down that you are about to do something outside, such as charging a card, so a second
+     * worker can see it if you crash. Then do it, giving the other system the same idempotency key,
+     * and call {@link #effectConfirm(String, String, EffectStatusOptions)} or {@link
+     * #effectFail(String, String, EffectStatusOptions)}.
+     *
+     * <p>Look at {@code decision} in the answer. {@code reserved}: you are the first, do it. {@code
+     * already_reserved}: an earlier try got this far, so ask the other system whether it happened;
+     * {@code status} is {@code confirmed} when it certainly did.
+     *
+     * <pre>{@code
+     * for (FlowRecord order : client.claimDue(
+     *         ClaimDueOptions.builder("ship-order", "w1").state("paid").partitionKey("ANY").build())) {
+     *     Map<String, Object> charge = client.effectReserve(order.id(), "charge", "payment",
+     *             EffectReserveOptions.builder(order.leaseToken(), order.fencingToken())
+     *                     .partitionKey(order.partitionKey())
+     *                     .operationDigest("40.00 EUR")
+     *                     .idempotencyKey(order.id() + "-charge")
+     *                     .build());
+     *     String decision = new String((byte[]) charge.get("decision"), StandardCharsets.UTF_8);
+     *     System.out.println(decision.equals("reserved") ? "charge now" : "charged before?");
+     * }
+     * }</pre>
+     *
+     * @param id the Flow; you must hold it
+     * @param effectKey the effect's name in this Flow, such as {@code charge}
+     * @param effectType what kind it is, such as {@code payment}
+     * @param options your tokens, what exactly will be done, and the idempotency key
+     * @return the effect, with {@code decision} and {@code status}. Text in the answer is undecoded
+     *     {@code byte[]}.
+     * @throws NativeServerException if the effect was reserved before with another digest, or
+     *     something required is missing
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Map<String, Object> effectReserve(
             String id, String effectKey, String effectType, EffectReserveOptions options) {
         FlowValidation.requireText(id, "flow id");
@@ -2305,21 +3848,128 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.parseKv(command(cmd));
     }
 
+    /**
+     * Says that a reserved effect was done. Saying it twice is fine.
+     *
+     * <pre>{@code
+     * FlowRecord order = client.startAndClaim(
+     *         StartAndClaimOptions.builder("order-1004", "ship-order", "paid", "w1").build());
+     * client.effectReserve(order.id(), "charge", "payment",
+     *         EffectReserveOptions.builder(order.leaseToken(), order.fencingToken())
+     *                 .partitionKey(order.partitionKey())
+     *                 .operationDigest("40.00 EUR")
+     *                 .idempotencyKey(order.id() + "-charge")
+     *                 .build());
+     * client.effectConfirm(order.id(), "charge", EffectStatusOptions.builder()
+     *         .partitionKey(order.partitionKey())
+     *         .lease(order.leaseToken(), order.fencingToken())
+     *         .externalId("ch_9")
+     *         .build());
+     * }</pre>
+     *
+     * @param id the Flow; you must hold it
+     * @param effectKey the effect's name in this Flow
+     * @param options your tokens, and what the other system calls it
+     * @return the effect; {@code decision} is {@code confirmed}, or {@code already_applied} the
+     *     second time. Text in the answer is undecoded {@code byte[]}.
+     * @throws NativeServerException if the effect has another outcome already, or was never
+     *     reserved
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Map<String, Object> effectConfirm(
             String id, String effectKey, EffectStatusOptions options) {
         return effectStatus("FLOW.EFFECT.CONFIRM", id, effectKey, options);
     }
 
+    /**
+     * Says that a reserved effect was tried and did not happen. This is final: reserve one with
+     * another key to try something else.
+     *
+     * <pre>{@code
+     * FlowRecord order = client.startAndClaim(
+     *         StartAndClaimOptions.builder("order-1005", "ship-order", "paid", "w1").build());
+     * client.effectReserve(order.id(), "receipt-mail", "mail",
+     *         EffectReserveOptions.builder(order.leaseToken(), order.fencingToken())
+     *                 .partitionKey(order.partitionKey())
+     *                 .operationDigest("receipt to ada@example.com")
+     *                 .idempotencyKey(order.id() + "-receipt")
+     *                 .build());
+     * client.effectFail(order.id(), "receipt-mail", EffectStatusOptions.builder()
+     *         .partitionKey(order.partitionKey())
+     *         .lease(order.leaseToken(), order.fencingToken())
+     *         .error("the address bounced")
+     *         .build());
+     * }</pre>
+     *
+     * @param id the Flow; you must hold it
+     * @param effectKey the effect's name in this Flow
+     * @param options your tokens, and what went wrong
+     * @return the effect; {@code status} is {@code failed}. Text in the answer is undecoded {@code
+     *     byte[]}.
+     * @throws NativeServerException if the effect has another outcome already, or was never
+     *     reserved
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Map<String, Object> effectFail(
             String id, String effectKey, EffectStatusOptions options) {
         return effectStatus("FLOW.EFFECT.FAIL", id, effectKey, options);
     }
 
+    /**
+     * Says that a reserved effect was undone before it was confirmed, such as a room that was held
+     * and let go. An effect that is confirmed is final: reserve a new one, such as {@code refund},
+     * for undoing it.
+     *
+     * <pre>{@code
+     * FlowRecord trip = client.startAndClaim(
+     *         StartAndClaimOptions.builder("trip-4", "book-trip", "holding", "w1").build());
+     * client.effectReserve(trip.id(), "hold-room", "booking",
+     *         EffectReserveOptions.builder(trip.leaseToken(), trip.fencingToken())
+     *                 .partitionKey(trip.partitionKey())
+     *                 .operationDigest("room 12, 2 nights")
+     *                 .idempotencyKey(trip.id() + "-room")
+     *                 .build());
+     * client.effectCompensate(trip.id(), "hold-room", EffectStatusOptions.builder()
+     *         .partitionKey(trip.partitionKey())
+     *         .lease(trip.leaseToken(), trip.fencingToken())
+     *         .reason("the flight was full")
+     *         .build());
+     * }</pre>
+     *
+     * @param id the Flow; you must hold it
+     * @param effectKey the effect's name in this Flow
+     * @param options your tokens, and why
+     * @return the effect; {@code status} is {@code compensated}. Text in the answer is undecoded
+     *     {@code byte[]}.
+     * @throws NativeServerException if the effect has an outcome already, or was never reserved
+     * @throws StaleLeaseException if you do not hold the Flow any more, because your lease ended
+     *     and another worker took it
+     */
     public Map<String, Object> effectCompensate(
             String id, String effectKey, EffectStatusOptions options) {
         return effectStatus("FLOW.EFFECT.COMPENSATE", id, effectKey, options);
     }
 
+    /**
+     * Reads one effect of a Flow. You need not hold the Flow.
+     *
+     * <p>Was the card charged?
+     *
+     * <pre>{@code
+     * Map<String, Object> charge = client.effectGet("order-1001", "charge", "customer-7");
+     * boolean charged = charge != null
+     *         && "confirmed".equals(new String((byte[]) charge.get("status"), StandardCharsets.UTF_8));
+     * }</pre>
+     *
+     * @param id the Flow
+     * @param effectKey the effect's name in this Flow
+     * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
+     *     without one
+     * @return the effect, or {@code null} when it was never reserved. Text in the answer is
+     *     undecoded {@code byte[]}.
+     */
     public Map<String, Object> effectGet(String id, String effectKey, String partitionKey) {
         FlowValidation.requireText(id, "flow id");
         FlowValidation.requireText(effectKey, "effect key");
@@ -2350,6 +4000,21 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.parseKv(command(cmd));
     }
 
+    /**
+     * Removes ended Flows whose time is up, now. The server does this by itself, so you need it
+     * only in tests or to free space at once.
+     *
+     * <pre>{@code
+     * Map<String, Object> removed = client.retentionCleanup(1_000, null);
+     * System.out.println(removed.get("flows") + " old Flows removed");
+     * }</pre>
+     *
+     * @param limit how many Flows at most; {@code null} for the server's default
+     * @param nowMs "now" in milliseconds since 1970, for tests; {@code null} means the clock of the
+     *     server
+     * @return how much was removed: {@code flows}, {@code history}, {@code values} and more, each a
+     *     {@link Long}
+     */
     public Map<String, Object> retentionCleanup(Integer limit, Long nowMs) {
         List<Object> cmd = args("FLOW.RETENTION_CLEANUP");
         append(cmd, "LIMIT", limit);

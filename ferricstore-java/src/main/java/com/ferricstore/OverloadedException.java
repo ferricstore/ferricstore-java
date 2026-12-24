@@ -4,9 +4,9 @@ package com.ferricstore;
  * The server is too busy for this command right now and did not carry it out. Wait a moment and
  * send it again.
  *
- * <p>Workers of this SDK wait and try again by themselves. In your own code wait at least {@link
- * #retryAfterMs()}, and longer after each new refusal. {@link #getCause()} is the server's own
- * answer.
+ * <p>A native client has then waited and tried twice more by itself, when the server said that this
+ * is safe; an HTTP client has not. Wait at least {@link #retryAfterMs()}, and longer after each new
+ * refusal. {@link #getCause()} is the server's own answer.
  *
  * <pre>{@code
  * try {

@@ -1,9 +1,18 @@
 package com.ferricstore;
 
 /**
- * What a worker's drain did.
+ * What happened when a worker was drained.
  *
- * @param released how many Flows it handed back
- * @param timedOut whether it interrupted handlers that still ran when its time was up
+ * <pre>{@code
+ * QueueWorkerSession session = new QueueClient(client).queue("send-email")
+ *         .worker("mailer-1").openSession(mail -> "sent");
+ * WorkerDrainResult stopped = session.drain();
+ * if (stopped.timedOut()) {
+ *     System.err.println("some handlers did not finish in time");
+ * }
+ * }</pre>
+ *
+ * @param released how many Flows were handed back
+ * @param timedOut {@code true} if handlers were interrupted because the time was up
  */
 public record WorkerDrainResult(int released, boolean timedOut) {}

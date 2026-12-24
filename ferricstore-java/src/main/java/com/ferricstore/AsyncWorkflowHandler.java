@@ -2,15 +2,25 @@ package com.ferricstore;
 
 import java.util.concurrent.CompletionStage;
 
-/** A non-blocking workflow handler used by {@link Workflow#stateAsync}. */
+/**
+ * Your code for one state of a workflow, when it ends later: it calls other systems without
+ * blocking a thread. Register it with {@link Workflow#stateAsync(String, AsyncWorkflowHandler)}.
+ *
+ * <pre>{@code
+ * AsyncWorkflowHandler buyLabel = ctx -> CompletableFuture
+ *         .supplyAsync(() -> "label for " + ctx.id())
+ *         .thenApply(label -> Outcomes.transition("labelled", label));
+ * }</pre>
+ */
 @FunctionalInterface
 public interface AsyncWorkflowHandler {
     /**
-     * Handles one claimed workflow without blocking the worker thread.
+     * Starts one step.
      *
-     * @param context the claimed workflow context
-     * @return the outcome to persist after the asynchronous work completes
-     * @throws Exception if the handler cannot be started
+     * @param context the Flow, its payload and its steps
+     * @return a stage that ends with what the Flow does next; when it fails, the step is tried
+     *     again
+     * @throws Exception if the step could not be started; it is tried again
      */
     CompletionStage<Outcome> handle(WorkflowContext context) throws Exception;
 }

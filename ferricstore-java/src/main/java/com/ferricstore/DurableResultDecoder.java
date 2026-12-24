@@ -1,17 +1,23 @@
 package com.ferricstore;
 
 /**
- * Decodes a journaled durable-step result into the caller's Java type.
+ * Makes your type from the stored result of a step. You need one only for types that a class cannot
+ * name, such as {@code List<Order>}; otherwise pass the class.
  *
- * @param <T> decoded result type
+ * <pre>{@code
+ * DurableResultDecoder<Integer> grams =
+ *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+ * }</pre>
+ *
+ * @param <T> your type
  */
 @FunctionalInterface
 public interface DurableResultDecoder<T> {
     /**
-     * Decodes the exact bytes stored by FerricStore.
+     * Makes your type from the bytes.
      *
-     * @param encoded stored result bytes
-     * @return the decoded result
+     * @param encoded what the client's codec made of the result
+     * @return the result
      */
     T decode(byte[] encoded);
 }
