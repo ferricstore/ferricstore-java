@@ -12,7 +12,9 @@ import static com.ferricstore.CommandArgs.args;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -26,6 +28,7 @@ import java.util.function.Supplier;
 
 public final class FerricStoreClient implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int MAX_FLOW_QUERY_BYTES = 16 * 1024;
     private final CommandExecutor executor;
     private final AutoCloseable closeable;
     private final Codec codec;
@@ -190,21 +193,58 @@ public final class FerricStoreClient implements AutoCloseable {
         return executor.pipelineAsync(commands.stream().map(FerricStoreClient::copyArgs).toList());
     }
 
-    /** Executes an FQL1 query and returns its complete versioned result envelope. */
+    /**
+     * Executes an FQL1 query via {@code FLOW.QUERY} and returns its versioned result envelope.
+     *
+     * <p>Collection queries ({@code RETURN RECORDS}) and counts ({@code RETURN COUNT}) on {@code
+     * FROM runs} require exactly one {@code partition_key = @param} equality predicate. Point reads
+     * ({@code RETURN RECORD}) and {@code FROM events} queries require {@code run_id = @id}. Queries
+     * may also be prefixed with {@code EXPLAIN} or {@code EXPLAIN ANALYZE} (without {@code
+     * CURSOR}).
+     *
+     * @param query non-blank FQL1 query string (at most 16,384 UTF-8 bytes)
+     * @param params bind parameter map without {@code @} prefixes; {@code null} is treated as an
+     *     empty map
+     * @return versioned result envelope (typically {@code ferric.flow.query.result/v1})
+     * @throws IllegalArgumentException if {@code query} is blank or exceeds 16 KiB, or if {@code
+     *     params} contains a blank key or {@code null} value
+     * @throws FlowQueryException if the server rejects the query with a structured FQL1 or query
+     *     engine diagnostic
+     */
     public Map<String, Object> flowQuery(String query, Map<String, ?> params) {
-        if (query == null || query.isBlank()) {
-            throw new IllegalArgumentException("Flow query must not be blank");
+        validateFlowQuery(query);
+        Map<String, Object> normalizedParams = normalizeFlowQueryParams(params);
+        try {
+            return Resp.map(executor.flowQuery(query, normalizedParams));
+        } catch (RuntimeException error) {
+            throw FlowQueryException.translate(error);
         }
-        return Resp.map(executor.flowQuery(query, Map.copyOf(params)));
     }
 
-    /** Executes an FQL1 query without blocking for its response. */
+    /**
+     * Executes an FQL1 query via {@code FLOW.QUERY} without blocking for its response.
+     *
+     * <p>Validation errors are thrown synchronously; server-side query diagnostics complete the
+     * returned future exceptionally with {@link FlowQueryException}.
+     *
+     * @param query non-blank FQL1 query string (at most 16,384 UTF-8 bytes)
+     * @param params bind parameter map without {@code @} prefixes; {@code null} is treated as an
+     *     empty map
+     * @return future resolving to the versioned query result envelope
+     * @throws IllegalArgumentException if {@code query} is blank or exceeds 16 KiB, or if {@code
+     *     params} contains a blank key or {@code null} value
+     */
     public CompletableFuture<Map<String, Object>> flowQueryAsync(
             String query, Map<String, ?> params) {
-        if (query == null || query.isBlank()) {
-            throw new IllegalArgumentException("Flow query must not be blank");
+        validateFlowQuery(query);
+        Map<String, Object> normalizedParams = normalizeFlowQueryParams(params);
+        CompletableFuture<Object> future;
+        try {
+            future = executor.flowQueryAsync(query, normalizedParams);
+        } catch (RuntimeException error) {
+            return AsyncFutures.failed(FlowQueryException.translate(error));
         }
-        return AsyncFutures.map(executor.flowQueryAsync(query, Map.copyOf(params)), Resp::map);
+        return AsyncFutures.map(future, Resp::map, FlowQueryException::translateThrowable);
     }
 
     public KeyValueStore kv() {
@@ -1252,6 +1292,17 @@ public final class FerricStoreClient implements AutoCloseable {
         return Resp.optionalRecord(command(cmd), codec);
     }
 
+    /**
+     * Lists durable runs of {@code type} in {@code partitionKey} and {@code state} (defaults to
+     * {@code "queued"} when {@code state} is {@code null}), ordered by {@code updated_at_ms ASC}.
+     *
+     * @param type non-blank Flow type name
+     * @param state optional state name; defaults to {@code "queued"} when {@code null}
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return matching Flow records decoded with the client codec
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> list(String type, String state, String partitionKey, int count) {
         return queryRecords(FlowQueries.list(type, state, partitionKey, count));
     }
@@ -1283,29 +1334,94 @@ public final class FerricStoreClient implements AutoCloseable {
         return record;
     }
 
+    /**
+     * Lists terminal runs ({@code completed}, {@code failed}, or {@code cancelled}) for {@code
+     * type} in {@code partitionKey}, ordered by {@code updated_at_ms ASC}.
+     *
+     * @param type non-blank Flow type name
+     * @param state {@code "completed"}, {@code "failed"}, {@code "cancelled"}, {@code "any"}, or
+     *     {@code null} for all terminal states
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return matching terminal Flow records
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> terminals(String type, String state, String partitionKey, int count) {
         return queryRecords(FlowQueries.terminals(type, state, partitionKey, count));
     }
 
+    /**
+     * Lists failed runs for {@code type} in {@code partitionKey}, ordered by {@code updated_at_ms
+     * ASC}.
+     *
+     * @param type non-blank Flow type name
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return failed Flow records
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> failures(String type, String partitionKey, int count) {
         return queryRecords(FlowQueries.failures(type, partitionKey, count));
     }
 
+    /**
+     * Lists child runs with {@code parent_flow_id = parentFlowId} in {@code partitionKey}, ordered
+     * by {@code updated_at_ms DESC}.
+     *
+     * @param parentFlowId required non-blank parent Flow id
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return matching child Flow records
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> byParent(String parentFlowId, String partitionKey, int count) {
         return queryRecords(
                 FlowQueries.lineage("parent_flow_id", parentFlowId, partitionKey, count, "DESC"));
     }
 
+    /**
+     * Lists runs sharing {@code root_flow_id = rootFlowId} in {@code partitionKey}, ordered by
+     * {@code updated_at_ms ASC}.
+     *
+     * @param rootFlowId required non-blank root Flow id
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return matching Flow records in the root tree
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> byRoot(String rootFlowId, String partitionKey, int count) {
         return queryRecords(
                 FlowQueries.lineage("root_flow_id", rootFlowId, partitionKey, count, "ASC"));
     }
 
+    /**
+     * Lists runs matching {@code correlation_id = correlationId} in {@code partitionKey}, ordered
+     * by {@code updated_at_ms DESC}.
+     *
+     * @param correlationId required non-blank correlation id
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @return matching correlated Flow records
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> byCorrelation(String correlationId, String partitionKey, int count) {
         return queryRecords(
                 FlowQueries.lineage("correlation_id", correlationId, partitionKey, count, "DESC"));
     }
 
+    /**
+     * Lists {@code running} runs whose {@code lease_deadline_ms} expired at or before {@code nowMs
+     * - olderThanMs} in {@code partitionKey}, ordered by {@code lease_deadline_ms ASC}.
+     *
+     * @param type non-blank Flow type name
+     * @param partitionKey required non-blank partition key
+     * @param count maximum records to return ({@code 1..=100}, or {@code 0} for the default 100)
+     * @param olderThanMs optional minimum lease expiration age in milliseconds (defaults to {@code
+     *     0})
+     * @param nowMs optional reference timestamp in milliseconds (defaults to current epoch millis)
+     * @return matching stuck Flow records
+     * @throws FlowQueryException if the server rejects the underlying {@code FLOW.QUERY}
+     */
     public List<FlowRecord> stuck(
             String type, String partitionKey, int count, Long olderThanMs, Long nowMs) {
         long effectiveNow = nowMs == null ? nowMs() : nowMs;
@@ -1314,11 +1430,28 @@ public final class FerricStoreClient implements AutoCloseable {
                 FlowQueries.stuck(type, partitionKey, count, effectiveAge, effectiveNow));
     }
 
+    /**
+     * Reads durable lifecycle history entries for a Flow via {@code FLOW.HISTORY}.
+     *
+     * @param id required non-blank Flow id
+     * @param partitionKey optional partition key
+     * @param count maximum history entries to return (must be positive)
+     * @return ordered list of history event entries returned by the server
+     */
     public List<Object> history(String id, String partitionKey, int count) {
         return history(
                 id, HistoryOptions.builder().partitionKey(partitionKey).count(count).build());
     }
 
+    /**
+     * Reads durable lifecycle history entries for a Flow via {@code FLOW.HISTORY} with explicit
+     * range, filter, ordering, and payload options.
+     *
+     * @param id required non-blank Flow id
+     * @param options history query options (range bounds, reverse ordering, event/worker filters,
+     *     named values, and payload byte cap)
+     * @return ordered list of history event entries returned by the server
+     */
     public List<Object> history(String id, HistoryOptions options) {
         FlowValidation.requireText(id, "flow id");
         List<Object> cmd = args("FLOW.HISTORY", id, "COUNT", options.count());
@@ -2006,6 +2139,36 @@ public final class FerricStoreClient implements AutoCloseable {
     private static IllegalArgumentException unsupportedScheme() {
         return new IllegalArgumentException(
                 "FerricStore SDK URLs must use ferric://, ferrics://, http://, or https://");
+    }
+
+    private static void validateFlowQuery(String query) {
+        if (query == null || query.isBlank()) {
+            throw new IllegalArgumentException("Flow query must not be blank");
+        }
+        if (query.getBytes(StandardCharsets.UTF_8).length > MAX_FLOW_QUERY_BYTES) {
+            throw new IllegalArgumentException(
+                    "Flow query must not exceed " + MAX_FLOW_QUERY_BYTES + " UTF-8 bytes");
+        }
+    }
+
+    private static Map<String, Object> normalizeFlowQueryParams(Map<String, ?> params) {
+        if (params == null || params.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> copy = new LinkedHashMap<>();
+        params.forEach(
+                (name, value) -> {
+                    if (name == null || name.isBlank()) {
+                        throw new IllegalArgumentException(
+                                "Flow query parameter names must not be blank");
+                    }
+                    if (value == null) {
+                        throw new IllegalArgumentException(
+                                "Flow query parameter '" + name + "' must not be null");
+                    }
+                    copy.put(name, value);
+                });
+        return Collections.unmodifiableMap(copy);
     }
 
     private List<FlowRecord> queryRecords(FlowQueries.Request request) {

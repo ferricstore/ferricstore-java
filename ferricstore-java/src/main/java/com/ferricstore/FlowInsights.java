@@ -49,10 +49,27 @@ public final class FlowInsights {
         return Resp.maps(executor.execute(command));
     }
 
+    /**
+     * Returns metadata and readiness status for all server-managed {@code FLOW.QUERY} indexes.
+     *
+     * @return key-value map describing configured query indexes
+     * @throws FlowQueryException if the server rejects the query-index inspection with a structured
+     *     query error
+     */
     public Map<String, Object> queryIndexes() {
         return queryIndexes(null);
     }
 
+    /**
+     * Returns metadata and readiness status for a specific {@code FLOW.QUERY} index, or all indexes
+     * when {@code indexId} is {@code null}.
+     *
+     * @param indexId optional index identifier; {@code null} to list all query indexes
+     * @return key-value map describing the requested query index or all indexes
+     * @throws IllegalArgumentException if {@code indexId} is blank or has an invalid format
+     * @throws FlowQueryException if the server rejects the query-index inspection with a structured
+     *     query error
+     */
     public Map<String, Object> queryIndexes(String indexId) {
         List<Object> command = args(FlowCommand.QUERY_INDEXES.wireName());
         if (indexId != null) {
@@ -62,7 +79,11 @@ public final class FlowInsights {
             }
             command.add(indexId);
         }
-        return Resp.parseKv(executor.execute(command));
+        try {
+            return Resp.parseKv(executor.execute(command));
+        } catch (RuntimeException error) {
+            throw FlowQueryException.translate(error);
+        }
     }
 
     private static void appendReadOptions(List<Object> command, ReadOptions options) {
