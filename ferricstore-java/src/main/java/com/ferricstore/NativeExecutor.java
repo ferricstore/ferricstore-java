@@ -1381,17 +1381,21 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             if (query == null || query.isBlank()) {
                 throw new IllegalArgumentException("Flow query must not be blank");
             }
-            Objects.requireNonNull(params, "query params");
             Map<String, Object> typedParams = new LinkedHashMap<>();
-            params.forEach(
-                    (name, value) -> {
-                        if (name == null || name.isBlank()) {
-                            throw new IllegalArgumentException(
-                                    "Flow query parameter names must not be blank");
-                        }
-                        typedParams.put(
-                                name, Objects.requireNonNull(value, "query parameter value"));
-                    });
+            if (params != null) {
+                params.forEach(
+                        (name, value) -> {
+                            if (name == null || name.isBlank()) {
+                                throw new IllegalArgumentException(
+                                        "Flow query parameter names must not be blank");
+                            }
+                            if (value == null) {
+                                throw new IllegalArgumentException(
+                                        "Flow query parameter '" + name + "' must not be null");
+                            }
+                            typedParams.put(name, value);
+                        });
+            }
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("version", "FQL1");
             payload.put("query", query);

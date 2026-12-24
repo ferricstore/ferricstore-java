@@ -126,11 +126,23 @@ final class AsyncFutures {
 
     static <S, T> CompletableFuture<T> map(
             CompletableFuture<S> source, Function<? super S, ? extends T> mapper) {
+        return map(source, mapper, Function.identity());
+    }
+
+    static <S, T> CompletableFuture<T> map(
+            CompletableFuture<S> source,
+            Function<? super S, ? extends T> mapper,
+            Function<? super Throwable, ? extends Throwable> errorMapper) {
         CompletableFuture<T> result = new CompletableFuture<>();
         source.whenComplete(
                 (value, failure) -> {
                     if (failure != null) {
-                        result.completeExceptionally(unwrap(failure));
+                        Throwable unwrapped = unwrap(failure);
+                        try {
+                            result.completeExceptionally(errorMapper.apply(unwrapped));
+                        } catch (RuntimeException error) {
+                            result.completeExceptionally(error);
+                        }
                         return;
                     }
                     try {

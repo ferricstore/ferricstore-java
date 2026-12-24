@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `FlowQueryException`: a refused FQL1 query says what is wrong. The message carries the server's
+  code, position, detail and hint, and `code()`, `detail()`, `hint()`, `position()`
+  (`FlowQueryErrorPosition`, counted from 1) and `context()` give them one by one. `flowQuery`,
+  `flowQueryAsync`, `queryIndexes` and the ready-made queries (`list`, `terminals`, `failures`,
+  `stuck`, `byParent`, `byRoot`, `byCorrelation`) throw it.
+- **Changes what you catch**: these calls used to throw a refused query as `NativeServerException` or
+  `HttpCommandException`. That answer is now the `getCause()` of the `FlowQueryException`. All three
+  extend `FerricStoreException`. An overloaded server still throws `OverloadedException`.
+- `flowQuery` and `flowQueryAsync` take `null` for no parameters, name the parameter whose value is
+  `null`, and refuse a query above 16 KiB before it is sent.
+- The README explains FQL1 with its common mistakes, `FLOW.HISTORY`, and how to run an embedded
+  `ferricstore2` node.
+
 ## 0.8.0 - 2026-12-23
 
 - Release claimed Flows (`ferricstore2` 0.2.11+): `FerricStoreClient.release` (`ReleaseOptions`) and

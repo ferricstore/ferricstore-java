@@ -119,8 +119,24 @@
       <Class name="com.ferricstore.WorkflowWorker" />
       <Class name="com.ferricstore.DurableStepTest$ScriptedExecutor" />
       <Class name="com.ferricstore.FerricStoreWorkerTest$WorkerExecutor" />
+      <Class name="com.ferricstore.FlowQueryExceptionTest$FailingExecutor" />
       <Class name="com.ferricstore.WorkflowDurableStepTest$WorkerExecutor" />
       <Class name="~com\.ferricstore\.examples\.ProtocolWorkflowBenchmark.*" />
+    </Or>
+  </Match>
+
+  <!-- A refused query is rethrown as FlowQueryException, any other failure as it came. -->
+  <Match>
+    <Bug pattern="THROWS_METHOD_THROWS_RUNTIMEEXCEPTION" />
+    <Or>
+      <And>
+        <Class name="com.ferricstore.FerricStoreClient" />
+        <Method name="flowQuery" />
+      </And>
+      <And>
+        <Class name="com.ferricstore.FlowInsights" />
+        <Method name="queryIndexes" />
+      </And>
     </Or>
   </Match>
 
@@ -133,7 +149,10 @@
   <!-- Nullable metadata mirrors optional server fields; raw wire detail is transient by design. -->
   <Match>
     <Bug pattern="NP_BOOLEAN_RETURN_NULL,SE_TRANSIENT_FIELD_NOT_RESTORED" />
-    <Class name="com.ferricstore.NativeServerException" />
+    <Or>
+      <Class name="com.ferricstore.NativeServerException" />
+      <Class name="com.ferricstore.FlowQueryException" />
+    </Or>
   </Match>
 
   <!-- ReentrantLock is acquired immediately before the try/finally; the detector misses lock(). -->

@@ -487,6 +487,132 @@ batch variants, and child creation. FerricStore OSS retry and retry-many operati
 named values; the Java client rejects retry value additions, references, drops, and overrides
 before sending a request. Retry attribute and state-metadata mutations remain supported.
 
+## Flow Queries
+
+`client.flowQuery` (and `flowQueryAsync`) runs one bounded FQL1 query with `FLOW.QUERY` and returns
+the server's result map. Both FerricStore 0.10+ and `ferricstore2` answer it. Values go in as named
+parameters: `@name` in the query, `name` in the map.
+
+```java
+Map<String, Object> result = client.flowQuery(
+    "FROM runs WHERE partition_key = @partition AND type = @type AND state = @state "
+        + "ORDER BY updated_at_ms DESC LIMIT 25 RETURN RECORDS (run_id, state, updated_at_ms)",
+    Map.of("partition", "tenant-a", "type", "order", "state", "failed"));
+
+for (Object row : (List<?>) result.get("records")) {
+    Map<?, ?> record = (Map<?, ?>) row;
+    System.out.println(text(record.get("id")) + " " + text(record.get("state"))); // run_id is "id" here
+}
+
+static String text(Object value) {
+    return value instanceof byte[] bytes
+        ? new String(bytes, StandardCharsets.UTF_8)
+        : String.valueOf(value);
+}
+```
+
+The result is as the server sent it: numbers are `Long`, and texts are `byte[]` over TCP. The
+ready-made queries below return decoded `FlowRecord`s instead.
+
+FQL1 has four kinds of query, and it is not SQL: there is no `SELECT`, `OR`, `NOT`, `<`, `>` or `!=`.
+
+| To read | Write |
+| --- | --- |
+| one Flow | `FROM runs WHERE partition_key = @p AND run_id = @id RETURN RECORD` |
+| a page of Flows | `FROM runs WHERE partition_key = @p AND state = @s ORDER BY updated_at_ms DESC LIMIT 25 RETURN RECORDS` |
+| how many Flows | `FROM runs WHERE partition_key = @p AND state = @s RETURN COUNT` |
+| one Flow's events | `FROM events WHERE run_id = @id AND partition_key = @p ORDER BY event_id ASC LIMIT 50 RETURN RECORDS` |
+
+A count is in `result`: `((Map<?, ?>) result.get("result")).get("value")`. For the next page, send the
+same query and parameters with the cursor of the last one:
+
+```java
+String base = "FROM runs WHERE partition_key = @partition ORDER BY updated_at_ms DESC LIMIT 25 ";
+Map<String, Object> page = client.flowQuery(base + "RETURN RECORDS", Map.of("partition", "tenant-a"));
+while (true) {
+    handle((List<?>) page.get("records"));
+    Map<?, ?> next = (Map<?, ?>) page.get("page");
+    if (!Boolean.TRUE.equals(next.get("has_more"))) {
+        break;
+    }
+    page = client.flowQuery(
+        base + "CURSOR @cursor RETURN RECORDS",
+        Map.of("partition", "tenant-a", "cursor", next.get("cursor")));
+}
+```
+
+A cursor lasts five minutes and may not outlive a server restart; start again from the first page then.
+
+### Common mistakes
+
+| Mistake | Write instead |
+| --- | --- |
+| no `partition_key` in a page or a count | exactly one `partition_key = @p`; `IN` and `BETWEEN` do not count |
+| reading a Flow made with a partition key by `run_id` alone | add `partition_key = @p`: without it the answer is no record, not an error |
+| `attr.region`, `attributes.region` | `attribute.region` or `attribute['region']` |
+| `ORDER BY state`, `ORDER BY run_at_ms` | 1 or 2 of `created_at_ms`, `updated_at_ms`, `next_run_at_ms`, `lease_deadline_ms`, `priority`, `attempts`, `version`, `max_active_ms` |
+| `ORDER BY updated_at_ms` | `ORDER BY updated_at_ms DESC`: `ASC` or `DESC` is required |
+| `LIMIT @n`, `LIMIT 500` | a number from 1 to 100, written in the query |
+| `CURSOR 'fqc1_...'` | `CURSOR @cursor`, only on the query that gave it |
+| `updated_at_ms > @t` | `updated_at_ms BETWEEN @from AND @to` (both ends in) or `FROM @from TO @to` (end out) |
+| `state = "failed"` | `state = 'failed'`, or a parameter |
+| `priority = @n` with `"5"` | an `int` or a `long`: a number field takes no text |
+
+### Query errors
+
+A refused query throws `FlowQueryException`. Its message has everything the server said:
+
+```text
+ERR FQL1 query shape is not supported [unsupported_query_shape] at line 1, column 77, byte 77 — LIMIT
+at the reported position must be a literal integer, not a parameter or keyword. Hint: Write a literal
+integer between 1 and 100 directly in the query (for example, LIMIT 25).
+```
+
+`code()`, `detail()`, `hint()`, `position()` (all counted from 1) and `context()` give the parts, for
+example the fields a query may use. `getCause()` is the server's answer as it came over TCP or HTTP.
+
+`list`, `terminals`, `failures`, `byParent`, `byRoot`, `byCorrelation` and `stuck` are ready-made
+queries that return `FlowRecord`s. They throw the same exception.
+
+## Flow History
+
+`client.history` reads what happened to one Flow with `FLOW.HISTORY`:
+
+```java
+List<Object> latest = client.history("order-1", HistoryOptions.builder()
+    .partitionKey("tenant-a")
+    .count(50)
+    .reverse(true)
+    .build());
+```
+
+Each entry is an event id (`<milliseconds>-<version>`) and its fields. Without `reverse` the newest
+`count` events come oldest first. `fromEvent`/`toEvent`, `fromMs`/`toMs` and `fromVersion`/`toVersion`
+bound the range, both ends in; `event` and `worker` filter it; `values(true)` adds the values, each up
+to `payloadMaxBytes`. For chosen fields or cursors use `FROM events` in a query.
+
+## An Embedded Node
+
+`ferricstore2` runs as a child process, with no server to install. It serves the Flow commands only,
+not the key-value ones. The SDK has no launcher of its own; start the binary and read its port:
+
+```java
+Process node = new ProcessBuilder("ferricstore2", "--host", "127.0.0.1", "--port", "0",
+        "--data-dir", "/var/lib/my-app/flows", "--stop-with-stdin", "true")
+    .redirectError(ProcessBuilder.Redirect.INHERIT)
+    .start();
+String ready = node.inputReader().readLine(); // READY port=53124 shards=8
+String port = ready.replaceFirst("^READY port=(\\d+).*", "$1");
+
+try (FerricStoreClient client = FerricStoreClient.connect("ferric://127.0.0.1:" + port)) {
+    // ...
+}
+node.getOutputStream().close(); // the node stops when its standard input closes
+node.waitFor();
+```
+
+With `--stop-with-stdin true` the node also stops if your process dies.
+
 ## Errors
 
 Every error extends `FerricStoreException`. What the server refused is thrown as its own type:
@@ -501,6 +627,7 @@ Every error extends `FerricStoreException`. What the server refused is thrown as
 | `LockNotOwnedException` | the lock is gone or another owner's |
 | `OverloadedException` | it is too busy; `retryAfterMs()` says how long to wait, when known |
 | `InvalidCommandException` | the command's syntax or number of arguments is wrong |
+| `FlowQueryException` | an FQL1 query is wrong; the message says where, why and [how to fix it](#query-errors) |
 
 `getCause()` is the server's answer, a `NativeServerException` over TCP or an `HttpCommandException`
 over HTTP, with its status or code and whether it is safe to try again. A refusal of any other kind

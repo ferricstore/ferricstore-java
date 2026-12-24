@@ -39,12 +39,12 @@ public interface CommandExecutor {
     /** Executes a versioned Flow query without blocking for its response. */
     default CompletableFuture<Object> flowQueryAsync(String query, Map<String, ?> params) {
         Objects.requireNonNull(query, "query");
-        Objects.requireNonNull(params, "params");
-        List<Object> command = new ArrayList<>(3 + params.size() * 2);
+        Map<String, ?> effectiveParams = params == null ? Map.of() : params;
+        List<Object> command = new ArrayList<>(3 + effectiveParams.size() * 2);
         command.add("FLOW.QUERY");
         command.add("FQL1");
         command.add(query);
-        params.forEach(
+        effectiveParams.forEach(
                 (name, value) -> {
                     command.add(Objects.requireNonNull(name, "query parameter name"));
                     command.add(Objects.requireNonNull(value, "query parameter value"));
