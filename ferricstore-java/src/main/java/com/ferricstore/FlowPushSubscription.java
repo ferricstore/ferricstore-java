@@ -10,12 +10,34 @@ import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Receives leased job batches pushed by the server as credits allow (ADR-037).
+ * Work that the server sends to you, so you do not have to ask for it. Use it when every
+ * millisecond between creation and start counts; {@link
+ * FerricStoreClient#claimJobs(ClaimDueOptions)} with {@code blockMs} is the easier choice
+ * otherwise, and works over HTTP too.
  *
- * <p>A subscription is pinned to one native connection. Batches already received are drained by
- * {@link #nextBatch()} before any close or terminal error is surfaced. Complete, retry, or fail
- * leased jobs through {@link FerricStoreClient} as usual, and call {@link #grantCredits(int)} to
- * replenish capacity.
+ * <p>The server sends a Flow only while you have credits. Grant one more for every Flow you have
+ * finished, or it stops sending. The Flows are claimed for you, so finish them within their lease
+ * like any other.
+ *
+ * <p>A subscription lives on one native connection. When that connection is lost, {@link
+ * #nextBatch()} throws after the batches that had arrived: connect again and open a new one.
+ *
+ * <p>Resize photos as they come in, never more than eight at a time:
+ *
+ * <pre>{@code
+ * ClaimDueOptions photos = ClaimDueOptions.builder("resize-photo", "worker-1").build();
+ * try (FlowPushSubscription work = client.openPushSubscription(
+ *         PushSubscriptionOptions.builder(photos).initialCredits(8).build())) {
+ *     while (running()) {
+ *         List<ClaimedItem> batch = work.nextBatch(Duration.ofSeconds(5));
+ *         if (batch == null) {
+ *             continue;
+ *         }
+ *         client.completeMany(CompleteManyOptions.builder(batch).independent(true).build());
+ *         work.grantCredits(batch.size());
+ *     }
+ * }
+ * }</pre>
  */
 public final class FlowPushSubscription implements AutoCloseable {
     private final NativeExecutor executor;
@@ -36,7 +58,11 @@ public final class FlowPushSubscription implements AutoCloseable {
         this.layout = Objects.requireNonNull(layout, "layout");
     }
 
-    /** Returns the connection-local subscription identifier. */
+    /**
+     * The number of this subscription on its connection, for your log.
+     *
+     * @return the number
+     */
     public long id() {
         return id;
     }
@@ -46,12 +72,25 @@ public final class FlowPushSubscription implements AutoCloseable {
     }
 
     /**
-     * Waits until the next pushed batch arrives or the subscription ends.
+     * Waits for the next Flows, for as long as it takes. Use {@link #nextBatch(Duration)} in a
+     * worker that must be able to stop.
      *
-     * @throws FlowPushClosedException once closed and all buffered batches have been returned
-     * @throws NativeServerException when the server ended the subscription with an error status, or
-     *     the exception of its own type, such as {@link OverloadedException}, with it as cause
-     * @throws NativeProtocolException when the underlying connection closed or failed
+     * <pre>{@code
+     * try (FlowPushSubscription work = client.openPushSubscription(PushSubscriptionOptions.builder(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build()).build())) {
+     *     for (ClaimedItem photo : work.nextBatch()) {
+     *         System.out.println("resize " + photo.id());
+     *     }
+     * }
+     * }</pre>
+     *
+     * @return at least one claimed Flow
+     * @throws FlowPushClosedException if the subscription was closed and every batch that had
+     *     arrived was handed out
+     * @throws NativeServerException if the server ended the subscription; an error with its own
+     *     type, such as {@link OverloadedException}, is thrown as that type with this one as its
+     *     cause
+     * @throws NativeProtocolException if the connection was lost, or this thread was interrupted
      */
     public List<ClaimedItem> nextBatch() {
         lock.lock();
@@ -75,12 +114,23 @@ public final class FlowPushSubscription implements AutoCloseable {
     }
 
     /**
-     * Waits up to {@code timeout} for the next pushed batch, returning {@code null} on timeout.
+     * Waits for the next Flows, but not for ever, so a worker can look at other things in between.
      *
-     * @throws FlowPushClosedException once closed and all buffered batches have been returned
-     * @throws NativeServerException when the server ended the subscription with an error status, or
-     *     the exception of its own type, such as {@link OverloadedException}, with it as cause
-     * @throws NativeProtocolException when the underlying connection closed or failed
+     * <pre>{@code
+     * try (FlowPushSubscription work = client.openPushSubscription(PushSubscriptionOptions.builder(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build()).build())) {
+     *     List<ClaimedItem> batch = work.nextBatch(Duration.ofSeconds(2));
+     *     System.out.println(batch == null ? "nothing to do" : batch.size() + " photos");
+     * }
+     * }</pre>
+     *
+     * @param timeout how long to wait; zero only looks whether something has arrived
+     * @return the claimed Flows, or {@code null} when none came in time
+     * @throws IllegalArgumentException if the timeout is negative
+     * @throws FlowPushClosedException if the subscription was closed and every batch that had
+     *     arrived was handed out
+     * @throws NativeServerException if the server ended the subscription
+     * @throws NativeProtocolException if the connection was lost, or this thread was interrupted
      */
     public List<ClaimedItem> nextBatch(Duration timeout) {
         Objects.requireNonNull(timeout, "timeout");
@@ -112,9 +162,26 @@ public final class FlowPushSubscription implements AutoCloseable {
     }
 
     /**
-     * Grants {@code credits} additional jobs to the server without waiting for a reply frame.
+     * Lets the server send more Flows. Call it when you have finished some, with their number.
      *
-     * <p>Passing {@code 0} is a no-op.
+     * <pre>{@code
+     * try (FlowPushSubscription work = client.openPushSubscription(PushSubscriptionOptions.builder(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build()).build())) {
+     *     List<ClaimedItem> photos = work.nextBatch(Duration.ofSeconds(1));
+     *     for (ClaimedItem photo : photos == null ? List.<ClaimedItem>of() : photos) {
+     *         client.complete(CompleteOptions.builder(
+     *                         photo.id(), photo.leaseToken(), photo.fencingToken())
+     *                 .partitionKey(photo.partitionKey())
+     *                 .build());
+     *         work.grantCredits(1);
+     *     }
+     * }
+     * }</pre>
+     *
+     * @param credits how many more Flows may come; 0 does nothing
+     * @throws IllegalArgumentException if the number is negative
+     * @throws FlowPushClosedException if the subscription is closed
+     * @throws NativeProtocolException if the connection was lost
      */
     public void grantCredits(int credits) {
         if (credits < 0) {
@@ -131,10 +198,9 @@ public final class FlowPushSubscription implements AutoCloseable {
     }
 
     /**
-     * Unsubscribes on the server and closes this subscription. Idempotent.
-     *
-     * <p>Jobs already leased stay leased until completed or expired; any batches arriving after
-     * close are discarded.
+     * Ends the subscription. Flows you hold stay yours until you finish them or their lease ends;
+     * {@link FerricStoreClient#releaseMany(ReleaseManyOptions)} hands them back at once. Closing
+     * twice does no harm.
      */
     @Override
     public void close() {

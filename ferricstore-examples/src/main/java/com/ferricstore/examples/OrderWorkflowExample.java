@@ -8,6 +8,12 @@ import com.ferricstore.WorkflowClient;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Charges an order and sends its receipt, one state each, without charging twice.
+ *
+ * <p>Each call to the outside world runs inside {@code ctx.step(...)}: when the process dies after
+ * the charge, the next worker gets the stored receipt instead of charging again.
+ */
 public final class OrderWorkflowExample {
     private static final System.Logger LOG = System.getLogger(OrderWorkflowExample.class.getName());
 

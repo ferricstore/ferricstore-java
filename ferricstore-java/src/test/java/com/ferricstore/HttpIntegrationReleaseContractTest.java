@@ -66,10 +66,10 @@ final class HttpIntegrationReleaseContractTest {
         assertTrue(compose.contains(RELEASE_IMAGE));
         assertImmutableFerricStoreImages(compose);
 
-        String readme = repositoryFile("README.md");
-        assertTrue(readme.contains("run-http-integration.sh"));
-        assertTrue(readme.contains("FERRICSTORE_CA_FILE"));
-        assertTrue(readme.contains(RELEASE_IMAGE));
+        String development = repositoryFile("docs/development.md");
+        assertTrue(development.contains("run-http-integration.sh"));
+        assertTrue(development.contains("FERRICSTORE_CA_FILE"));
+        assertTrue(development.contains(RELEASE_IMAGE));
     }
 
     @Test

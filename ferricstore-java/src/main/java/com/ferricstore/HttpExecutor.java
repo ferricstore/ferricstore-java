@@ -36,7 +36,29 @@ import java.util.function.Function;
 import java.util.function.LongSupplier;
 import javax.net.ssl.SSLContext;
 
-/** Ordered, binary-safe HTTP/HTTPS executor for FerricStore's stateless command endpoint. */
+/**
+ * Sends commands as web requests, for a client with an {@code http://} or {@code https://} address.
+ * Each command or pipeline is one request, so there is no connection that can be lost for good.
+ *
+ * <p>{@link FerricStoreClient#connect(String)} makes one for you. Make it yourself to put something
+ * around every command, such as logging, or to send commands without a client.
+ *
+ * <p>Transactions, Pub/Sub subscriptions, push subscriptions and {@code FETCH_OR_COMPUTE} need a
+ * connection of their own. They are refused here before anything is sent; use a {@link
+ * NativeExecutor}.
+ *
+ * <p>Ask whether the server answers:
+ *
+ * <pre>{@code
+ * HttpTransportOptions options = HttpTransportOptions.builder()
+ *         .username("orders-worker")
+ *         .password(System.getenv("FERRICSTORE_PASSWORD"))
+ *         .build();
+ * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com", options)) {
+ *     connection.execute(List.of("PING"));
+ * }
+ * }</pre>
+ */
 public final class HttpExecutor implements CommandExecutor, AutoCloseable {
     private static final EncodedBody EMPTY_BODY = new EncodedBody(new byte[0], 0);
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -263,16 +285,61 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         // Production requests do not need a lifecycle test barrier.
     }
 
+    /**
+     * Makes an executor for an {@code http://} or {@code https://} address with the default
+     * settings. Nothing is sent yet, so a wrong address shows with the first command.
+     *
+     * <pre>{@code
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com")) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param endpoint the address of the server, without credentials in it
+     * @return the executor; close it when you are done
+     * @throws IllegalArgumentException if the address is not a valid HTTP address or contains
+     *     credentials
+     */
     public static HttpExecutor connect(String endpoint) {
         return connect(endpoint, HttpTransportOptions.defaults());
     }
 
+    /**
+     * Makes an executor for an {@code http://} or {@code https://} address with your own settings.
+     * Nothing is sent yet, so a wrong address or password shows with the first command.
+     *
+     * <pre>{@code
+     * HttpTransportOptions options =
+     *         HttpTransportOptions.builder().requestTimeout(Duration.ofSeconds(5)).build();
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com", options)) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param endpoint the address of the server, without credentials in it
+     * @param options sign-in, timeouts and limits
+     * @return the executor; close it when you are done
+     * @throws IllegalArgumentException if the address is not a valid HTTP address or contains
+     *     credentials, or if a password would travel over {@code http://} without permission
+     */
     public static HttpExecutor connect(String endpoint, HttpTransportOptions options) {
         Objects.requireNonNull(options, "HTTP transport options");
         return new HttpExecutor(endpoint, options);
     }
 
-    /** Returns the protocol version observed on the most recent HTTP response, if any. */
+    /**
+     * The HTTP version of the newest answer. Use it to check that HTTP/2 works through your
+     * gateway.
+     *
+     * <pre>{@code
+     * try (HttpExecutor connection = HttpExecutor.connect("https://flows.example.com")) {
+     *     connection.execute(List.of("PING"));
+     *     System.out.println(connection.observedVersion());
+     * }
+     * }</pre>
+     *
+     * @return the version, or {@code null} before the first answer
+     */
     public HttpClient.Version observedVersion() {
         return observedVersion.get();
     }

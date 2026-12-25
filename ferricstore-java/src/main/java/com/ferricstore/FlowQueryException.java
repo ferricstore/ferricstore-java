@@ -10,12 +10,23 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * Structured error returned by FerricStore for {@code FLOW.QUERY} or {@code FLOW.QUERY.INDEXES}.
+ * The server refused an FQL1 query, and says what is wrong with it, where, and often how to fix it.
  *
- * <p>{@link #getMessage()} always includes the server headline message and error {@link #code()},
- * along with {@link #position()}, {@link #detail()}, and {@link #hint()} when provided by the
- * server. {@link #getCause()} retains the underlying transport failure ({@link
- * NativeServerException} over TCP/TLS or {@link HttpCommandException} over HTTP/HTTPS).
+ * <p>{@link #getMessage()} has all of that in one text, so logging it is enough while you write a
+ * query. {@link #getCause()} is the plain answer of the transport.
+ *
+ * <pre>{@code
+ * try {
+ *     client.flowQuery("FROM runs WHERE state = 'failed' RETURN RECORDS", Map.of());
+ * } catch (FlowQueryException mistake) {
+ *     System.err.println(mistake.serverMessage());
+ *     if (mistake.hint() != null) {
+ *         System.err.println("Hint: " + mistake.hint());
+ *     }
+ * }
+ * }</pre>
+ *
+ * @see FerricStoreClient#flowQuery(String, Map)
  */
 public final class FlowQueryException extends FerricStoreException
         implements RequestDeliveryFailure {
@@ -35,33 +46,49 @@ public final class FlowQueryException extends FerricStoreException
     private static final Set<String> GENERIC_CODES =
             Set.of("error", "bad_request", "invalid_command", "invalid_request", "not_found");
 
+    /** The short name of the mistake. */
     private final String code;
+
+    /** What the server said, without the other parts. */
     private final String serverMessage;
+
+    /** A longer explanation, or {@code null}. */
     private final String detail;
+
+    /** How to fix the query, or {@code null}. */
     private final String hint;
+
+    /** Where the mistake is, or {@code null}. */
     private final FlowQueryErrorPosition position;
+
     private final transient Map<String, Object> context;
+
+    /** Whether the same query can succeed later, or {@code null} when the server did not say. */
     private final Boolean retryable;
+
+    /** Whether nothing can have changed, or {@code null} when the server did not say. */
     private final Boolean safeToRetry;
+
+    /** How long the server asked to wait, or {@code null} when it did not say. */
     private final Long retryAfterMs;
+
     private final transient Map<String, Object> raw;
 
     /**
-     * Creates a structured Flow query exception.
+     * Makes the exception; the SDK does this from the server's answer. In your own code you need it
+     * only for tests.
      *
-     * @param code structured server error code (defaults to {@code "error"} if blank)
-     * @param serverMessage headline message returned by the server
-     * @param detail optional diagnostic explanation; {@code null} when absent
-     * @param hint optional actionable hint; {@code null} when absent
-     * @param position optional query location; {@code null} when absent
-     * @param context optional structured diagnostic context; empty when {@code null}
-     * @param retryable whether the server marked the error retryable; {@code null} when unspecified
-     * @param safeToRetry whether the server marked the error safe to retry; {@code null} when
-     *     unspecified
-     * @param retryAfterMs server-suggested retry delay in milliseconds; {@code null} when
-     *     unspecified
-     * @param raw optional raw server error payload; empty when {@code null}
-     * @param cause underlying transport failure, if any
+     * @param code the short name of the mistake; {@code error} when blank
+     * @param serverMessage what the server said
+     * @param detail a longer explanation, or {@code null}
+     * @param hint how to fix the query, or {@code null}
+     * @param position where the mistake is, or {@code null}
+     * @param context more facts about the mistake; {@code null} for none
+     * @param retryable whether the same query can succeed later; {@code null} when unknown
+     * @param safeToRetry whether nothing can have changed; {@code null} when unknown
+     * @param retryAfterMs milliseconds to wait before the next try; {@code null} when unknown
+     * @param raw everything the server sent; {@code null} for nothing
+     * @param cause the failure of the transport, or {@code null}
      */
     public FlowQueryException(
             String code,
@@ -95,54 +122,95 @@ public final class FlowQueryException extends FerricStoreException
         this.raw = normalizeMap(raw, 0);
     }
 
-    /** Structured server error code such as {@code unsupported_query_shape}. */
+    /**
+     * The short name of the mistake, such as {@code unsupported_query_shape}. Use it when your
+     * program has to tell mistakes apart.
+     *
+     * @return the name, or {@code error} when the server gave none
+     */
     public String code() {
         return code;
     }
 
-    /** Headline error message returned by the server without SDK formatting. */
+    /**
+     * What the server said, without the place, detail and hint that {@link #getMessage()} adds.
+     *
+     * @return the message; empty when there was none
+     */
     public String serverMessage() {
         return serverMessage;
     }
 
-    /** Detailed diagnostic explanation from the server, or {@code null} when absent. */
+    /**
+     * A longer explanation of the mistake.
+     *
+     * @return the explanation, or {@code null}
+     */
     public String detail() {
         return detail;
     }
 
-    /** Actionable suggestion for fixing the query, or {@code null} when absent. */
+    /**
+     * What to change in the query.
+     *
+     * @return the advice, or {@code null}
+     */
     public String hint() {
         return hint;
     }
 
-    /** Source position in the FQL1 query string, or {@code null} when absent. */
+    /**
+     * Where in the query the mistake is.
+     *
+     * @return the place, or {@code null} when the mistake has no single place
+     */
     public FlowQueryErrorPosition position() {
         return position;
     }
 
-    /** Unmodifiable structured diagnostic context map; empty when absent. */
+    /**
+     * More facts about the mistake, for example the names that would have been allowed.
+     *
+     * @return an unmodifiable map; empty when there are none
+     */
     public Map<String, Object> context() {
         return context == null ? Map.of() : context;
     }
 
-    /** Whether the server marked the query error retryable, or {@code null} when unspecified. */
+    /**
+     * Whether the same query can succeed later.
+     *
+     * @return {@code true} or {@code false} as the server said it, or {@code null} when it did not
+     *     say
+     */
     public Boolean retryable() {
         return retryable;
     }
 
     /**
-     * Whether the server marked the query error safe to retry, or {@code null} when unspecified.
+     * Whether nothing can have changed. Queries only read, so this matters little.
+     *
+     * @return {@code true} or {@code false} as the server said it, or {@code null} when it did not
+     *     say
      */
     public Boolean safeToRetry() {
         return safeToRetry;
     }
 
-    /** Server-suggested retry delay in milliseconds, or {@code null} when unspecified. */
+    /**
+     * How long the server asks you to wait before the next try.
+     *
+     * @return milliseconds, or {@code null} when it did not say
+     */
     public Long retryAfterMs() {
         return retryAfterMs;
     }
 
-    /** Unmodifiable normalized server error payload map; empty when absent. */
+    /**
+     * Everything the server sent with the refusal.
+     *
+     * @return an unmodifiable map; empty when there was nothing
+     */
     public Map<String, Object> raw() {
         return raw == null ? Map.of() : raw;
     }

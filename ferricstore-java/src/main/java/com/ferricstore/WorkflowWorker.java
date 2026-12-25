@@ -10,6 +10,48 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+/**
+ * Takes Flows of a workflow, gives each to the handler of its state, and writes down what the
+ * handler decides. Get it from {@link Workflow#worker(String, List)}.
+ *
+ * <p>Three things to know:
+ *
+ * <ul>
+ *   <li>It does not wait for work. {@link #runOnce()} returns at once when nothing is due, so pause
+ *       in your loop.
+ *   <li>A Flow is held for the time in {@link #leaseMs(long)}, 30 seconds unless you set it. The
+ *       worker does not extend it; a step does.
+ *   <li>It takes only Flows without a partition, which is what {@link Workflow#start(String,
+ *       Object)} makes. For others set {@link #partitionKey(String)}.
+ * </ul>
+ *
+ * <p>The settings do not change a worker: each gives you a new one.
+ *
+ * <p>A complete worker process. A client does not repair a lost connection, so the outer loop makes
+ * a new one:
+ *
+ * <pre>{@code
+ * while (running()) {
+ *     try (FerricStoreClient connection =
+ *             FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec())) {
+ *         Workflow order = new WorkflowClient(connection).workflow("ship-order", "paid");
+ *         order.state("paid", ctx -> Outcomes.transition("packed"));
+ *         order.state("packed", ctx -> Outcomes.complete("shipped"));
+ *         try (WorkflowWorkerSession session =
+ *                 order.worker("shipper-1", null).concurrency(8).leaseMs(60_000).openSession()) {
+ *             while (running()) {
+ *                 if (session.runOnce() == 0) {
+ *                     Thread.sleep(500);
+ *                 }
+ *             }
+ *         }
+ *     } catch (FerricStoreException problem) {
+ *         System.err.println("connecting again soon: " + problem.getMessage());
+ *         Thread.sleep(2_000);
+ *     }
+ * }
+ * }</pre>
+ */
 public final class WorkflowWorker {
     private final FerricStoreClient client;
     private final String type;
@@ -81,6 +123,22 @@ public final class WorkflowWorker {
         this.preference = preference;
     }
 
+    /**
+     * How many Flows of each state one {@link #runOnce()} handles at most. It claims only as many
+     * at a time as it can start at once.
+     *
+     * <p>A cron job that ships at most 500 orders each time it runs:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * int shipped = order.worker("shipper-1", null).concurrency(20).batchSize(500).runOnce();
+     * }</pre>
+     *
+     * @param batchSize 1 or more; the default is 100
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is not positive
+     */
     public WorkflowWorker batchSize(int batchSize) {
         WorkerExecutors.requirePositive("batchSize", batchSize);
         return new WorkflowWorker(
@@ -100,6 +158,22 @@ public final class WorkflowWorker {
                 preference);
     }
 
+    /**
+     * How many Flows run at the same time, each on a thread of its own. The next ones are claimed
+     * when all of them have ended.
+     *
+     * <p>The carrier allows 16 connections, so call it for 16 orders at a time:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).concurrency(16);
+     * }</pre>
+     *
+     * @param concurrency 1 or more; the default is 1
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is not positive
+     */
     public WorkflowWorker concurrency(int concurrency) {
         WorkerExecutors.requirePositive("concurrency", concurrency);
         return new WorkflowWorker(
@@ -119,6 +193,13 @@ public final class WorkflowWorker {
                 preference);
     }
 
+    /**
+     * Runs handlers on virtual threads, which is right for many Flows that mostly wait for other
+     * systems. It replaces an {@link #executor(ExecutorService)}.
+     *
+     * @return a new worker with this setting; the one you called stays as it is. Opening a session
+     *     throws {@link UnsupportedOperationException} on Java older than 21
+     */
     public WorkflowWorker virtualThreads() {
         return new WorkflowWorker(
                 client,
@@ -137,6 +218,24 @@ public final class WorkflowWorker {
                 preference);
     }
 
+    /**
+     * Runs handlers on a pool of yours. The worker does not close it.
+     *
+     * <p>Share a pool with the rest of the program:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * ExecutorService pool = Executors.newFixedThreadPool(8);
+     * order.worker("shipper-1", null).concurrency(8).executor(pool).runOnce();
+     * pool.shutdown();
+     * }</pre>
+     *
+     * @param executor the pool; it must hand the work to another thread and not run it in the
+     *     calling one
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the pool is {@code null}
+     */
     public WorkflowWorker executor(ExecutorService executor) {
         if (executor == null) {
             throw new IllegalArgumentException("executor cannot be null");
@@ -158,7 +257,22 @@ public final class WorkflowWorker {
                 preference);
     }
 
-    /** Sets the lease duration used for claims made by this worker. */
+    /**
+     * How long the worker holds a Flow, and what a step renews it to. Choose it longer than your
+     * longest step usually takes: when it ends too early, another worker does the same step again.
+     *
+     * <p>The carrier sometimes takes a minute to answer:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).leaseMs(180_000);
+     * }</pre>
+     *
+     * @param value milliseconds; the default is 30,000
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is not positive
+     */
     public WorkflowWorker leaseMs(long value) {
         FlowValidation.requirePositive(value, "leaseMs");
         return new WorkflowWorker(
@@ -178,7 +292,21 @@ public final class WorkflowWorker {
                 preference);
     }
 
-    /** Controls whether this worker may take over expired claims. */
+    /**
+     * Whether to take over Flows whose worker has gone away. When no worker does, they stay stuck.
+     *
+     * <p>Keep one worker for fresh orders only, while others clean up after crashes:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker express = order.worker("express-1", null).reclaimExpired(false);
+     * WorkflowWorker regular = order.worker("shipper-1", null);
+     * }</pre>
+     *
+     * @param value {@code false} to take only fresh Flows; the default is {@code true}
+     * @return a new worker with this setting; the one you called stays as it is
+     */
     public WorkflowWorker reclaimExpired(boolean value) {
         return new WorkflowWorker(
                 client,
@@ -197,7 +325,23 @@ public final class WorkflowWorker {
                 preference);
     }
 
-    /** Restricts this worker to one workflow partition. */
+    /**
+     * Takes Flows only from one partition. Without it the worker sees only Flows that were created
+     * without a partition.
+     *
+     * <p>One worker for all customers, and one that only the largest customer gets:
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker everybody = order.worker("shipper-1", null).partitionKey("ANY");
+     * WorkflowWorker reserved = order.worker("shipper-2", null).partitionKey("customer-7");
+     * }</pre>
+     *
+     * @param value the partition key; {@code "ANY"} takes Flows from all partitions
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the key is blank
+     */
     public WorkflowWorker partitionKey(String value) {
         FlowValidation.requireText(value, "partitionKey");
         return new WorkflowWorker(
@@ -218,25 +362,64 @@ public final class WorkflowWorker {
     }
 
     /**
-     * Takes Flows from these partitions first, best first; the others follow once those have none
-     * due ({@code ferricstore2} 0.2.12+). At most 16, each one the worker claims from: use {@link
-     * #partitionKey(String)} with {@code ANY}.
+     * Takes Flows from these partitions first and from the others when those have nothing due. Use
+     * it when changing costs time, such as a GPU that has one model loaded. Needs ferricstore2
+     * 0.2.12 or newer.
+     *
+     * <pre>{@code
+     * Workflow image = new WorkflowClient(client).workflow("paint", "queued");
+     * image.state("queued", ctx -> Outcomes.complete("painted"));
+     * WorkflowWorker painter = image.worker("gpu-1", null)
+     *         .partitionKey("ANY")
+     *         .preferPartitions(List.of("model-large"));
+     * }</pre>
+     *
+     * @param partitions up to 16 partitions, the best first, all of them within {@link
+     *     #partitionKey(String)}; empty for no preference
+     * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(List<String> partitions) {
         return prefer(ClaimPreference.of(partitions, preference.windowMs()));
     }
 
     /**
-     * Like {@link #preferPartitions(List)}, for a worker whose preference changes: {@code
-     * partitions} is asked before each claim. Null or empty prefers nothing in that claim.
+     * Takes Flows first from partitions that change while the worker runs, such as those of the
+     * model that is loaded now. Needs ferricstore2 0.2.12 or newer.
+     *
+     * <pre>{@code
+     * String[] loaded = {"model-small"};
+     * Workflow image = new WorkflowClient(client).workflow("paint", "queued");
+     * image.state("queued", ctx -> Outcomes.complete("painted"));
+     * WorkflowWorker painter = image.worker("gpu-1", null)
+     *         .partitionKey("ANY")
+     *         .preferPartitions(() -> List.of(loaded[0]));
+     * }</pre>
+     *
+     * @param partitions asked before each claim; {@code null} or an empty list means no preference
+     *     this time
+     * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(Supplier<List<String>> partitions) {
         return prefer(new ClaimPreference(partitions, preference.windowMs()));
     }
 
     /**
-     * Bounds the preference: no Flow is passed over for a preferred one that fell due this many
-     * milliseconds or more after it. The server's default is 60,000.
+     * Limits the preference, so other Flows do not wait for ever: a Flow is not passed over for a
+     * preferred one that became due this much later.
+     *
+     * <p>Prefer the model that is loaded, but let nobody wait ten seconds longer for it:
+     *
+     * <pre>{@code
+     * Workflow answer = new WorkflowClient(client).workflow("answer-question", "asked");
+     * answer.state("asked", ctx -> Outcomes.complete("42"));
+     * WorkflowWorker gpu = answer.worker("gpu-1", null)
+     *         .partitionKey("ANY")
+     *         .preferPartitions(List.of("model:llama"))
+     *         .preferWindowMs(10_000);
+     * }</pre>
+     *
+     * @param value milliseconds; the server's default is 60,000
+     * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferWindowMs(long value) {
         return prefer(new ClaimPreference(preference.partitions(), value));
@@ -260,13 +443,49 @@ public final class WorkflowWorker {
                 next);
     }
 
+    /**
+     * Goes through the states once, handles the Flows that are ready, and returns: for a test or a
+     * script. A worker that runs for long opens a session, which keeps its threads.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * int handled = order.worker("shipper-1", null).runOnce();
+     * }</pre>
+     *
+     * @return how many Flows were handled; 0 when nothing was due
+     * @throws StaleLeaseException if a step took longer than the lease and another worker has the
+     *     Flow. The other Flows of the round were handled
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while a step was on
+     *     its way
+     * @throws FerricStoreException if the server could not be asked, a state has no handler, or a
+     *     handler was interrupted
+     */
     public int runOnce() {
         try (WorkflowWorkerSession session = openSession()) {
             return session.runOnce();
         }
     }
 
-    /** Runs one worker poll on a caller-owned executor without introducing a framework runtime. */
+    /**
+     * Goes through the states once without blocking a thread. Use it with handlers from {@link
+     * Workflow#stateAsync(String, AsyncWorkflowHandler)}.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.stateAsync("paid", ctx -> CompletableFuture.completedFuture(Outcomes.complete("shipped")));
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * int handled = order.worker("shipper-1", null).runOnceAsync(pool).join();
+     * pool.shutdown();
+     * }</pre>
+     *
+     * @param executor where handlers start. It must hand the work to another thread; one that runs
+     *     it in the calling thread is refused. It is not closed
+     * @return a future with how many Flows were handled. It fails with the exceptions that {@link
+     *     #runOnce()} throws
+     * @throws IllegalArgumentException if the executor is {@code null} or runs work in the calling
+     *     thread
+     */
     public CompletableFuture<Integer> runOnceAsync(Executor executor) {
         if (executor == null) {
             throw new IllegalArgumentException("executor cannot be null");
@@ -291,6 +510,21 @@ public final class WorkflowWorker {
         }
     }
 
+    /**
+     * Opens a worker that runs until you close it.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * try (WorkflowWorkerSession session = order.worker("shipper-1", null).openSession()) {
+     *     session.runOnce();
+     * }
+     * }</pre>
+     *
+     * @return the session; close or drain it when you stop
+     * @throws UnsupportedOperationException if {@link #virtualThreads()} is set on Java older than
+     *     21
+     */
     public WorkflowWorkerSession openSession() {
         return new WorkflowWorkerSession(this);
     }

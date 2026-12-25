@@ -51,6 +51,7 @@
     <msgpack.version>0.9.12</msgpack.version>
     <junit.version>6.1.3</junit.version>
     <jacoco.version>0.8.16</jacoco.version>
+    <documentation.skip>false</documentation.skip>
     <jacoco.skip>false</jacoco.skip>
     <jacoco.line.minimum>0.75</jacoco.line.minimum>
     <jacoco.branch.minimum>0.50</jacoco.branch.minimum>
@@ -316,6 +317,30 @@
                     <banDuplicatePomDependencyVersions />
                     <dependencyConvergence />
                   </rules>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-javadoc-plugin</artifactId>
+            <executions>
+              <execution>
+                <id>attach-javadocs</id>
+                <phase>none</phase>
+              </execution>
+              <execution>
+                <id>documentation-check</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>javadoc-no-fork</goal>
+                </goals>
+                <configuration>
+                  <!-- Fails when a public or protected item has no comment. -->
+                  <doclint>all</doclint>
+                  <failOnWarnings>true</failOnWarnings>
+                  <detectJavaApiLink>false</detectJavaApiLink>
+                  <skip>${documentation.skip}</skip>
                 </configuration>
               </execution>
             </executions>

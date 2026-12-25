@@ -1,10 +1,22 @@
 package com.ferricstore;
 
 /**
- * A durable mutation may have committed, but its refreshed claim was not safely observed.
+ * A step may have been stored, but the answer did not arrive, so the claim you hold may no longer
+ * be the valid one.
  *
- * <p>Do not issue a fallback transition, retry, or failure with the stale claim. Recover by reading
- * or reclaiming the workflow after its lease expires.
+ * <p>Do not go on with the old claim: a retry, transition or failure sent with it could undo a step
+ * that was stored. Leave the Flow alone. When its lease ends, a worker claims it again and
+ * continues from what is stored. {@link WorkflowWorker} does this for you.
+ *
+ * <pre>{@code
+ * for (FlowRecord job : client.claimDue(ClaimDueOptions.builder("ship-order", "worker-1").build())) {
+ *     try {
+ *         client.advance(job, "packed");
+ *     } catch (DurableMutationOutcomeUnknownException unknown) {
+ *         System.err.println(job.id() + " will be claimed again when its lease ends");
+ *     }
+ * }
+ * }</pre>
  */
 public final class DurableMutationOutcomeUnknownException extends FerricStoreException {
     private static final long serialVersionUID = 1L;

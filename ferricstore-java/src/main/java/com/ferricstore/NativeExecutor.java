@@ -42,7 +42,30 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
 
-/** Multiplexed TCP/TLS executor for FerricStore's native protocol v1. */
+/**
+ * The connection behind a client with a {@code ferric://} or {@code ferrics://} address. All
+ * commands of all threads share it, and a slow answer does not hold up the others.
+ *
+ * <p>{@link FerricStoreClient#connect(String)} makes one for you. Make it yourself to put something
+ * around every command, such as logging, or to send commands without a client.
+ *
+ * <p>It does not connect again after the connection was lost: every later command throws a {@link
+ * NativeProtocolException}. Close it then and make a new one.
+ *
+ * <p>Measure how long each command takes:
+ *
+ * <pre>{@code
+ * NativeExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388");
+ * FerricStoreClient measured = FerricStoreClient.fromExecutor(command -> {
+ *     long start = System.nanoTime();
+ *     Object answer = connection.execute(command);
+ *     System.out.println(command.get(0) + " took " + (System.nanoTime() - start) / 1_000 + " us");
+ *     return answer;
+ * });
+ * measured.get("order-1001", "customer-7");
+ * connection.close();
+ * }</pre>
+ */
 public final class NativeExecutor implements SessionCommandExecutor, SessionExecutorFactory {
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(30);
@@ -185,11 +208,46 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         this.readerThread.start();
     }
 
+    /**
+     * Opens a connection with the native protocol and the default settings, and signs in when the
+     * address has a user name and password.
+     *
+     * <pre>{@code
+     * try (NativeExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388")) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param uri {@code ferric://[user:password@]host[:port]}, or {@code ferrics://} for TLS; the
+     *     default port is 6388
+     * @return the open connection; close it when you are done
+     * @throws NativeProtocolException if the server cannot be reached within 10 seconds or does not
+     *     speak this protocol
+     * @throws IllegalArgumentException if the address is not valid
+     */
     public static NativeExecutor connect(String uri) {
         return connectWithOptions(uri, NativeTransportOptions.defaults());
     }
 
-    /** Connects with an optional caller-provided TLS context for {@code ferrics://} URLs. */
+    /**
+     * Opens a connection over TLS with your own certificates, for example those of your company's
+     * certificate authority.
+     *
+     * <pre>{@code
+     * SSLContext trust = SSLContext.getDefault();
+     * try (NativeExecutor connection =
+     *         NativeExecutor.connect("ferrics://flows.example.com:6388", trust)) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param uri the address, starting with {@code ferrics://}
+     * @param sslContext the TLS settings, or {@code null} for the certificates of the Java runtime
+     * @return the open connection; close it when you are done
+     * @throws NativeProtocolException if the server cannot be reached or its certificate is not
+     *     trusted
+     * @throws IllegalArgumentException if the address is not valid
+     */
     public static NativeExecutor connect(String uri, SSLContext sslContext) {
         NativeTransportOptions.Builder options = NativeTransportOptions.builder();
         if (sslContext != null) {
@@ -198,7 +256,25 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return connectWithOptions(uri, options.build());
     }
 
-    /** Connects with caller-provided native transport limits and TLS settings. */
+    /**
+     * Opens a connection with the native protocol and your own settings.
+     *
+     * <pre>{@code
+     * NativeTransportOptions options =
+     *         NativeTransportOptions.builder().maxPendingRequests(4_096).build();
+     * try (NativeExecutor connection =
+     *         NativeExecutor.connectWithOptions("ferric://127.0.0.1:6388", options)) {
+     *     connection.execute(List.of("PING"));
+     * }
+     * }</pre>
+     *
+     * @param uri {@code ferric://[user:password@]host[:port]}, or {@code ferrics://} for TLS
+     * @param transportOptions certificates and how many commands may wait for an answer
+     * @return the open connection; close it when you are done
+     * @throws NativeProtocolException if the server cannot be reached or does not speak this
+     *     protocol
+     * @throws IllegalArgumentException if the address is not valid
+     */
     public static NativeExecutor connectWithOptions(
             String uri, NativeTransportOptions transportOptions) {
         return connectWithOptions(uri, transportOptions, System::nanoTime);
@@ -232,6 +308,19 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
     }
 
+    /**
+     * What the server said it can do when the connection was opened.
+     *
+     * <pre>{@code
+     * try (NativeExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388")) {
+     *     if (connection.negotiatedCapabilities().claimPreference()) {
+     *         System.out.println("workers can prefer their own partitions");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @return the server's capabilities
+     */
     public NegotiatedCapabilities negotiatedCapabilities() {
         NegotiatedCapabilities current = negotiatedCapabilities.get();
         if (current == null) {
@@ -366,9 +455,25 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     /**
-     * Sends the commands in batches, in order, and returns their answers. A command that asks the
-     * server to wait goes alone, so that its wait does not use up the timeout of the others. A
-     * transaction queues commands one by one, so its session sends them that way.
+     * Sends several commands together and returns their answers in the same order.
+     *
+     * <p>Up to 1,024 commands travel in one message; more are sent as several messages, one after
+     * the other. A command that asks the server to wait, such as a claim with {@code blockMs},
+     * travels alone, so its wait does not use up the time of the others. The commands are
+     * independent: one that is refused does not undo or stop the others.
+     *
+     * <pre>{@code
+     * try (NativeExecutor connection = NativeExecutor.connect("ferric://127.0.0.1:6388")) {
+     *     connection.pipeline(List.of(
+     *             List.of("SET", "stock:pen", "12"),
+     *             List.of("SET", "stock:ink", "3")));
+     * }
+     * }</pre>
+     *
+     * @param commands the commands, each a name with its arguments
+     * @return one answer for each command, in the order of the commands
+     * @throws FerricStoreException the first refusal, after the other commands of the same message
+     *     were carried out
      */
     @Override
     public List<Object> pipeline(List<List<Object>> commands) {

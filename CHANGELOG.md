@@ -5,6 +5,11 @@
 - Cancelling a request, or its timeout, while the request was being written no longer closes the
   shared connection when the write completes: other requests on it failed with `native connection is
   closed`. A write that stays blocked still closes it, a quarter of a second later.
+- Documentation: every public class, method, option and exception of the three modules has a comment
+  with what it is for, its limits and an example. The README is a front page now, and its contents
+  are in guides under `docs/`, with new ones for concepts, workflows, retries, signals, schedules,
+  governance, production, troubleshooting, Spring Boot and Spring Statemachine. The build fails when
+  a comment is missing or an example does not compile. Nothing about behaviour changed.
 
 ## 0.9.0 - 2026-12-24
 

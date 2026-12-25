@@ -11,6 +11,29 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
+/**
+ * The Flow a handler works on: its payload, its state, and the steps you do with it.
+ *
+ * <p>A <em>step</em> does something and stores the result with the Flow, so it is not done again
+ * when the worker crashes later. Each step moves the Flow to another state. When something fails
+ * after a step, the Flow is tried again <strong>in the state the step led to</strong>, so register
+ * a handler for that state too.
+ *
+ * <p>One step at a time: a second one while the first still runs is refused.
+ *
+ * <p>Charge the card once, whatever happens later:
+ *
+ * <pre>{@code
+ * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+ * WorkflowHandler ship = ctx -> Outcomes.complete("shipped");
+ * order.state("paid", ctx -> {
+ *     String receipt = ctx.step("charge:v1", () -> "receipt-" + ctx.id(), "charged", String.class);
+ *     System.out.println("charged, " + receipt);
+ *     return ship.handle(ctx);
+ * });
+ * order.state("charged", ship); // goes on here when "ship" failed after the charge
+ * }</pre>
+ */
 public final class WorkflowContext {
     private static final int MUTATION_IDLE = 0;
     private static final int MUTATION_ACTIVE = 1;
@@ -75,31 +98,83 @@ public final class WorkflowContext {
                         job.attributes()));
     }
 
+    /**
+     * The connection the worker uses, for other commands within a handler.
+     *
+     * @return the client; do not close it
+     */
     public FerricStoreClient client() {
         return client;
     }
 
+    /**
+     * The Flow as it was when the worker claimed it. After a step its tokens are out of date: use
+     * {@link #claim()} for commands.
+     *
+     * @return the Flow
+     */
     public FlowRecord job() {
         return job;
     }
 
+    /**
+     * The Flow's name. Build idempotency keys for other systems from it.
+     *
+     * @return the id
+     */
     public String id() {
         return job.id();
     }
 
+    /**
+     * The input of the work, decoded.
+     *
+     * @return the payload, or {@code null} when there is none
+     */
     public Object payload() {
         return job.payload();
     }
 
+    /**
+     * The state the Flow is in now: the one it was claimed from, or the one the last step led to.
+     *
+     * @return the state
+     * @throws DurableMutationOutcomeUnknownException if a step broke off and nobody knows whether
+     *     it was stored
+     */
     public String state() {
         return claim().runState();
     }
 
+    /**
+     * The partition the Flow is in. Commands about the Flow need it.
+     *
+     * @return the partition key
+     * @throws DurableMutationOutcomeUnknownException if a step broke off and nobody knows whether
+     *     it was stored
+     */
     public String partitionKey() {
         return claim().partitionKey();
     }
 
-    /** Returns the current claim, including any lease and fence refreshed by a durable step. */
+    /**
+     * The Flow with its present tokens, for commands of your own within a handler.
+     *
+     * <p>A step that takes longer than the lease:
+     *
+     * <pre>{@code
+     * WorkflowHandler encode = ctx -> {
+     *     ClaimedItem held = ctx.claim();
+     *     ctx.client().extendLease(held.id(), held.leaseToken(), held.fencingToken(),
+     *             600_000, held.partitionKey());
+     *     return Outcomes.complete("encoded");
+     * };
+     * }</pre>
+     *
+     * @return the Flow and its tokens
+     * @throws DurableMutationOutcomeUnknownException if a step broke off and nobody knows whether
+     *     it was stored
+     */
     public ClaimedItem claim() {
         DurableMutationOutcomeUnknownException invalid = invalidClaimFailure.get();
         if (invalid != null) {
@@ -147,17 +222,62 @@ public final class WorkflowContext {
         }
     }
 
-    /** Advances the workflow and retains the refreshed claim for subsequent handler operations. */
+    /**
+     * Moves the Flow to its next state and goes on in this handler. If something fails later, the
+     * Flow is tried again from there.
+     *
+     * <pre>{@code
+     * WorkflowHandler ship = ctx -> {
+     *     ctx.advance("labelled");
+     *     return Outcomes.complete("shipped");
+     * };
+     * }</pre>
+     *
+     * @param toState the next state
+     * @return the Flow with its new tokens; the context keeps them for you
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public ClaimedItem advance(String toState) {
         return mutate(() -> retain(client.advance(claim(), toState, defaultStepOptions)));
     }
 
-    /** Advances the workflow with explicit timing controls and retains the refreshed claim. */
+    /**
+     * Moves the Flow to its next state and holds it for as long as you say.
+     *
+     * <pre>{@code
+     * WorkflowHandler encode = ctx -> {
+     *     ctx.advance("encoding", DurableStepOptions.builder().leaseMs(600_000).build());
+     *     return Outcomes.complete("encoded");
+     * };
+     * }</pre>
+     *
+     * @param toState the next state
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return the Flow with its new tokens; the context keeps them for you
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public ClaimedItem advance(String toState, DurableStepOptions options) {
         return mutate(() -> retain(client.advance(claim(), toState, options)));
     }
 
-    /** Asynchronously advances the workflow and retains the refreshed claim. */
+    /**
+     * Moves the Flow to its next state without blocking.
+     *
+     * <pre>{@code
+     * AsyncWorkflowHandler ship = ctx ->
+     *         ctx.advanceAsync("labelled").thenApply(claim -> Outcomes.complete("shipped"));
+     * }</pre>
+     *
+     * @param toState the next state
+     * @return a future with the Flow and its new tokens. Do not cancel it or give it a time limit
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public CompletableFuture<ClaimedItem> advanceAsync(String toState) {
         return mutateAsync(
                 () ->
@@ -166,7 +286,20 @@ public final class WorkflowContext {
                                 this::retain));
     }
 
-    /** Asynchronously advances with explicit timing controls and retains the refreshed claim. */
+    /**
+     * Moves the Flow to its next state without blocking, and holds it for as long as you say.
+     *
+     * <pre>{@code
+     * AsyncWorkflowHandler encode = ctx ->
+     *         ctx.advanceAsync("encoding", DurableStepOptions.builder().leaseMs(600_000).build())
+     *                 .thenApply(claim -> Outcomes.complete("encoded"));
+     * }</pre>
+     *
+     * @param toState the next state
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return a future with the Flow and its new tokens. Do not cancel it or give it a time limit
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public CompletableFuture<ClaimedItem> advanceAsync(String toState, DurableStepOptions options) {
         return mutateAsync(
                 () ->
@@ -174,23 +307,113 @@ public final class WorkflowContext {
                                 client.advanceAsync(claim(), toState, options), this::retain));
     }
 
-    /** Executes a durable closure and retains the refreshed claim. */
+    /**
+     * Does a piece of work and stores its result with the Flow, so it is not done again when the
+     * worker crashes later. If the result is stored already, the work is not done and you get the
+     * stored one.
+     *
+     * <p>Between the work and the storing there is a small gap, so give other systems the same
+     * idempotency key every time. {@link #step(String, Callable, String, Class)} gives you the
+     * result as your own type.
+     *
+     * <pre>{@code
+     * WorkflowHandler ship = ctx -> {
+     *     Object label = ctx.step("buy-label:v1", () -> "label for " + ctx.id(), "labelled");
+     *     return Outcomes.complete(label);
+     * };
+     * }</pre>
+     *
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @return the result, as the codec decodes it
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public Object step(String name, Callable<?> run, String toState) {
         return mutate(
                 () -> retainResult(client.step(claim(), name, run, toState, defaultStepOptions)));
     }
 
-    /** Executes a durable closure with explicit timing controls and retains the refreshed claim. */
+    /**
+     * Does a piece of work, stores its result, and holds the Flow for as long as you say. The lease
+     * is renewed before the work starts and again when the result is stored. See {@link
+     * #step(String, Callable, String)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions tenMinutes = DurableStepOptions.builder().leaseMs(600_000).build();
+     * WorkflowHandler encode = ctx -> Outcomes.complete(
+     *         ctx.step("encode:v1", () -> "s3://videos/" + ctx.id(), "encoded", tenMinutes));
+     * }</pre>
+     *
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return the result, as the codec decodes it
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public Object step(String name, Callable<?> run, String toState, DurableStepOptions options) {
         return mutate(() -> retainResult(client.step(claim(), name, run, toState, options)));
     }
 
-    /** Executes a typed durable closure and retains the refreshed claim. */
+    /**
+     * Does a piece of work, stores its result with the Flow, and gives it to you as your own type.
+     * If the result is stored already, the work is not done again.
+     *
+     * <pre>{@code
+     * WorkflowHandler ship = ctx -> {
+     *     String receipt = ctx.step("charge:v1", () -> "receipt-" + ctx.id(), "charged", String.class);
+     *     return Outcomes.complete(Map.of("receipt", receipt));
+     * };
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}, unless the class is {@code Void.class}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @return the result
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> T step(String name, Callable<? extends T> run, String toState, Class<T> type) {
         return step(name, run, toState, type, defaultStepOptions);
     }
 
-    /** Executes a typed durable closure using explicit timing controls. */
+    /**
+     * Does a piece of work, stores its result as your own type, and holds the Flow for as long as
+     * you say. See {@link #step(String, Callable, String, Class)}.
+     *
+     * <pre>{@code
+     * DurableStepOptions tenMinutes = DurableStepOptions.builder().leaseMs(600_000).build();
+     * WorkflowHandler encode = ctx -> Outcomes.complete(ctx.step(
+     *         "encode:v1", () -> "s3://videos/" + ctx.id(), "encoded", String.class, tenMinutes));
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}, unless the class is {@code Void.class}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return the result
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> T step(
             String name,
             Callable<? extends T> run,
@@ -200,7 +423,30 @@ public final class WorkflowContext {
         return mutate(() -> retainResult(client.step(claim(), name, run, toState, type, options)));
     }
 
-    /** Executes a durable closure with a caller-supplied replay decoder. */
+    /**
+     * Does a piece of work and reads its stored result with a decoder of yours, for types that a
+     * class cannot name.
+     *
+     * <pre>{@code
+     * WorkflowHandler weigh = ctx -> {
+     *     int grams = ctx.step("weigh:v1", () -> 1200, "weighed",
+     *             bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8)));
+     *     return Outcomes.complete(grams);
+     * };
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @return the result
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> T step(
             String name,
             Callable<? extends T> run,
@@ -209,7 +455,30 @@ public final class WorkflowContext {
         return step(name, run, toState, resultDecoder, defaultStepOptions);
     }
 
-    /** Executes a custom-decoded durable closure using explicit timing controls. */
+    /**
+     * Does a piece of work, reads its stored result with a decoder of yours, and holds the Flow for
+     * as long as you say.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<Integer> number =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * WorkflowHandler weigh = ctx -> Outcomes.complete(ctx.step("weigh:v1", () -> 1200, "weighed",
+     *         number, DurableStepOptions.builder().leaseMs(60_000).build()));
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run the work; it must not return {@code null}
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return the result
+     * @throws StaleLeaseException if you do not hold the Flow any more. Let it out of the handler
+     * @throws DurableMutationOutcomeUnknownException if the connection broke while the result was
+     *     on its way. Let it out of the handler: the lease ends, and the next claim finds out
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> T step(
             String name,
             Callable<? extends T> run,
@@ -222,7 +491,26 @@ public final class WorkflowContext {
                                 client.step(claim(), name, run, toState, resultDecoder, options)));
     }
 
-    /** Asynchronously executes a durable closure and retains the refreshed claim. */
+    /**
+     * Does a piece of work that ends later and stores its result with the Flow, without blocking a
+     * thread. It works like {@link #step(String, Callable, String)}.
+     *
+     * <pre>{@code
+     * AsyncWorkflowHandler ship = ctx -> ctx.stepAsync("buy-label:v1",
+     *                 () -> CompletableFuture.supplyAsync(() -> "label for " + ctx.id()), "labelled")
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public CompletableFuture<Object> stepAsync(
             String name, Supplier<? extends CompletionStage<?>> run, String toState) {
         return mutateAsync(
@@ -237,7 +525,28 @@ public final class WorkflowContext {
                                         continuationExecutor)));
     }
 
-    /** Asynchronously executes a durable closure with explicit timing controls. */
+    /**
+     * Does a piece of work that ends later, and holds the Flow for as long as you say.
+     *
+     * <pre>{@code
+     * DurableStepOptions tenMinutes = DurableStepOptions.builder().leaseMs(600_000).build();
+     * AsyncWorkflowHandler encode = ctx -> ctx.stepAsync("encode:v1",
+     *                 () -> CompletableFuture.supplyAsync(() -> "s3://videos/" + ctx.id()),
+     *                 "encoded", tenMinutes)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public CompletableFuture<Object> stepAsync(
             String name,
             Supplier<? extends CompletionStage<?>> run,
@@ -255,7 +564,31 @@ public final class WorkflowContext {
                                         continuationExecutor)));
     }
 
-    /** Invokes an asynchronous durable closure on a caller-owned executor. */
+    /**
+     * Does a piece of work that ends later, started on a pool of yours. Use it when starting the
+     * work blocks.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * AsyncWorkflowHandler ship = ctx -> ctx.stepAsync("buy-label:v1",
+     *                 () -> CompletableFuture.completedFuture("label for " + ctx.id()),
+     *                 "labelled", DurableStepOptions.defaults(), pool)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result; it is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread.
+     *     It is not closed
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public CompletableFuture<Object> stepAsync(
             String name,
             Supplier<? extends CompletionStage<?>> run,
@@ -269,7 +602,28 @@ public final class WorkflowContext {
                                         claim(), name, run, toState, options, closureExecutor)));
     }
 
-    /** Asynchronously executes a typed durable closure and retains the refreshed claim. */
+    /**
+     * Does a piece of work that ends later and gives you the result as your own type.
+     *
+     * <pre>{@code
+     * AsyncWorkflowHandler ship = ctx -> ctx.stepAsync("charge:v1",
+     *                 () -> CompletableFuture.supplyAsync(() -> "receipt-" + ctx.id()),
+     *                 "charged", String.class)
+     *         .thenApply(receipt -> Outcomes.complete(Map.of("receipt", receipt)));
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -278,7 +632,31 @@ public final class WorkflowContext {
         return stepAsync(name, run, toState, type, defaultStepOptions, continuationExecutor);
     }
 
-    /** Asynchronously executes a typed durable closure with explicit timing controls. */
+    /**
+     * Does a piece of work that ends later, with the result as your own type, and holds the Flow
+     * for as long as you say.
+     *
+     * <pre>{@code
+     * DurableStepOptions tenMinutes = DurableStepOptions.builder().leaseMs(600_000).build();
+     * AsyncWorkflowHandler encode = ctx -> ctx.stepAsync("encode:v1",
+     *                 () -> CompletableFuture.supplyAsync(() -> "s3://videos/" + ctx.id()),
+     *                 "encoded", String.class, tenMinutes)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -288,7 +666,33 @@ public final class WorkflowContext {
         return stepAsync(name, run, toState, type, options, continuationExecutor);
     }
 
-    /** Invokes a typed asynchronous durable closure on a caller-owned executor. */
+    /**
+     * Does a piece of work that ends later, with the result as your own type, started on a pool of
+     * yours.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * AsyncWorkflowHandler ship = ctx -> ctx.stepAsync("charge:v1",
+     *                 () -> CompletableFuture.completedFuture("receipt-" + ctx.id()),
+     *                 "charged", String.class, DurableStepOptions.defaults(), pool)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result; it is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param type the class of the result; {@code Void.class} for work without one
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread.
+     *     It is not closed
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -309,7 +713,29 @@ public final class WorkflowContext {
                                         closureExecutor)));
     }
 
-    /** Asynchronously executes a durable closure with a caller-supplied replay decoder. */
+    /**
+     * Does a piece of work that ends later and reads its stored result with a decoder of yours.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<Integer> number =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * AsyncWorkflowHandler weigh = ctx -> ctx.stepAsync("weigh:v1",
+     *                 () -> CompletableFuture.completedFuture(1200), "weighed", number)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -318,7 +744,32 @@ public final class WorkflowContext {
         return stepAsync(name, run, toState, resultDecoder, defaultStepOptions);
     }
 
-    /** Asynchronously executes a custom-decoded durable closure with timing controls. */
+    /**
+     * Does a piece of work that ends later, reads its stored result with a decoder of yours, and
+     * holds the Flow for as long as you say.
+     *
+     * <pre>{@code
+     * DurableResultDecoder<Integer> number =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * AsyncWorkflowHandler weigh = ctx -> ctx.stepAsync("weigh:v1",
+     *                 () -> CompletableFuture.completedFuture(1200), "weighed", number,
+     *                 DurableStepOptions.builder().leaseMs(60_000).build())
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result. It is not called when
+     *     the result is stored already, and it must not block
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow; without it the worker's lease counts
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -328,7 +779,34 @@ public final class WorkflowContext {
         return stepAsync(name, run, toState, resultDecoder, options, continuationExecutor);
     }
 
-    /** Invokes a custom-decoded asynchronous closure on a caller-owned executor. */
+    /**
+     * Does a piece of work that ends later, with a decoder of yours, started on a pool of yours.
+     *
+     * <pre>{@code
+     * ExecutorService pool = Executors.newFixedThreadPool(4);
+     * DurableResultDecoder<Integer> number =
+     *         bytes -> Integer.parseInt(new String(bytes, StandardCharsets.UTF_8));
+     * AsyncWorkflowHandler weigh = ctx -> ctx.stepAsync("weigh:v1",
+     *                 () -> CompletableFuture.completedFuture(1200), "weighed", number,
+     *                 DurableStepOptions.defaults(), pool)
+     *         .thenApply(Outcomes::complete);
+     * }</pre>
+     *
+     * @param <T> the class of the result
+     * @param name the name of the step. It is how the server finds the stored result again, so
+     *     never change it for work that is under way; add a version, such as {@code charge:v1}
+     * @param run starts the work and gives a stage that ends with the result; it is not called when
+     *     the result is stored already
+     * @param toState the state the Flow goes to when the step is stored
+     * @param resultDecoder makes your type from the stored bytes; it is used the first time too
+     * @param options how long to hold the Flow
+     * @param closureExecutor where {@code run} is called. It must hand the work to another thread.
+     *     It is not closed
+     * @return a future with the result. It fails with the exceptions that {@link #step(String,
+     *     Callable, String, Class)} throws. Do not cancel it or give it a time limit: then nobody
+     *     knows whether the step was stored, and the Flow is lost for this handler
+     * @throws IllegalStateException if another step or {@code advance} of this handler still runs
+     */
     public <T> CompletableFuture<T> stepAsync(
             String name,
             Supplier<? extends CompletionStage<? extends T>> run,
@@ -350,9 +828,19 @@ public final class WorkflowContext {
     }
 
     /**
-     * Reads one of this Flow's child groups, ordered by child id.
+     * Reads what the children of this Flow brought back. Use it in the handler of the state that
+     * follows {@link Outcomes#waitForChildren(List, String, String, String)}.
      *
-     * @throws FerricStoreException when the Flow has no group with that id
+     * <pre>{@code
+     * WorkflowHandler packed = ctx -> {
+     *     List<?> parcels = ctx.childResults(null).children().stream().map(ChildResult::result).toList();
+     *     return Outcomes.complete(parcels);
+     * };
+     * }</pre>
+     *
+     * @param groupId the name of the group; {@code null} means {@code default}
+     * @return the children, ordered by id, with their results and errors
+     * @throws FerricStoreException if this Flow has no such group
      */
     public ChildGroupResults childResults(String groupId) {
         ClaimedItem current = claim();
@@ -365,6 +853,18 @@ public final class WorkflowContext {
         return results;
     }
 
+    /**
+     * Reads a named value of the Flow, such as one a signal left with it. It is read as it was when
+     * the worker claimed the Flow.
+     *
+     * <pre>{@code
+     * WorkflowHandler afterPayment = ctx ->
+     *         Outcomes.transition("packing", Map.of("receipt", ctx.value("receipt")));
+     * }</pre>
+     *
+     * @param name the name it was stored with
+     * @return the value, decoded, or {@code null} when there is none
+     */
     public Object value(String name) {
         Object direct = job.values().get(name);
         if (direct != null) {

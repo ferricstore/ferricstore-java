@@ -41,6 +41,7 @@ docker compose down -v
 - Preserve the escape hatch: anything missing from typed helpers must still work through `client.command(...)`.
 - Add tests for command shape when adding a typed wrapper.
 - Keep examples compile-checked.
+- Write every comment for somebody who has never seen FerricStore: what it does for them, when to use it, and an example with believable work.
 
 ## Quality Gates
 
@@ -52,6 +53,7 @@ mise run quality
 
 The `quality` profile fails on:
 
+- a public or protected item without a Javadoc comment, `@param`, `@return` or `@throws`, in the three published modules
 - compiler warnings with `-Xlint:all,-processing -Werror`
 - Error Prone compile-time bug patterns
 - Maven Enforcer dependency/build violations
@@ -69,7 +71,7 @@ launchers are excluded from the gate.
 ## Pull Request Checklist
 
 - Add or update tests.
-- Update README/docs when changing public API.
+- Update the comments and the guides in `docs/` when changing public API. [Their examples are compiled](docs/development.md#documentation).
 - Run `mise run test:java17`.
 - Run `mise run test`.
 - Run `mise run quality`.

@@ -3,16 +3,37 @@ package com.ferricstore;
 import java.util.Objects;
 
 /**
- * Options for opening a credit-based Flow push subscription (ADR-037).
+ * Which work the server sends to you, and how much of it at a time. See {@link
+ * FerricStoreClient#openPushSubscription(PushSubscriptionOptions)}.
  *
- * <p>The claim describes the jobs the server leases and pushes as credits allow. Batches are sized
- * by {@code maxBatch} ({@code 1..=10_000}) and bounded by granted credits ({@code initialCredits}
- * in {@code 0..=100_000}).
+ * <p>A <em>credit</em> is room for one Flow. The server sends work only while you have credits
+ * left, so it cannot flood you.
+ *
+ * <p>A worker with four threads never holds more than eight jobs:
+ *
+ * <pre>{@code
+ * PushSubscriptionOptions options = PushSubscriptionOptions.builder(
+ *                 ClaimDueOptions.builder("resize-photo", "worker-1").leaseMs(60_000).build())
+ *         .initialCredits(8)
+ *         .maxBatch(4)
+ *         .build();
+ * }</pre>
+ *
+ * @param claim the work you want, and how long you hold it
+ * @param initialCredits how many Flows the server may send before you grant more
+ * @param maxBatch how many Flows come together at most
  */
 public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits, int maxBatch) {
     static final int MAX_BATCH = 10_000;
     static final int MAX_CREDITS = 100_000;
 
+    /**
+     * Checks the numbers and the claim.
+     *
+     * @throws IllegalArgumentException if a number is out of range, or if the claim uses a setting
+     *     that a subscription does not support: {@code blockMs}, {@code nowMs}, several states,
+     *     payloads, named values or an experiment
+     */
     public PushSubscriptionOptions {
         Objects.requireNonNull(claim, "claim");
         if (maxBatch < 1 || maxBatch > MAX_BATCH) {
@@ -50,12 +71,32 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
         }
     }
 
-    /** Creates a builder with the required claim options. */
+    /**
+     * Starts the description of a subscription.
+     *
+     * <pre>{@code
+     * PushSubscriptionOptions.builder(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build()).build();
+     * }</pre>
+     *
+     * @param claim the work you want, and how long you hold it
+     * @return a new builder with 16 credits and up to 16 Flows in a batch
+     */
     public static Builder builder(ClaimDueOptions claim) {
         return new Builder(claim);
     }
 
-    /** Builder for {@link PushSubscriptionOptions}. */
+    /**
+     * Collects the settings for {@link PushSubscriptionOptions}. Every method returns the builder,
+     * so calls can be chained.
+     *
+     * <pre>{@code
+     * PushSubscriptionOptions.builder(ClaimDueOptions.builder("resize-photo", "worker-1").build())
+     *         .initialCredits(100)
+     *         .maxBatch(25)
+     *         .build();
+     * }</pre>
+     */
     public static final class Builder {
         private final ClaimDueOptions claim;
         private int initialCredits = 16;
@@ -65,19 +106,40 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
             this.claim = Objects.requireNonNull(claim, "claim");
         }
 
-        /** Sets the initial credit allowance granted on subscribe ({@code 0..=100_000}). */
+        /**
+         * How many Flows the server may send right away. The default is 16. Grant more with {@link
+         * FlowPushSubscription#grantCredits(int)} as you finish.
+         *
+         * <p>The lease of a Flow starts when it is sent, so do not ask for more than you can finish
+         * within it.
+         *
+         * @param value 0 to 100,000
+         * @return this builder
+         */
         public Builder initialCredits(int value) {
             this.initialCredits = value;
             return this;
         }
 
-        /** Sets the maximum jobs per pushed batch ({@code 1..=10_000}). */
+        /**
+         * How many Flows come together in one batch at most. The default is 16.
+         *
+         * @param value 1 to 10,000
+         * @return this builder
+         */
         public Builder maxBatch(int value) {
             this.maxBatch = value;
             return this;
         }
 
-        /** Builds immutable push subscription options. */
+        /**
+         * Makes the options.
+         *
+         * @return the options, ready for {@link
+         *     FerricStoreClient#openPushSubscription(PushSubscriptionOptions)}
+         * @throws IllegalArgumentException if a number is out of range, or if the claim uses a
+         *     setting that a subscription does not support
+         */
         public PushSubscriptionOptions build() {
             return new PushSubscriptionOptions(claim, initialCredits, maxBatch);
         }

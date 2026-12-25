@@ -7,6 +7,11 @@ import com.ferricstore.QueueClient;
 import com.ferricstore.QueueWorkerResult;
 import java.util.Map;
 
+/**
+ * Makes one thumbnail with a queue: puts a Flow in it, runs a worker once, and prints the counts.
+ *
+ * <p>Start here when a job has one step. {@link OrderWorkflowExample} shows a job with several.
+ */
 public final class DurableQueueExample {
     private static final System.Logger LOG = System.getLogger(DurableQueueExample.class.getName());
 

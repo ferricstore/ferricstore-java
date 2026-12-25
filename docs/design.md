@@ -5,11 +5,11 @@ FerricFlow is centered on durable state-machine records.
 The Java SDK keeps that visible. A flow has a `type`, `id`, current `state`, payload/value refs, lease/fencing data, retry metadata, history, and terminal status. Workers claim a state, execute normal Java code, then explicitly write one of these outcomes:
 
 ```java
-return Outcomes.transition("charged");
-return Outcomes.complete(Map.of("ok", true));
-return Outcomes.retry(Map.of("reason", "rate limited"));
-return Outcomes.release("wrong model"); // no attempt spent
-return Outcomes.fail(Map.of("reason", "bad input"));
+Outcome next = Outcomes.transition("charged");
+Outcome done = Outcomes.complete(Map.of("ok", true));
+Outcome later = Outcomes.retry(Map.of("reason", "rate limited"));
+Outcome back = Outcomes.release("wrong model"); // no attempt spent
+Outcome never = Outcomes.fail(Map.of("reason", "bad input"));
 ```
 
 ## What The SDK Does
@@ -31,6 +31,8 @@ return Outcomes.fail(Map.of("reason", "bad input"));
 - It does not require one Java service to own every workflow state.
 
 This matters because a flow can move between services. One Java worker can handle `created`, a Go service can handle `charged`, and a Python service can handle `receipt`. FerricFlow stores the durable state between them.
+
+Progress is stored as state transitions and not as a replayed Java stack. The current state, the lease, the retries, the history, the values and the next state that can be claimed are data on the server.
 
 ## Relation To Temporal, Restate, And DBOS
 

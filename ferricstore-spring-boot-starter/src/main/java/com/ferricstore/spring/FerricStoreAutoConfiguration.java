@@ -14,9 +14,40 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 
+/**
+ * Gives a Spring Boot application a ready client. Add the starter to your project, and you can
+ * inject a {@link FerricStoreClient}, a {@link QueueClient} and a {@link WorkflowClient}; Spring
+ * closes the client when the application stops.
+ *
+ * <p>The settings come from {@link FerricStoreProperties}, that is, from {@code ferricstore.*} in
+ * your {@code application.yml}. Whatever you define yourself wins: declare your own {@link Codec},
+ * {@link HttpTransportOptions}, {@link NativeTransportOptions} or {@link FerricStoreClient} bean,
+ * and it is used in place of the one made here.
+ *
+ * <p>Put a mail in the queue from a service of yours:
+ *
+ * <pre>{@code
+ * @Service
+ * class Signup {
+ *     private final Queue mails;
+ *
+ *     Signup(QueueClient queues) {
+ *         mails = queues.queue("send-email");
+ *     }
+ *
+ *     void welcome(String customerId, String address) {
+ *         mails.enqueue("welcome-" + customerId, address);
+ *     }
+ * }
+ * }</pre>
+ */
 @AutoConfiguration
 @EnableConfigurationProperties(FerricStoreProperties.class)
 public class FerricStoreAutoConfiguration {
+    /** Called by Spring. You do not need it. */
+    @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
+    public FerricStoreAutoConfiguration() {}
+
     @Bean
     @ConditionalOnMissingBean
     Codec ferricStoreCodec(FerricStoreProperties properties) {
