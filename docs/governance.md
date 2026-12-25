@@ -150,14 +150,14 @@ for (FlowRecord order : client.claimDue(
                     .build());
     if ("reserved".equals(new String((byte[]) charge.get("decision"), StandardCharsets.UTF_8))) {
         System.out.println("charge the card now, with the key " + order.id() + "-charge");
+        client.effectConfirm(order.id(), "charge", EffectStatusOptions.builder()
+                .partitionKey(order.partitionKey())
+                .lease(order.leaseToken(), order.fencingToken())
+                .externalId("ch_9") // what the provider calls it
+                .build());
     } else {
         System.out.println("somebody got this far: ask the provider before you charge");
     }
-    client.effectConfirm(order.id(), "charge", EffectStatusOptions.builder()
-            .partitionKey(order.partitionKey())
-            .lease(order.leaseToken(), order.fencingToken())
-            .externalId("ch_9")
-            .build());
 }
 ```
 

@@ -77,11 +77,12 @@ public final class HttpTransportOptions {
 
     /**
      * The settings a client uses when you give none: no sign-in, 10 seconds to connect and 30
-     * seconds per request.
+     * seconds per request. The servers want a user over HTTP, so this is for a gateway that signs
+     * in for you; otherwise see {@link Builder#username(String)}.
      *
      * <pre>{@code
-     * FerricStoreClient local = FerricStoreClient.connect(
-     *         "http://127.0.0.1:6380", new JsonCodec(), HttpTransportOptions.defaults());
+     * FerricStoreClient client = FerricStoreClient.connect(
+     *         "https://gateway.example.com", new JsonCodec(), HttpTransportOptions.defaults());
      * }</pre>
      *
      * @return the default settings

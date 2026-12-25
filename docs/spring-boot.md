@@ -155,7 +155,7 @@ These count only for an HTTP address:
 
 | Property | Default | It means |
 | --- | --- | --- |
-| `ferricstore.http.username` | none | sign in as this user; needs a password too |
+| `ferricstore.http.username` | none | sign in as this user; needs a password too. The servers want a user over HTTP, unless a gateway signs in for you |
 | `ferricstore.http.password` | none | the password. Without a user name it is ignored |
 | `ferricstore.http.bearer-token` | none | sign in with a token instead, for a gateway that checks one |
 | `ferricstore.http.headers` | none | more headers, as names and values |

@@ -52,7 +52,7 @@ FerricFlow, the part of the server that does this, never runs your code and neve
 
 A state says what has to happen next. There is nothing to declare: a state exists because a Flow is in it. Make one state for each step that can fail or wait by itself. `running`, `completed`, `failed` and `cancelled` belong to the server, so do not use them as names.
 
-`workflow("order", "created")` says in which state a new Flow starts, and `start(id, payload)` makes one. Starting the same Flow twice is fine and makes one. For a partition, a start time or attributes use `client.create` with the same type and state.
+`workflow("order", "created")` says in which state a new Flow starts, and `start(id, payload)` makes one. Starting the same Flow twice is fine and makes one, as long as the payload has [the same bytes](configuration.md#json-that-stays-the-same). For a partition, a start time or attributes use `client.create` with the same type and state.
 
 ## Say what comes next
 
