@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A workflow worker no longer runs the handler of the wrong state after a crash. A claim for one
+  state also brings Flows whose lease ran out in another one, and the worker ran the handler of the
+  state it had asked for: an order whose worker died in `charge` could be shipped without a charge.
+  It now runs the handler of the state the Flow is in, and puts the Flow back when it does not work
+  on that state. So a state that `step` or `advance` moves to needs a handler.
 - Cancelling a request, or its timeout, while the request was being written no longer closes the
   shared connection when the write completes: other requests on it failed with `native connection is
   closed`. A write that stays blocked still closes it, a quarter of a second later.
@@ -9,7 +14,7 @@
   with what it is for, its limits and an example. The README is a front page now, and its contents
   are in guides under `docs/`, with new ones for concepts, workflows, retries, signals, schedules,
   governance, production, troubleshooting, Spring Boot and Spring Statemachine. The build fails when
-  a comment is missing or an example does not compile. Nothing about behaviour changed.
+  a comment is missing or an example does not compile. This changed no behaviour.
 
 ## 0.9.0 - 2026-12-24
 
