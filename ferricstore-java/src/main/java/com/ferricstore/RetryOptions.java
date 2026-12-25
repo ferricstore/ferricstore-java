@@ -24,7 +24,7 @@ import java.util.Map;
  * @param error what went wrong, encoded by the client's codec; it is kept with the Flow
  * @param payload a new payload for the next try; {@code null} keeps the present one
  * @param runAtMs try again at this time, in milliseconds since 1970; 0 takes the wait of the policy
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for tests,
  *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
  *     the clock
  * @param values must be empty: a retry cannot store named values
@@ -156,7 +156,7 @@ public record RetryOptions(
          * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
          * unless it was started with {@code --client-clock true}.
          *
-         * @param value milliseconds since 1970; 0 means the clock of this machine
+         * @param value milliseconds since 1970; 0 means the clock of the server
          * @return this builder
          */
         public Builder nowMs(long value) {

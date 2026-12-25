@@ -32,6 +32,7 @@ public final class FerricStoreTransaction implements AutoCloseable {
     private final SessionCommandExecutor executor;
     private final FerricStoreClient client;
     private boolean active = true;
+    private boolean aborted;
 
     FerricStoreTransaction(SessionExecutorFactory factory, Codec codec, List<String> watchKeys) {
         executor = Objects.requireNonNull(factory.openSession(), "session executor");
@@ -144,9 +145,10 @@ public final class FerricStoreTransaction implements AutoCloseable {
      * Carries out the queued commands as one step and closes the connection.
      *
      * <p><strong>An empty list means that nothing was done</strong>, because another client changed
-     * a watched key: read the key again and retry with a new transaction. A command that fails
-     * while the transaction runs, for example {@code INCR} on text, does not stop the others: its
-     * place in the list holds a map with the key {@code error}.
+     * a watched key, and {@link #aborted()} is {@code true} then: read the key again and retry with
+     * a new transaction. A command that fails while the transaction runs, for example {@code INCR}
+     * on text, does not stop the others: its place in the list holds a map with the key {@code
+     * error}.
      *
      * <p>Take one pen from the stock, and try again when someone else was faster:
      *
@@ -168,7 +170,9 @@ public final class FerricStoreTransaction implements AutoCloseable {
         requireActive();
         active = false;
         try {
-            return Resp.list(executor.execute(List.of("EXEC")));
+            Object answers = executor.execute(List.of("EXEC"));
+            aborted = answers == null;
+            return Resp.list(answers);
         } finally {
             executor.close();
         }
@@ -211,6 +215,27 @@ public final class FerricStoreTransaction implements AutoCloseable {
         if (active) {
             discard();
         }
+    }
+
+    /**
+     * Tells whether {@link #execute()} did nothing because another client had changed a watched
+     * key.
+     *
+     * <pre>{@code
+     * try (FerricStoreTransaction sale = client.transaction(List.of("stock:mug"))) {
+     *     sale.command("SET", "stock:mug", "4");
+     *     sale.execute();
+     *     if (sale.aborted()) {
+     *         System.out.println("someone else was faster");
+     *     }
+     * }
+     * }</pre>
+     *
+     * @return {@code true} when the queued commands were not carried out for this reason; {@code
+     *     false} before {@link #execute()}
+     */
+    public boolean aborted() {
+        return aborted;
     }
 
     private void requireActive() {

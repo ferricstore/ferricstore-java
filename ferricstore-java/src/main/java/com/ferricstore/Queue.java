@@ -23,8 +23,7 @@ public final class Queue {
 
     /**
      * Puts one job in. It is stored before this method returns. Putting the same job in twice is
-     * fine and makes one job, as long as the payload has the same bytes. A map with several entries
-     * can come out in another order: {@link JsonCodec} says what to do.
+     * fine and makes one job, as long as the payload has the same bytes.
      *
      * <pre>{@code
      * new QueueClient(client).queue("send-email")
@@ -48,18 +47,18 @@ public final class Queue {
     }
 
     /**
-     * Puts many jobs in with one request. Each is decided on its own.
+     * Puts many jobs in with one request. Each is decided on its own. As with {@link
+     * #enqueue(String, Object)}, putting the same job in twice is fine and makes one job.
      *
-     * <p><strong>Look at the answer</strong>: unlike {@link #enqueue(String, Object)}, a name that
-     * is taken is reported as an error for that job, also when the payload is the same. Nothing is
-     * thrown.
+     * <p><strong>Look at the answer</strong>: a name that another job has, with another payload, is
+     * reported as an error for that job. Nothing is thrown.
      *
      * <pre>{@code
      * Object answer = new QueueClient(client).queue("send-email").enqueueMany(List.of(
      *         new CreateItem("letter-5-ann", "ann@example.com"),
      *         new CreateItem("letter-5-bob", "bob@example.com")));
      * long refused = ((List<?>) answer).stream().filter(result -> result instanceof List<?>).count();
-     * System.out.println(refused + " mails were there already");
+     * System.out.println(refused + " names belong to other mails");
      * }</pre>
      *
      * @param items the jobs
@@ -68,7 +67,11 @@ public final class Queue {
      */
     public Object enqueueMany(List<CreateItem> items) {
         return client.createMany(
-                CreateManyOptions.builder(type, items).state(state).independent(true).build());
+                CreateManyOptions.builder(type, items)
+                        .state(state)
+                        .idempotent(true)
+                        .independent(true)
+                        .build());
     }
 
     /**

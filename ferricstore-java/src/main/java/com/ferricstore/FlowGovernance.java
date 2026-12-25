@@ -30,10 +30,7 @@ import java.util.Set;
  * <p>A <em>scope</em> is your own name for what is counted, such as {@code refunds} or {@code
  * llm-tokens}. Text in the answers is undecoded {@code byte[]}, numbers are {@link Long}.
  *
- * <p>A "no", such as an empty budget, is a {@link NativeServerException}. <strong>FerricStore
- * (Elixir) 0.12.26 sends it in a form this client cannot read on a native connection</strong>: you
- * get a {@link NativeProtocolException} instead, and the connection is closed, so connect again.
- * ferricstore2 is not affected.
+ * <p>A "no", such as an empty budget, is a {@link NativeServerException}.
  *
  * <p>Set 600 of 1,000 tokens an hour aside before calling a model:
  *

@@ -9,7 +9,7 @@ package com.ferricstore;
  *
  * @param result what came out; {@code null} for none
  * @param payload a new payload; {@code null} keeps the present one
- * @param ttlMs meant for how long to keep the Flow; <strong>the workers of this version ignore
- *     it</strong>. Set {@link FlowPolicyOptions.Builder#retentionTtlMs(long)} for the type instead
+ * @param ttlMs keep the Flow this long from now, in milliseconds; {@code null} means the retention
+ *     of its type, see {@link FlowPolicyOptions.Builder#retentionTtlMs(long)}
  */
 public record CompleteOutcome(Object result, Object payload, Long ttlMs) implements Outcome {}

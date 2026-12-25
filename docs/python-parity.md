@@ -67,6 +67,7 @@ Legend:
 | `Queue.enqueue`, `enqueue_many` | Done | `enqueue`, `enqueueMany`. |
 | Worker `run_once` | Done | `QueueWorker.runOnce` with `batchSize`, `concurrency`, Java 21 virtual threads, or a custom `ExecutorService`. |
 | Reusable worker session | Done | `QueueWorker.openSession` reuses owned or borrowed execution resources across application-controlled polls. |
+| Lease renewal, waiting claims | Done | `leaseMs`, `leaseRenewal` and `blockMs` on `QueueWorker` and `WorkflowWorker`. |
 | Worker `run`, start/stop/join/stats | Partial | Java exposes reusable synchronous sessions; scheduling loops and service lifecycle remain application-owned. |
 | Worker `drain` | Done | `QueueWorkerSession.drain`, `WorkflowWorkerSession.drain`. |
 | Exception policy retry/fail/raise | Partial | Java retries handler exceptions by default. |

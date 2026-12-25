@@ -4,13 +4,20 @@ import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /** The Flows a session has claimed. Its handlers or a drain settle each of them, once. */
 final class HeldFlows {
+    private static final long MAX_WAIT_MS = 1_000;
+    private static final long IDLE_PAUSE_MS = 50;
+
     private final FerricStoreClient client;
+    private final long leaseMs;
+    private final boolean renewLeases;
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition quiet = lock.newCondition();
     private final Set<Held> flows = new LinkedHashSet<>();
@@ -22,8 +29,10 @@ final class HeldFlows {
     private boolean interrupted;
     private RuntimeException failure;
 
-    HeldFlows(FerricStoreClient client) {
+    HeldFlows(FerricStoreClient client, long leaseMs, boolean renewLeases) {
         this.client = client;
+        this.leaseMs = leaseMs;
+        this.renewLeases = renewLeases;
     }
 
     /** Claims and holds Flows. A draining worker gets none, and hands back what still arrives. */
@@ -46,6 +55,40 @@ final class HeldFlows {
             return List.of();
         } finally {
             settled();
+        }
+    }
+
+    /**
+     * Claims, and waits for work until the time is over. It asks again each second, so a drain does
+     * not wait for a claim that sleeps at the server.
+     *
+     * @param claim gets how long the server may wait, {@code null} for not at all
+     */
+    List<Held> claim(long waitMs, Function<Long, List<FlowRecord>> claim) {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs);
+        while (true) {
+            long asked = System.nanoTime();
+            long left = TimeUnit.NANOSECONDS.toMillis(deadline - asked);
+            long wait = Math.min(left, MAX_WAIT_MS);
+            List<Held> claimed = claim(() -> claim.apply(wait > 0 ? wait : null));
+            if (!claimed.isEmpty() || wait <= 0 || draining()) {
+                return claimed;
+            }
+            // A server that does not wait must not be asked without a pause.
+            long early = wait - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - asked);
+            if (early > 0 && !pause(Math.min(early, IDLE_PAUSE_MS))) {
+                return claimed;
+            }
+        }
+    }
+
+    private static boolean pause(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 
@@ -121,7 +164,17 @@ final class HeldFlows {
     void endPoll() {
         lock.lock();
         try {
+            flows.forEach(Held::endRenewal);
             flows.clear();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    boolean draining() {
+        lock.lock();
+        try {
+            return drain != null;
         } finally {
             lock.unlock();
         }
@@ -134,6 +187,9 @@ final class HeldFlows {
                 return false;
             }
             flows.addAll(claimed);
+            if (renewLeases) {
+                claimed.forEach(Held::renewLease);
+            }
             return true;
         } finally {
             lock.unlock();
@@ -189,6 +245,7 @@ final class HeldFlows {
         private Phase phase = Phase.WAITING;
         private Supplier<ClaimedItem> lease;
         private Thread handlerThread;
+        private LeaseRenewal renewal;
 
         private Held(FlowRecord job) {
             this.job = job;
@@ -229,6 +286,7 @@ final class HeldFlows {
                     return false;
                 }
                 phase = Phase.SETTLING;
+                endRenewal();
                 handlerThread = null;
                 inFlight++;
                 return true;
@@ -242,12 +300,33 @@ final class HeldFlows {
             lock.lock();
             try {
                 flows.remove(this);
+                endRenewal();
                 if (phase == Phase.SETTLING) {
                     settled();
                 } else if (phase == Phase.HANDED_BACK) {
                     clearInterrupt();
                 }
                 handlerThread = null;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void renewLease() {
+            renewal = LeaseRenewal.start(client, leaseMs, this::heldClaim);
+        }
+
+        private void endRenewal() {
+            if (renewal != null) {
+                renewal.close();
+                renewal = null;
+            }
+        }
+
+        private ClaimedItem heldClaim() {
+            lock.lock();
+            try {
+                return lease.get();
             } finally {
                 lock.unlock();
             }
@@ -261,6 +340,7 @@ final class HeldFlows {
         private ClaimedItem handBack() {
             ClaimedItem current = lease.get();
             phase = Phase.HANDED_BACK;
+            endRenewal();
             if (handlerThread != null) {
                 handlerThread.interrupt();
             }

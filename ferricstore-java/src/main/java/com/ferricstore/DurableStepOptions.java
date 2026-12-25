@@ -13,7 +13,7 @@ package com.ferricstore;
  *
  * @param leaseMs how long you hold the Flow from the moment of the step, in milliseconds
  * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
- *     started with {@code --client-clock true}); {@code null} means the clock of this machine
+ *     started with {@code --client-clock true}); {@code null} means the clock of the server
  */
 public record DurableStepOptions(long leaseMs, Long nowMs) {
     private static final long DEFAULT_LEASE_MS = 30_000;

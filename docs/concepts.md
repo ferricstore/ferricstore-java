@@ -92,7 +92,7 @@ One state for each step that can fail or wait by itself is a good size. Two thin
 
 A worker **claims** Flows: "give me orders that are `paid`". What it gets is its own for the time of a **lease**, 30 seconds unless it asks for another time.
 
-If the worker crashes, nobody has to notice. The lease ends, and the next claim takes the Flow. If a worker needs longer than its lease, it [extends](queue-workers.md#work-that-takes-longer-than-the-lease) it.
+If the worker crashes, nobody has to notice. The lease ends, and the next claim takes the Flow. While a handler runs, the workers of this SDK [renew](queue-workers.md#work-that-takes-longer-than-the-lease) the lease.
 
 ## Lease token and fencing token
 

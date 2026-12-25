@@ -11,12 +11,11 @@ import java.time.Duration;
  * <pre>{@code
  * QueueWorkerSession session = new QueueClient(client).queue("send-email")
  *         .worker("mailer-1")
+ *         .blockMs(5_000)
  *         .openSession(mail -> "sent");
  * Runtime.getRuntime().addShutdownHook(new Thread(() -> session.drain()));
  * while (running()) {
- *     if (session.runOnce().claimed() == 0) {
- *         Thread.sleep(500);
- *     }
+ *     session.runOnce();
  * }
  * session.close();
  * }</pre>

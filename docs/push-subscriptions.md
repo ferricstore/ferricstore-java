@@ -61,7 +61,7 @@ A batch holds ids, partitions and tokens, not payloads. Take the payload from wh
 
 ## When the connection is lost
 
-A subscription lives on one native connection (`ferric://` or `ferrics://`; over HTTP it throws a `FlowPushUnsupportedException`). When the connection is lost, `nextBatch` first hands out what had arrived and then throws. Connect again and open a new subscription. Flows you held come back when their lease ends.
+A subscription lives on one native connection (`ferric://` or `ferrics://`; over HTTP it throws a `FlowPushUnsupportedException`). When the connection is lost, `nextBatch` first hands out what had arrived and then throws. Open a new subscription with the same client, which connects again. Flows you held come back when their lease ends.
 
 The options of the claim that make no sense here are refused: `blockMs`, several states, payloads and named values.
 

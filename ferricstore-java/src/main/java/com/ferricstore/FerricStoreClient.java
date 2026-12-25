@@ -65,6 +65,8 @@ import java.util.function.Supplier;
 public final class FerricStoreClient implements AutoCloseable {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int MAX_FLOW_QUERY_BYTES = 16 * 1024;
+    // The names and values of one prefix in FERRICSTORE.HOTNESS: prefix, hot, cold, cold_pct.
+    private static final int HOTNESS_ROW = 8;
     private final CommandExecutor executor;
     private final AutoCloseable closeable;
     private final Codec codec;
@@ -112,7 +114,7 @@ public final class FerricStoreClient implements AutoCloseable {
         this.flowSteps = new FlowSteps(executor, this.codec);
         this.durableSteps = new DurableSteps(executor, this.codec);
         this.flowInsights = new FlowInsights(executor);
-        this.flowSchedules = new FlowSchedules(executor);
+        this.flowSchedules = new FlowSchedules(executor, this.codec);
         this.flowGovernance = new FlowGovernance(executor);
         this.flowForks = new FlowForks(executor);
     }
@@ -151,10 +153,8 @@ public final class FerricStoreClient implements AutoCloseable {
      *       HttpTransportOptions}, never into the address.
      * </ul>
      *
-     * <strong>A native client whose connection was lost, for example because the server restarted,
-     * does not connect again.</strong> Its commands then fail with a {@link
-     * NativeProtocolException}: close it and connect a new one. An HTTP client has no such
-     * connection and goes on.
+     * When the connection is lost, for example because the server restarted, the commands that were
+     * on their way fail with a {@link NativeProtocolException}. The next one connects again.
      *
      * <pre>{@code
      * try (FerricStoreClient orders = FerricStoreClient.connect(
@@ -1907,8 +1907,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * @throws OverloadedException if the server is too busy; try again later
      */
     public Object create(CreateOptions options) {
-        long now = options.nowMs() == 0 ? nowMs() : options.nowMs();
-        long runAt = options.runAtMs() == 0 ? now : options.runAtMs();
+        Long now = given(options.nowMs());
+        Long runAt = options.runAtMs() == 0 ? now : given(options.runAtMs());
         List<Object> cmd =
                 args(
                         "FLOW.CREATE",
@@ -1916,9 +1916,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         "TYPE",
                         options.type(),
                         "STATE",
-                        defaultState(options.state()),
-                        "NOW",
-                        now);
+                        defaultState(options.state()));
+        append(cmd, "NOW", now);
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "PARENT_FLOW_ID", options.parentFlowId());
@@ -2015,7 +2014,7 @@ public final class FerricStoreClient implements AutoCloseable {
         if (options.items().isEmpty()) {
             return List.of();
         }
-        long now = options.nowMs() == 0 ? nowMs() : options.nowMs();
+        long now = batchTime(options.nowMs());
         long runAt = options.runAtMs() == 0 ? now : options.runAtMs();
         boolean anyPartition =
                 options.items().stream()
@@ -2062,7 +2061,10 @@ public final class FerricStoreClient implements AutoCloseable {
                 cmd.add(item.id());
                 cmd.add("MIXED".equals(wirePartition) ? requiredPartition(item) : "-");
                 cmd.add(codec.encode(item.payload()));
-                appendNamedCounts(cmd, item.values(), item.valueRefs());
+                appendNamedCounts(
+                        cmd,
+                        mergeValues(options.values(), item.values()),
+                        mergeRefs(options.valueRefs(), item.valueRefs()));
             }
         } else {
             appendNamedValues(cmd, codec, options.values(), options.valueRefs());
@@ -2112,9 +2114,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         "WORKER",
                         options.worker(),
                         "LEASE_MS",
-                        options.leaseMs(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.leaseMs());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "PARENT_FLOW_ID", options.parentFlowId());
@@ -2201,7 +2202,7 @@ public final class FerricStoreClient implements AutoCloseable {
             String partitionKey,
             Long ttlMs,
             Boolean override) {
-        List<Object> cmd = args("FLOW.VALUE.PUT", codec.encode(value), "NOW", nowMs());
+        List<Object> cmd = args("FLOW.VALUE.PUT", codec.encode(value));
         append(cmd, "PARTITION", partitionKey);
         append(cmd, "OWNER_FLOW_ID", ownerFlowId);
         append(cmd, "NAME", name);
@@ -2273,11 +2274,10 @@ public final class FerricStoreClient implements AutoCloseable {
      *
      * @param id the Flow
      * @param signal what happened, a name of your own
-     * @param transitionTo {@code null}; the server refuses a move that does not say from which
-     *     state
+     * @param transitionTo {@code null}; a move must say from which state
      * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
      *     without one
-     * @param values named values to leave with the Flow; an empty map for none, not {@code null}
+     * @param values named values to leave with the Flow; {@code null} for none
      * @return {@code OK} as {@code byte[]}
      * @throws FlowNotFoundException if there is no such Flow in this partition
      */
@@ -2305,9 +2305,9 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param transitionTo the state the Flow goes to; {@code null} leaves it where it is
      * @param partitionKey the partition the Flow was created with; {@code null} for a Flow created
      *     without one
-     * @param values named values to leave with the Flow; an empty map for none, not {@code null}
+     * @param values named values to leave with the Flow; {@code null} for none
      * @param ifStates only if the Flow is in one of these states; needed with {@code transitionTo}.
-     *     An empty list allows every state; {@code null} is not allowed
+     *     {@code null} or an empty list allows every state
      * @return {@code OK} as {@code byte[]}
      * @throws FlowNotFoundException if there is no such Flow in this partition
      * @throws FlowWrongStateException if the Flow is in none of these states
@@ -2320,11 +2320,15 @@ public final class FerricStoreClient implements AutoCloseable {
             Map<String, ?> values,
             List<String> ifStates) {
         SignalOptions.Builder options = SignalOptions.builder(signal).partitionKey(partitionKey);
-        ifStates.forEach(options::ifState);
+        if (ifStates != null) {
+            ifStates.forEach(options::ifState);
+        }
         if (transitionTo != null) {
             options.transitionTo(transitionTo);
         }
-        values.forEach(options::value);
+        if (values != null) {
+            values.forEach(options::value);
+        }
         return signal(id, options.build());
     }
 
@@ -2354,17 +2358,17 @@ public final class FerricStoreClient implements AutoCloseable {
      * @throws NativeServerException if the idempotency key was used before with other content
      */
     public Object signal(String id, SignalOptions options) {
+        if (options.transitionTo() != null && options.ifStates().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "a signal that moves a Flow must say from which states: add ifState");
+        }
         List<Object> cmd = args("FLOW.SIGNAL", id, "SIGNAL", options.signal());
         append(cmd, "PARTITION", options.partitionKey());
         append(cmd, "IDEMPOTENCY", options.idempotencyKey());
         options.ifStates().forEach(ifState -> append(cmd, "IF_STATE", ifState));
         append(cmd, "TRANSITION_TO", options.transitionTo());
         append(cmd, "RUN_AT", options.runAtMs());
-        Object effectiveNow = options.nowMs();
-        if (effectiveNow == null) {
-            effectiveNow = nowMs();
-        }
-        append(cmd, "NOW", effectiveNow);
+        append(cmd, "NOW", options.nowMs());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
         appendNames(cmd, "DROP_VALUE", options.dropValues());
         appendNames(cmd, "OVERRIDE_VALUE", options.overrideValues());
@@ -2626,19 +2630,27 @@ public final class FerricStoreClient implements AutoCloseable {
      */
     public Object extendLease(
             String id, String leaseToken, long fencingToken, long leaseMs, String partitionKey) {
+        return command(
+                extendLeaseCommand(
+                        new ClaimedItem(id, leaseToken, fencingToken, partitionKey), leaseMs));
+    }
+
+    CompletableFuture<Object> extendLeaseAsyncForWorker(ClaimedItem claim, long leaseMs) {
+        return commandAsync(extendLeaseCommand(claim, leaseMs));
+    }
+
+    private static List<Object> extendLeaseCommand(ClaimedItem claim, long leaseMs) {
         List<Object> cmd =
                 args(
                         "FLOW.EXTEND_LEASE",
-                        id,
-                        leaseToken,
+                        claim.id(),
+                        claim.leaseToken(),
                         "FENCING",
-                        fencingToken,
+                        claim.fencingToken(),
                         "LEASE_MS",
-                        leaseMs,
-                        "NOW",
-                        nowMs());
-        append(cmd, "PARTITION", partitionKey);
-        return command(cmd);
+                        leaseMs);
+        append(cmd, "PARTITION", claim.partitionKey());
+        return cmd;
     }
 
     /**
@@ -2786,8 +2798,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     private List<Object> transitionCommand(TransitionOptions options) {
-        long now = options.nowMs() == 0 ? nowMs() : options.nowMs();
-        long runAt = options.runAtMs() == 0 ? now : options.runAtMs();
+        Long now = given(options.nowMs());
+        Long runAt = options.runAtMs() == 0 ? now : given(options.runAtMs());
         List<Object> cmd =
                 args(
                         "FLOW.TRANSITION",
@@ -2797,9 +2809,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         "LEASE_TOKEN",
                         options.leaseToken(),
                         "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        now);
+                        options.fencingToken());
+        append(cmd, "NOW", now);
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "RUN_AT", runAt);
@@ -2820,9 +2831,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.id(),
                         options.leaseToken(),
                         "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.fencingToken());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "RESULT", codec, options.result());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
@@ -2845,9 +2855,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.id(),
                         options.leaseToken(),
                         "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.fencingToken());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "ERROR", codec, options.error());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
@@ -2868,9 +2877,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.id(),
                         options.leaseToken(),
                         "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.fencingToken());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
         append(cmd, "REASON", options.reason());
@@ -2888,9 +2896,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.id(),
                         options.leaseToken(),
                         "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.fencingToken());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "ERROR", codec, options.error());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
@@ -2922,14 +2929,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * @throws FlowNotFoundException if there is no such Flow in this partition
      */
     public Object cancel(CancelOptions options) {
-        List<Object> cmd =
-                args(
-                        "FLOW.CANCEL",
-                        options.id(),
-                        "FENCING",
-                        options.fencingToken(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+        List<Object> cmd = args("FLOW.CANCEL", options.id(), "FENCING", options.fencingToken());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "LEASE_TOKEN", options.leaseToken());
         append(cmd, "PARTITION", options.partitionKey());
         appendEncoded(cmd, "REASON", codec, options.reason());
@@ -2956,10 +2957,6 @@ public final class FerricStoreClient implements AutoCloseable {
      *         CompleteManyOptions.builder(photos).independent(true).build());
      * }</pre>
      *
-     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
-     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
-     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
-     *
      * @param options the Flows with their tokens, and the result
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
      *     independent}, a list with one entry for each Flow in the same order: {@code ok}, or a
@@ -2971,7 +2968,7 @@ public final class FerricStoreClient implements AutoCloseable {
         if (options.items().isEmpty()) {
             return List.of();
         }
-        return recordsOrResponse(command(completeManyCommand(options)));
+        return Resp.batch(command(completeManyCommand(options)), codec);
     }
 
     /**
@@ -2987,10 +2984,6 @@ public final class FerricStoreClient implements AutoCloseable {
      * client.transitionMany(
      *         TransitionManyOptions.builder("running", "resized", photos).independent(true).build());
      * }</pre>
-     *
-     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
-     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
-     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the two states
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3014,7 +3007,7 @@ public final class FerricStoreClient implements AutoCloseable {
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
         append(cmd, "PRIORITY", options.priority());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", batchTime(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
@@ -3022,7 +3015,7 @@ public final class FerricStoreClient implements AutoCloseable {
             append(cmd, "RETURN", "OK_ON_SUCCESS");
         }
         appendFencedItems(cmd, options.partitionKey(), options.items(), true);
-        return recordsOrResponse(command(cmd));
+        return Resp.batch(command(cmd), codec);
     }
 
     /**
@@ -3036,10 +3029,6 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .independent(true)
      *         .build());
      * }</pre>
-     *
-     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
-     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
-     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the error
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3062,12 +3051,12 @@ public final class FerricStoreClient implements AutoCloseable {
         appendEncoded(cmd, "ERROR", codec, options.error());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", batchTime(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
         appendClaimedItems(cmd, options.partitionKey(), options.items());
-        return recordsOrResponse(command(cmd));
+        return Resp.batch(command(cmd), codec);
     }
 
     /**
@@ -3102,7 +3091,7 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.partitionKey() == null ? "MIXED" : options.partitionKey());
         append(cmd, "RUN_AT", options.runAtMs() == 0 ? null : options.runAtMs());
         append(cmd, "REASON", options.reason());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", given(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendClaimedItems(cmd, options.partitionKey(), options.items());
         return FlowReleases.parse(command(cmd), options.items());
@@ -3119,10 +3108,6 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .independent(true)
      *         .build());
      * }</pre>
-     *
-     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
-     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
-     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their tokens, and the error
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3142,12 +3127,12 @@ public final class FerricStoreClient implements AutoCloseable {
         appendEncoded(cmd, "ERROR", codec, options.error());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "TTL", options.ttlMs());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", batchTime(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
         appendClaimedItems(cmd, options.partitionKey(), options.items());
-        return recordsOrResponse(command(cmd));
+        return Resp.batch(command(cmd), codec);
     }
 
     /**
@@ -3162,10 +3147,6 @@ public final class FerricStoreClient implements AutoCloseable {
      *         .independent(true)
      *         .build());
      * }</pre>
-     *
-     * <p><strong>When the first Flow of the list is refused</strong>, this method cannot read the
-     * answer and throws a {@link FerricStoreException}: "failed to decode JSON payload". The others
-     * may have been done all the same. Look with {@link #get(String, String)} before you try again.
      *
      * @param options the Flows with their fencing tokens, and the reason
      * @return {@code OK} as {@code byte[]} when all went well. Otherwise, and always with {@code
@@ -3184,12 +3165,12 @@ public final class FerricStoreClient implements AutoCloseable {
                         options.partitionKey() == null ? "MIXED" : options.partitionKey());
         appendEncoded(cmd, "REASON", codec, options.reason());
         append(cmd, "TTL", options.ttlMs());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", batchTime(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
         appendFencedItems(cmd, options.partitionKey(), options.items(), false);
-        return recordsOrResponse(command(cmd));
+        return Resp.batch(command(cmd), codec);
     }
 
     /**
@@ -3281,8 +3262,8 @@ public final class FerricStoreClient implements AutoCloseable {
             String reason,
             Long nowMs,
             boolean returnRecord) {
-        long effectiveNowMs = nowMs == null ? nowMs() : nowMs;
-        List<Object> cmd = args("FLOW.REWIND", id, "TO_EVENT", toEvent, "NOW", effectiveNowMs);
+        List<Object> cmd = args("FLOW.REWIND", id, "TO_EVENT", toEvent);
+        append(cmd, "NOW", nowMs);
         append(cmd, "PARTITION", partitionKey);
         append(cmd, "EXPECT_STATE", expectState);
         append(cmd, "RUN_AT", runAtMs);
@@ -3548,9 +3529,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Starts children of a Flow with the server's defaults. <strong>Both servers refuse this short
-     * form today</strong>: a parent must say to which states it goes afterwards, and only {@link
-     * #spawnChildren(SpawnChildrenOptions)} can say that. Use that one.
+     * Cannot start children: a parent must say to which state it goes afterwards, and only {@link
+     * #spawnChildren(SpawnChildrenOptions)} can say that. Use that one:
      *
      * <pre>{@code
      * client.spawnChildren(SpawnChildrenOptions.builder(
@@ -3568,10 +3548,11 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param partitionKey the parent's partition
      * @param leaseToken the token of your claim of the parent; {@code null} when nobody holds it
      * @param fencingToken the parent's fencing token
-     * @return {@code OK} as {@code byte[]}
-     * @throws NativeServerException always, with "exhaust_to must include success and failure
-     *     states"
+     * @return nothing, as it always throws
+     * @throws FerricStoreException always, as the server misses the parent's next state
+     * @deprecated use {@link #spawnChildren(SpawnChildrenOptions)}
      */
+    @Deprecated(since = "0.10.0")
     public Object spawnChildren(
             String parentFlowId,
             List<ChildSpec> children,
@@ -3673,6 +3654,10 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     private List<Object> spawnChildrenCommand(SpawnChildrenOptions options) {
+        String failure = options.failure();
+        if (failure == null && "none".equals(options.waitMode())) {
+            failure = options.success(); // the server wants both, though nothing is waited for
+        }
         List<Object> cmd =
                 args(
                         "FLOW.SPAWN_CHILDREN",
@@ -3680,15 +3665,14 @@ public final class FerricStoreClient implements AutoCloseable {
                         "GROUP",
                         options.groupId(),
                         "WAIT",
-                        options.waitMode(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.waitMode());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         append(cmd, "LEASE_TOKEN", options.leaseToken());
         append(cmd, "FENCING", options.fencingToken());
         append(cmd, "WAIT_STATE", options.waitState());
         append(cmd, "SUCCESS", options.success());
-        append(cmd, "FAILURE", options.failure());
+        append(cmd, "FAILURE", failure);
         append(cmd, "FROM_STATE", options.fromState());
         append(cmd, "ON_CHILD_FAILED", options.onChildFailed());
         append(cmd, "ON_PARENT_CLOSED", options.onParentClosed());
@@ -3726,7 +3710,7 @@ public final class FerricStoreClient implements AutoCloseable {
                 cmd.add(child.id());
                 cmd.add(child.partitionKey() == null ? "-" : child.partitionKey());
                 cmd.add(child.type());
-                cmd.add(codec.encode(child.payload()));
+                cmd.add(Encoded.of(codec, child.payload()));
                 appendNamedCounts(
                         cmd,
                         mergeValues(options.values(), child.values()),
@@ -3738,7 +3722,7 @@ public final class FerricStoreClient implements AutoCloseable {
             for (ChildSpec child : options.children()) {
                 cmd.add(child.id());
                 cmd.add(child.type());
-                cmd.add(codec.encode(child.payload()));
+                cmd.add(Encoded.of(codec, child.payload()));
             }
         }
         return cmd;
@@ -4534,12 +4518,22 @@ public final class FerricStoreClient implements AutoCloseable {
      *
      * @param args {@code TOP} and a number for how many prefixes to look at; 10 unless given
      * @return {@code hot_reads}, {@code cold_reads}, {@code hot_read_pct}, {@code
-     *     cold_reads_per_second} and {@code top_n}. Each prefix has a row of its own with {@code
-     *     prefix}, {@code hot}, {@code cold} and {@code cold_pct}; a map can hold only the last
-     *     row, so use {@link #command(Object...)} with {@code FERRICSTORE.HOTNESS} to see them all
+     *     cold_reads_per_second}, {@code top_n}, and {@code prefixes}: a list with one map for each
+     *     prefix, which has {@code prefix}, {@code hot}, {@code cold} and {@code cold_pct}
      */
     public Map<String, Object> ferricstoreHotness(Object... args) {
-        return Resp.parseKv(command(prefix("FERRICSTORE.HOTNESS", args)));
+        List<Object> answer = Resp.list(command(prefix("FERRICSTORE.HOTNESS", args)));
+        int rows = 0;
+        while (rows < answer.size() && !"prefix".equals(Resp.string(answer.get(rows)))) {
+            rows += 2;
+        }
+        Map<String, Object> report = Resp.map(answer.subList(0, Math.min(rows, answer.size())));
+        List<Map<String, Object>> prefixes = new ArrayList<>();
+        for (int row = rows; row < answer.size(); row += HOTNESS_ROW) {
+            prefixes.add(Resp.map(answer.subList(row, Math.min(row + HOTNESS_ROW, answer.size()))));
+        }
+        report.put("prefixes", List.copyOf(prefixes));
+        return report;
     }
 
     /**
@@ -4642,7 +4636,7 @@ public final class FerricStoreClient implements AutoCloseable {
         append(cmd, "WORKER", options.worker());
         append(cmd, "LEASE_MS", options.leaseMs() == 0 ? 30_000 : options.leaseMs());
         append(cmd, "LIMIT", options.limit() == 0 ? 1 : options.limit());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         if (!options.partitionKeys().isEmpty()) {
             cmd.add("PARTITIONS");
@@ -4692,9 +4686,8 @@ public final class FerricStoreClient implements AutoCloseable {
                         "LEASE_MS",
                         options.leaseMs() == 0 ? 30_000 : options.leaseMs(),
                         "LIMIT",
-                        options.limit() == 0 ? 1 : options.limit(),
-                        "NOW",
-                        options.nowMs() == 0 ? nowMs() : options.nowMs());
+                        options.limit() == 0 ? 1 : options.limit());
+        append(cmd, "NOW", given(options.nowMs()));
         append(cmd, "PARTITION", options.partitionKey());
         if (!options.partitionKeys().isEmpty()) {
             cmd.add("PARTITIONS");
@@ -4766,7 +4759,7 @@ public final class FerricStoreClient implements AutoCloseable {
         Map<String, Object> mapped = new LinkedHashMap<>();
         mapped.put("id", child.id());
         mapped.put("type", child.type());
-        mapped.put("payload", codec.encode(child.payload()));
+        mapped.put("payload", Encoded.of(codec, child.payload()));
         String partition =
                 child.partitionKey() == null || child.partitionKey().isEmpty()
                         ? shared.partitionKey()
@@ -4788,7 +4781,7 @@ public final class FerricStoreClient implements AutoCloseable {
             return;
         }
         Map<String, Object> encoded = new LinkedHashMap<>();
-        values.forEach((name, value) -> encoded.put(name, codec.encode(value)));
+        values.forEach((name, value) -> encoded.put(name, Encoded.of(codec, value)));
         mapped.put("values", encoded);
     }
 
@@ -4834,16 +4827,6 @@ public final class FerricStoreClient implements AutoCloseable {
                 cmd.add(item.leaseToken() == null ? "-" : item.leaseToken());
             }
         }
-    }
-
-    private Object recordsOrResponse(Object response) {
-        if (response instanceof List<?> list
-                && (list.isEmpty()
-                        || list.get(0) instanceof Map<?, ?>
-                        || list.get(0) instanceof List<?>)) {
-            return Resp.records(response, codec);
-        }
-        return response;
     }
 
     @SuppressWarnings("PMD.AvoidCatchingNPE") // Preserve the established indexed validation error.
@@ -5108,7 +5091,7 @@ public final class FerricStoreClient implements AutoCloseable {
         appendEncoded(cmd, "RESULT", codec, options.result());
         appendEncoded(cmd, "PAYLOAD", codec, options.payload());
         append(cmd, "TTL", options.ttlMs());
-        append(cmd, "NOW", options.nowMs() == 0 ? nowMs() : options.nowMs());
+        append(cmd, "NOW", batchTime(options.nowMs()));
         appendBool(cmd, "INDEPENDENT", options.independent());
         appendMutationFields(cmd, options.mutationFields());
         appendNamedValues(cmd, codec, options.values(), options.valueRefs());
@@ -5129,12 +5112,10 @@ public final class FerricStoreClient implements AutoCloseable {
         List<CompleteItemFailure> failures = new ArrayList<>();
         for (int index = 0; index < outcomes.size(); index++) {
             Object entry = outcomes.get(index);
-            if (entry instanceof List<?> pair
-                    && pair.size() == 2
-                    && "error".equalsIgnoreCase(Resp.string(pair.get(0)))) {
+            if (Resp.refusal(entry)) {
                 ClaimedItem item =
                         index < items.size() ? items.get(index) : new ClaimedItem("", "", 0L, null);
-                failures.add(new CompleteItemFailure(item, Resp.string(pair.get(1))));
+                failures.add(new CompleteItemFailure(item, Resp.string(((List<?>) entry).get(1))));
             } else {
                 ok++;
             }
@@ -5210,6 +5191,16 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         throw new IllegalArgumentException(
                 "fetch_or_compute ownership token must be a non-empty string or byte array");
+    }
+
+    /** The value of an option that the caller set, or null for the clock of the server. */
+    private static Long given(long timeMs) {
+        return timeMs == 0 ? null : timeMs;
+    }
+
+    /** The compact form of a batch always carries a time. */
+    private static long batchTime(long timeMs) {
+        return timeMs == 0 ? nowMs() : timeMs;
     }
 
     private static long nowMs() {

@@ -9,7 +9,7 @@ package com.ferricstore;
  *
  * @param error what went wrong; it is kept with the Flow
  * @param payload a new payload; {@code null} keeps the present one
- * @param ttlMs meant for how long to keep the Flow; <strong>the workers of this version ignore
- *     it</strong>. Set {@link FlowPolicyOptions.Builder#retentionTtlMs(long)} for the type instead
+ * @param ttlMs keep the Flow this long from now, in milliseconds; {@code null} means the retention
+ *     of its type, see {@link FlowPolicyOptions.Builder#retentionTtlMs(long)}
  */
 public record FailOutcome(Object error, Object payload, Long ttlMs) implements Outcome {}

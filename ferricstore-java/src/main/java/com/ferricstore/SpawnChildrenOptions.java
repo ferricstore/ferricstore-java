@@ -8,9 +8,9 @@ import java.util.Map;
  * Which children a Flow starts, and what the Flow does when they have ended. See {@link
  * FerricStoreClient#spawnChildren(SpawnChildrenOptions)}.
  *
- * <p>Name the parent's partition, its fencing token and the states {@link Builder#success(String)}
- * and {@link Builder#failure(String)}: the server asks for them always, and for {@link
- * Builder#waitState(String)} unless the parent does not wait.
+ * <p>Name the parent's partition, its fencing token and its next state {@link
+ * Builder#success(String)}. {@link Builder#failure(String)} and {@link Builder#waitState(String)}
+ * are needed too, unless the parent does not wait.
  *
  * <p>An order waits in {@code packing} and goes to {@code packed} once every parcel is ready:
  *
@@ -54,7 +54,7 @@ import java.util.Map;
  * @param values named values for every child
  * @param valueRefs named values for every child that are stored already
  * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it was
- *     started with {@code --client-clock true}); 0 means the clock of this machine
+ *     started with {@code --client-clock true}); 0 means the clock of the server
  */
 public record SpawnChildrenOptions(
         String parentFlowId,
@@ -240,7 +240,7 @@ public record SpawnChildrenOptions(
          * The state the parent goes to when a child fails, unless {@link #onChildFailed(String)} is
          * {@code ignore}.
          *
-         * @param value the state; always needed
+         * @param value the state; needed unless {@link #waitMode(String)} is {@code none}
          * @return this builder
          */
         public Builder failure(String value) {
@@ -360,7 +360,7 @@ public record SpawnChildrenOptions(
          * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
          * unless it was started with {@code --client-clock true}.
          *
-         * @param value milliseconds since 1970; 0 means the clock of this machine
+         * @param value milliseconds since 1970; 0 means the clock of the server
          * @return this builder
          */
         public Builder nowMs(long value) {

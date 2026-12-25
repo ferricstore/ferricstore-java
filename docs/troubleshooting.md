@@ -66,26 +66,25 @@ if (order != null && order.payloadRef() != null) {
 
 ## The payload is text like `{id=7}`, or a `byte[]`
 
-The program that stored it, or the one that reads it, uses `RawCodec`: the default of `connect(url)`, and of the Spring starter. Use `JsonCodec` in both. A map that was stored as `{id=7}` cannot be read back.
+The program that stored it, or the one that reads it, uses `RawCodec`: the default of `connect(url)`, and of the Spring starter. Use `JsonCodec` in both. A text like `{id=7}` is a map that a version before 0.10 stored with `RawCodec`, and cannot be read back.
 
 ## `failed to decode JSON payload`
 
-- Another program stored the Flow with another codec: the text is not JSON. All programs that share Flows need the same codec.
-- It came from `completeMany`, `retryMany`, `failMany`, `transitionMany` or `cancelMany`: then the server refused the first Flow of the list, for example because its lease was lost, and the client cannot read that answer. The other Flows may have been done. Look at them with `client.get`, and send the refused one no more.
+Another program stored the Flow with another codec: the text is not JSON. All programs that share Flows need the same codec.
 
 ## `StaleLeaseException`
 
-You do not hold the Flow any more. The usual reason is a handler that took longer than its lease. Another worker has the Flow now, so drop the result.
+You do not hold the Flow any more. Another worker may have it now, so drop the result. A worker [renews its leases](queue-workers.md#work-that-takes-longer-than-the-lease), so the usual reasons are:
 
-- Take a longer lease, or [extend it](queue-workers.md#work-that-takes-longer-than-the-lease).
-- Give calls to other systems a time limit.
+- The process stood still, or had no connection, for longer than the lease. Take a longer `leaseMs`.
+- The handler took longer than the lease, and you turned the renewal off or do the claiming yourself. Call `extendLease` in between.
 - If your code does the claiming, use the tokens of the newest claim. `step` and `advance` give you new ones each time.
 
 ## `FlowAlreadyExistsException`
 
 The id is taken. If it is the same work, that is what ids are for: use `idempotent(true)`, or catch it. If it is other work, choose an id that says so.
 
-`flow idempotency conflict` means that you did say `idempotent(true)`, but the Flow under this id has another payload. Is it the same map? `Map.of` with several entries has another order in every process, and the bytes count: [sort the keys](configuration.md#json-that-stays-the-same) or use a record.
+`flow idempotency conflict` means that you did say `idempotent(true)`, but the Flow under this id has another payload. Is it the same map? The bytes count, so [sort the keys](configuration.md#json-that-stays-the-same) when you gave `JsonCodec` a mapper of your own.
 
 ## `CROSSSLOT Flow shared value refs must hash to the Flow shard`
 
@@ -105,23 +104,22 @@ The Flow is in another state than the one you named. A Flow you have claimed is 
 
 ## The work is done twice
 
-- The handler takes longer than the lease, so another worker starts while the first one still works. See above.
+- The worker lost its lease, so another one starts while the first one still works. See above.
 - The worker crashed between the work and its report. That cannot be prevented, so make a second run [harmless](production.md#a-second-run-must-do-no-harm).
 - A signal arrived twice: give it an `idempotencyKey`.
 
 ## A Flow is tried over and over
 
-- `Outcomes.release(reason)` without a time makes it ready at once, and the same worker takes it again. Give a time.
-- A workflow handler that returns `null` writes nothing. The Flow stays held until its lease ends, and then runs again. Return an outcome.
+- `Outcomes.release(reason)` without a time makes it ready at once, and the next round takes it again. Give a time.
 - A Flow went on after a durable step and has no handler for the step's target state: `no workflow handler for state ...`.
 
 ## `native connection is closed`
 
-The connection was lost some time ago, for example because the server was restarted. The client does not connect again. Close it, connect a new one, and [build the worker so that it does this](production.md#a-whole-worker-service).
+The client was closed, for example at the end of its `try` block, and something still uses it. For a transaction or a Pub/Sub session it can also mean that its connection was lost: open a new one.
 
-## `duplicate native protocol map key while decoding`
+## `failed to reconnect native connection`
 
-FerricStore 0.12 said no to a command of [governance](governance.md), such as an empty budget, in a form this SDK cannot read. The connection is closed then. Connect again and treat it as a no, or use ferricstore2.
+The connection was lost and the server cannot be reached. Each command tries again, so [catch the exception and wait a little](production.md#connect-again).
 
 ## The server cannot be reached
 

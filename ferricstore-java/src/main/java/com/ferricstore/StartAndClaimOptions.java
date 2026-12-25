@@ -30,7 +30,7 @@ import java.util.Map;
  * @param parentFlowId a note of the Flow it came from
  * @param rootFlowId a note of the first Flow of the family; its own id when {@code null}
  * @param correlationId an id of your own to find it by
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for tests,
  *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
  *     the clock
  * @param priority 0, 1 or 2; it counts when others claim the Flow later
@@ -213,7 +213,7 @@ public record StartAndClaimOptions(
          * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
          * unless it was started with {@code --client-clock true}.
          *
-         * @param value milliseconds since 1970; 0 means the clock of this machine
+         * @param value milliseconds since 1970; 0 means the clock of the server
          * @return this builder
          */
         public Builder nowMs(long value) {

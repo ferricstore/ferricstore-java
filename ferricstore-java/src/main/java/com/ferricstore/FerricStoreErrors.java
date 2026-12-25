@@ -30,14 +30,15 @@ public final class FerricStoreErrors {
     private FerricStoreErrors() {}
 
     static FerricStoreException map(NativeServerException answer) {
-        if (answer.status() == NativeProtocol.STATUS_BUSY) {
+        if (answer.status() == NativeProtocol.STATUS_BUSY && !groupExists(answer.serverMessage())) {
             return new OverloadedException(answer.getMessage(), answer);
         }
         return typed(answer.serverMessage(), answer);
     }
 
     static FerricStoreException map(HttpCommandException answer) {
-        if ("busy".equals(answer.errorCode()) || "overloaded".equals(answer.errorCode())) {
+        boolean busy = "busy".equals(answer.errorCode()) || "overloaded".equals(answer.errorCode());
+        if (busy && !groupExists(answer.getMessage())) {
             return new OverloadedException(answer.getMessage(), answer);
         }
         return typed(answer.getMessage(), answer);
@@ -76,6 +77,11 @@ public final class FerricStoreErrors {
             return new InvalidCommandException(message, failure);
         }
         return failure;
+    }
+
+    /** Whether this is the answer for a consumer group that is there already, not for a load. */
+    private static boolean groupExists(String said) {
+        return said.contains("BUSYGROUP");
     }
 
     private static boolean staleLease(String lower) {

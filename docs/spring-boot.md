@@ -26,7 +26,6 @@ It puts a mail in the queue when a customer signs up, and sends the mails on a t
 
 ```java
 import com.ferricstore.FerricStoreException;
-import com.ferricstore.NativeProtocolException;
 import com.ferricstore.Queue;
 import com.ferricstore.QueueClient;
 import com.ferricstore.QueueWorkerSession;
@@ -35,9 +34,6 @@ import java.util.Map;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.LivenessState;
-import org.springframework.context.ApplicationContext;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.stereotype.Component;
@@ -72,13 +68,11 @@ public class MailApplication {
     /** Sends the mails for as long as the application runs. */
     @Component
     static class Mailer implements SmartLifecycle {
-        private final ApplicationContext application;
         private final QueueWorkerSession session;
         private volatile boolean running;
 
-        Mailer(ApplicationContext application, QueueClient queues) {
-            this.application = application;
-            session = queues.queue("send-email").worker("mailer-1").concurrency(8).openSession(mail -> {
+        Mailer(QueueClient queues) {
+            session = queues.queue("send-email").worker("mailer-1").concurrency(8).blockMs(5_000).openSession(mail -> {
                 System.out.println("sending a mail: " + mail.payload());
                 return "sent";
             });
@@ -106,12 +100,7 @@ public class MailApplication {
             try {
                 while (running) {
                     try {
-                        if (session.runOnce().claimed() == 0) {
-                            Thread.sleep(200);
-                        }
-                    } catch (NativeProtocolException lost) {
-                        AvailabilityChangeEvent.publish(application, LivenessState.BROKEN);
-                        return;
+                        session.runOnce();
                     } catch (FerricStoreException problem) {
                         System.err.println("trying again soon: " + problem.getMessage());
                         Thread.sleep(2_000);
@@ -131,12 +120,9 @@ Spring gives each group of beans 30 seconds to stop (`spring.lifecycle.timeout-p
 
 ## When the connection is lost
 
-**The client does not connect again after the server was restarted.** Every command then throws a `NativeProtocolException`, and that stays so until the application starts anew. You can
+The commands that were on their way throw a `NativeProtocolException`. The next one connects again, so the bean stays good after the server was restarted.
 
-- let the platform restart the application, as above: `LivenessState.BROKEN` makes the liveness check of Spring Boot Actuator fail, and Kubernetes then starts a new one; or
-- use an `http://` or `https://` address. An HTTP client has no connection that can be lost for good.
-
-The connection is made while the application starts. When the server cannot be reached then, the application does not start.
+The first connection is made while the application starts. When the server cannot be reached then, the application does not start.
 
 ## Every property
 

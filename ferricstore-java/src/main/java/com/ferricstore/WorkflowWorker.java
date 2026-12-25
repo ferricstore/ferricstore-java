@@ -7,6 +7,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -17,10 +18,10 @@ import java.util.function.Supplier;
  * <p>Three things to know:
  *
  * <ul>
- *   <li>It does not wait for work. {@link #runOnce()} returns at once when nothing is due, so pause
- *       in your loop.
- *   <li>A Flow is held for the time in {@link #leaseMs(long)}, 30 seconds unless you set it. The
- *       worker does not extend it; a step does.
+ *   <li>It waits for work only when you set {@link #blockMs(long)}. Without it {@link #runOnce()}
+ *       returns at once when nothing is due.
+ *   <li>A Flow is held for {@link #leaseMs(long)}, 30 seconds unless you set it, and for as long as
+ *       its handler runs. After a crash other workers get it when that time is over.
  *   <li>It takes only Flows without a partition, which is what {@link Workflow#start(String,
  *       Object)} makes. For others set {@link #partitionKey(String)}.
  * </ul>
@@ -31,27 +32,25 @@ import java.util.function.Supplier;
  *
  * <p>The settings do not change a worker: each gives you a new one.
  *
- * <p>A complete worker process. A client does not repair a lost connection, so the outer loop makes
- * a new one:
+ * <p>A complete worker process. When the connection is lost, a call fails, and the next one
+ * connects again:
  *
  * <pre>{@code
- * while (running()) {
- *     try (FerricStoreClient connection =
- *             FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec())) {
- *         Workflow order = new WorkflowClient(connection).workflow("ship-order", "paid");
- *         order.state("paid", ctx -> Outcomes.transition("packed"));
- *         order.state("packed", ctx -> Outcomes.complete("shipped"));
- *         try (WorkflowWorkerSession session =
- *                 order.worker("shipper-1", null).concurrency(8).leaseMs(60_000).openSession()) {
- *             while (running()) {
- *                 if (session.runOnce() == 0) {
- *                     Thread.sleep(500);
- *                 }
+ * try (FerricStoreClient connection =
+ *         FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec())) {
+ *     Workflow order = new WorkflowClient(connection).workflow("ship-order", "paid");
+ *     order.state("paid", ctx -> Outcomes.transition("packed"));
+ *     order.state("packed", ctx -> Outcomes.complete("shipped"));
+ *     try (WorkflowWorkerSession session =
+ *             order.worker("shipper-1", null).concurrency(8).blockMs(5_000).openSession()) {
+ *         while (running()) {
+ *             try {
+ *                 session.runOnce();
+ *             } catch (FerricStoreException problem) {
+ *                 System.err.println("trying again soon: " + problem.getMessage());
+ *                 Thread.sleep(2_000);
  *             }
  *         }
- *     } catch (FerricStoreException problem) {
- *         System.err.println("connecting again soon: " + problem.getMessage());
- *         Thread.sleep(2_000);
  *     }
  * }
  * }</pre>
@@ -63,14 +62,7 @@ public final class WorkflowWorker {
     private final List<String> states;
     private final Map<String, WorkflowHandler> handlers;
     private final Map<String, AsyncWorkflowHandler> asyncHandlers;
-    private final int batchSize;
-    private final int concurrency;
-    private final boolean virtualThreads;
-    private final ExecutorService executor;
-    private final long leaseMs;
-    private final Boolean reclaimExpired;
-    private final String partitionKey;
-    private final ClaimPreference preference;
+    private final WorkerSettings settings;
 
     WorkflowWorker(
             FerricStoreClient client,
@@ -79,21 +71,7 @@ public final class WorkflowWorker {
             List<String> states,
             Map<String, WorkflowHandler> handlers,
             Map<String, AsyncWorkflowHandler> asyncHandlers) {
-        this(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                WorkerExecutors.DEFAULT_BATCH_SIZE,
-                1,
-                false,
-                null,
-                30_000,
-                null,
-                null,
-                ClaimPreference.NONE);
+        this(client, type, worker, states, handlers, asyncHandlers, WorkerSettings.DEFAULTS);
     }
 
     private WorkflowWorker(
@@ -103,28 +81,18 @@ public final class WorkflowWorker {
             List<String> states,
             Map<String, WorkflowHandler> handlers,
             Map<String, AsyncWorkflowHandler> asyncHandlers,
-            int batchSize,
-            int concurrency,
-            boolean virtualThreads,
-            ExecutorService executor,
-            long leaseMs,
-            Boolean reclaimExpired,
-            String partitionKey,
-            ClaimPreference preference) {
+            WorkerSettings settings) {
         this.client = client;
         this.type = type;
         this.worker = worker;
         this.states = states;
         this.handlers = handlers;
         this.asyncHandlers = asyncHandlers;
-        this.batchSize = batchSize;
-        this.concurrency = concurrency;
-        this.virtualThreads = virtualThreads;
-        this.executor = executor;
-        this.leaseMs = leaseMs;
-        this.reclaimExpired = reclaimExpired;
-        this.partitionKey = partitionKey;
-        this.preference = preference;
+        this.settings = settings;
+    }
+
+    private WorkflowWorker with(WorkerSettings next) {
+        return new WorkflowWorker(client, type, worker, states, handlers, asyncHandlers, next);
     }
 
     /**
@@ -144,22 +112,7 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the number is not positive
      */
     public WorkflowWorker batchSize(int batchSize) {
-        WorkerExecutors.requirePositive("batchSize", batchSize);
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                leaseMs,
-                reclaimExpired,
-                partitionKey,
-                preference);
+        return with(settings.withBatchSize(batchSize));
     }
 
     /**
@@ -179,22 +132,7 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the number is not positive
      */
     public WorkflowWorker concurrency(int concurrency) {
-        WorkerExecutors.requirePositive("concurrency", concurrency);
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                leaseMs,
-                reclaimExpired,
-                partitionKey,
-                preference);
+        return with(settings.withConcurrency(concurrency));
     }
 
     /**
@@ -205,21 +143,7 @@ public final class WorkflowWorker {
      *     throws {@link UnsupportedOperationException} on Java older than 21
      */
     public WorkflowWorker virtualThreads() {
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                true,
-                null,
-                leaseMs,
-                reclaimExpired,
-                partitionKey,
-                preference);
+        return with(settings.withVirtualThreads());
     }
 
     /**
@@ -241,36 +165,18 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the pool is {@code null}
      */
     public WorkflowWorker executor(ExecutorService executor) {
-        if (executor == null) {
-            throw new IllegalArgumentException("executor cannot be null");
-        }
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                false,
-                executor,
-                leaseMs,
-                reclaimExpired,
-                partitionKey,
-                preference);
+        return with(settings.withExecutor(executor));
     }
 
     /**
-     * How long the worker holds a Flow, and what a step renews it to. Choose it longer than your
-     * longest step usually takes: when it ends too early, another worker does the same step again.
-     *
-     * <p>The carrier sometimes takes a minute to answer:
+     * How long the worker holds a Flow at first, and what a step renews it to. While the handler
+     * runs, the worker renews this each time a third of it has gone, so it need not be as long as
+     * the work. A shorter time brings the Flows of a crashed worker back sooner.
      *
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
      * order.state("paid", ctx -> Outcomes.complete("shipped"));
-     * WorkflowWorker shipper = order.worker("shipper-1", null).leaseMs(180_000);
+     * WorkflowWorker shipper = order.worker("shipper-1", null).leaseMs(60_000);
      * }</pre>
      *
      * @param value milliseconds; the default is 30,000
@@ -278,22 +184,44 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the number is not positive
      */
     public WorkflowWorker leaseMs(long value) {
-        FlowValidation.requirePositive(value, "leaseMs");
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                value,
-                reclaimExpired,
-                partitionKey,
-                preference);
+        return with(settings.withLeaseMs(value));
+    }
+
+    /**
+     * Whether the worker keeps a Flow for as long as its handler runs. Turn it off when a handler
+     * that hangs should lose its Flow: another worker gets it after {@link #leaseMs(long)}, and
+     * what the first one answers then is refused.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).leaseMs(120_000).leaseRenewal(false);
+     * }</pre>
+     *
+     * @param value {@code true} is the default
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public WorkflowWorker leaseRenewal(boolean value) {
+        return with(settings.withRenewLease(value));
+    }
+
+    /**
+     * How long {@link #runOnce()} waits for a Flow when none is ready in any of its states. The
+     * server answers as soon as there is one, so this is quicker than asking again and again, and
+     * costs less. {@link #runOnceAsync(Executor)} does not wait.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null).blockMs(5_000);
+     * }</pre>
+     *
+     * @param value milliseconds; the default 0 does not wait
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is negative
+     */
+    public WorkflowWorker blockMs(long value) {
+        return with(settings.withBlockMs(value));
     }
 
     /**
@@ -312,21 +240,7 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker reclaimExpired(boolean value) {
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                leaseMs,
-                value,
-                partitionKey,
-                preference);
+        return with(settings.withReclaimExpired(value));
     }
 
     /**
@@ -347,22 +261,7 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the key is blank
      */
     public WorkflowWorker partitionKey(String value) {
-        FlowValidation.requireText(value, "partitionKey");
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                leaseMs,
-                reclaimExpired,
-                value,
-                preference);
+        return with(settings.withPartitionKey(value));
     }
 
     /**
@@ -383,7 +282,7 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(List<String> partitions) {
-        return prefer(ClaimPreference.of(partitions, preference.windowMs()));
+        return prefer(ClaimPreference.of(partitions, settings.preference().windowMs()));
     }
 
     /**
@@ -404,7 +303,7 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(Supplier<List<String>> partitions) {
-        return prefer(new ClaimPreference(partitions, preference.windowMs()));
+        return prefer(new ClaimPreference(partitions, settings.preference().windowMs()));
     }
 
     /**
@@ -426,25 +325,11 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferWindowMs(long value) {
-        return prefer(new ClaimPreference(preference.partitions(), value));
+        return prefer(new ClaimPreference(settings.preference().partitions(), value));
     }
 
     private WorkflowWorker prefer(ClaimPreference next) {
-        return new WorkflowWorker(
-                client,
-                type,
-                worker,
-                states,
-                handlers,
-                asyncHandlers,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                leaseMs,
-                reclaimExpired,
-                partitionKey,
-                next);
+        return with(settings.withPreference(next));
     }
 
     /**
@@ -500,8 +385,7 @@ public final class WorkflowWorker {
 
     private static void requireDispatchingExecutor(Executor executor) {
         Thread caller = Thread.currentThread();
-        java.util.concurrent.atomic.AtomicBoolean inline =
-                new java.util.concurrent.atomic.AtomicBoolean();
+        AtomicBoolean inline = new AtomicBoolean();
         executor.execute(
                 () -> {
                     if (Thread.currentThread().equals(caller)) {
@@ -534,43 +418,66 @@ public final class WorkflowWorker {
     }
 
     WorkerExecutorLease openExecutorLease() {
-        return WorkerExecutorLease.create(concurrency, virtualThreads, executor);
+        return settings.openExecutorLease();
     }
 
     HeldFlows holdFlows() {
-        return new HeldFlows(client);
+        return settings.holdFlows(client);
     }
 
     int runOnce(WorkerExecutorLease executorLease, HeldFlows flows) {
-        int applied = 0;
+        Round round = new Round();
         for (String state : states) {
-            if (!handles(state)) {
-                throw new FerricStoreException("no workflow handler for state " + state);
-            }
-            int claimed = 0;
-            while (claimed < batchSize) {
-                int claimLimit = Math.min(concurrency, batchSize - claimed);
-                List<HeldFlows.Held> jobs = flows.claim(() -> claim(state, claimLimit));
-                if (jobs.isEmpty()) {
-                    break;
-                }
-                claimed += jobs.size();
-                applied +=
-                        (int)
-                                WorkerExecutors.run(
-                                                jobs,
-                                                concurrency,
-                                                executorLease,
-                                                job -> apply(job, handlerFor(job.job(), state)))
-                                        .stream()
-                                        .filter(settled -> settled)
-                                        .count();
-                if (jobs.size() < claimLimit) {
-                    break;
-                }
+            requireHandler(state);
+            runState(state, executorLease, flows, round);
+        }
+        if (round.claimed == 0 && settings.blockMs() > 0) {
+            waitForWork(executorLease, flows, round);
+        }
+        return round.applied;
+    }
+
+    private void requireHandler(String state) {
+        if (!handles(state)) {
+            throw new FerricStoreException("no workflow handler for state " + state);
+        }
+    }
+
+    private void runState(
+            String state, WorkerExecutorLease executorLease, HeldFlows flows, Round round) {
+        int claimed = 0;
+        while (claimed < settings.batchSize()) {
+            int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimed);
+            List<HeldFlows.Held> jobs = flows.claim(() -> claim(List.of(state), claimLimit, null));
+            boolean putBack = run(jobs, state, executorLease, round);
+            claimed += jobs.size();
+            // A Flow that was put back is ready again: the next claim would bring it at once.
+            if (jobs.size() < claimLimit || putBack) {
+                return;
             }
         }
-        return applied;
+    }
+
+    /** Nothing was ready in any state, so one claim waits for all of them together. */
+    private void waitForWork(WorkerExecutorLease executorLease, HeldFlows flows, Round round) {
+        int claimLimit = Math.min(settings.concurrency(), settings.batchSize());
+        List<HeldFlows.Held> jobs =
+                flows.claim(settings.blockMs(), blockMs -> claim(states, claimLimit, blockMs));
+        run(jobs, states.size() == 1 ? states.get(0) : null, executorLease, round);
+    }
+
+    /** Handles these Flows and says whether a handler put one back. */
+    private boolean run(
+            List<HeldFlows.Held> jobs, String asked, WorkerExecutorLease lease, Round round) {
+        List<Settled> results =
+                WorkerExecutors.run(
+                        jobs,
+                        settings.concurrency(),
+                        lease,
+                        job -> apply(job, handlerFor(job.job(), asked)));
+        round.claimed += jobs.size();
+        round.applied += (int) results.stream().filter(it -> it != Settled.HANDED_BACK).count();
+        return results.contains(Settled.PUT_BACK);
     }
 
     private boolean handles(String state) {
@@ -588,6 +495,10 @@ public final class WorkflowWorker {
         if (state == null || state.isEmpty() || "running".equals(asked)) {
             state = asked;
         }
+        if (state == null) {
+            throw new FerricStoreException(
+                    "the server did not say in which state " + job.id() + " is");
+        }
         if (states.contains(state) && handles(state)) {
             return new StateHandler(state, handlers.get(state), asyncHandlers.get(state));
         }
@@ -595,24 +506,23 @@ public final class WorkflowWorker {
         return new StateHandler(back, context -> Outcomes.transition(back), null);
     }
 
-    private List<FlowRecord> claim(String state, int limit) {
-        List<FlowRecord> jobs = client.claimDue(claimOptions(state, limit));
+    private List<FlowRecord> claim(List<String> wanted, int limit, Long blockMs) {
+        List<FlowRecord> jobs = client.claimDue(claimOptions(wanted, limit, blockMs));
         requireClaimLimit(jobs, limit);
         return jobs;
     }
 
-    private ClaimDueOptions claimOptions(String state, int claimLimit) {
-        ClaimDueOptions.Builder claim =
-                ClaimDueOptions.builder(type, worker)
-                        .state(state)
-                        .partitionKey(partitionKey)
-                        .payload(true)
-                        .leaseMs(leaseMs)
-                        .limit(claimLimit);
-        if (reclaimExpired != null) {
-            claim.reclaimExpired(reclaimExpired);
+    private ClaimDueOptions claimOptions(List<String> wanted, int limit, Long blockMs) {
+        ClaimDueOptions.Builder claim = settings.claim(type, worker, limit);
+        if (wanted.size() == 1) {
+            claim.state(wanted.get(0));
+        } else {
+            claim.states(wanted);
         }
-        return preference.addTo(claim).build();
+        if (blockMs != null) {
+            claim.blockMs(blockMs);
+        }
+        return claim.build();
     }
 
     private CompletableFuture<Integer> runStatesAsync(
@@ -634,13 +544,13 @@ public final class WorkflowWorker {
             int handledForState,
             String state,
             Executor handlerExecutor) {
-        if (handledForState >= batchSize) {
+        if (handledForState >= settings.batchSize()) {
             return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
         }
-        int claimLimit = Math.min(concurrency, batchSize - handledForState);
+        int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - handledForState);
         CompletableFuture<List<FlowRecord>> claimed;
         try {
-            claimed = client.claimDueAsyncForWorker(claimOptions(state, claimLimit));
+            claimed = client.claimDueAsyncForWorker(claimOptions(List.of(state), claimLimit, null));
         } catch (RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -669,11 +579,14 @@ public final class WorkflowWorker {
         if (jobs.isEmpty()) {
             return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
         }
+        AtomicBoolean putBack = new AtomicBoolean();
         return AsyncFutures.compose(
-                runJobsAsync(jobs, 0, state, handlerExecutor),
+                runJobsAsync(jobs, 0, state, handlerExecutor, putBack),
                 handled -> {
                     int totalForState = handledForState + handled;
-                    if (jobs.size() < claimLimit || totalForState >= batchSize) {
+                    if (jobs.size() < claimLimit
+                            || totalForState >= settings.batchSize()
+                            || putBack.get()) {
                         return runStatesAsync(
                                 stateIndex + 1, applied + totalForState, handlerExecutor);
                     }
@@ -689,35 +602,52 @@ public final class WorkflowWorker {
     }
 
     private CompletableFuture<Integer> runJobsAsync(
-            List<FlowRecord> jobs, int offset, String state, Executor handlerExecutor) {
+            List<FlowRecord> jobs,
+            int offset,
+            String state,
+            Executor handlerExecutor,
+            AtomicBoolean putBack) {
         if (offset >= jobs.size()) {
             return CompletableFuture.completedFuture(jobs.size());
         }
-        int end = Math.min(jobs.size(), offset + concurrency);
+        int end = Math.min(jobs.size(), offset + settings.concurrency());
         List<CompletableFuture<Void>> wave =
                 jobs.subList(offset, end).stream()
-                        .map(job -> applyAsync(job, handlerFor(job, state), handlerExecutor))
+                        .map(
+                                job ->
+                                        applyAsync(
+                                                job,
+                                                handlerFor(job, state),
+                                                handlerExecutor,
+                                                putBack))
                         .toList();
         return AsyncFutures.compose(
                 AsyncFutures.sequence(wave),
-                ignored -> runJobsAsync(jobs, end, state, handlerExecutor));
+                ignored -> runJobsAsync(jobs, end, state, handlerExecutor, putBack));
     }
 
     private CompletableFuture<Void> applyAsync(
-            FlowRecord job, StateHandler own, Executor handlerExecutor) {
+            FlowRecord job, StateHandler own, Executor handlerExecutor, AtomicBoolean putBack) {
         WorkflowContext context =
                 new WorkflowContext(
                         client,
                         job,
                         own.state(),
-                        DurableStepOptions.builder().leaseMs(leaseMs).build(),
+                        DurableStepOptions.builder().leaseMs(settings.leaseMs()).build(),
                         handlerExecutor);
+        LeaseRenewal renewal =
+                settings.renewLease()
+                        ? LeaseRenewal.start(client, settings.leaseMs(), context::heldClaim)
+                        : null;
         CompletableFuture<Outcome> handled =
                 invokeHandlerAsync(context, own.handler(), own.asyncHandler(), handlerExecutor);
         CompletableFuture<Void> result = new CompletableFuture<>();
         AtomicReference<CompletableFuture<?>> active = new AtomicReference<>(handled);
         handled.whenComplete(
-                (outcome, handlerFailure) -> {
+                (returned, handlerFailure) -> {
+                    if (renewal != null) {
+                        renewal.close();
+                    }
                     if (result.isDone()) {
                         return;
                     }
@@ -733,7 +663,7 @@ public final class WorkflowWorker {
                                                             current.leaseToken(),
                                                             current.fencingToken())
                                                     .partitionKey(current.partitionKey())
-                                                    .error(errorPayload(failure))
+                                                    .error(Encoded.error(client.codec(), failure))
                                                     .build());
                             active.set(retry);
                             if (result.isCancelled()) {
@@ -742,6 +672,10 @@ public final class WorkflowWorker {
                             }
                             completeVoid(retry, result);
                             return;
+                        }
+                        Outcome outcome = Encoded.outcome(client.codec(), returned);
+                        if (putsBack(outcome)) {
+                            putBack.set(true);
                         }
                         CompletableFuture<Object> mutation =
                                 applyOutcomeAsync(context.claimForFinalization(), outcome);
@@ -758,6 +692,9 @@ public final class WorkflowWorker {
         result.whenComplete(
                 (ignored, failure) -> {
                     if (result.isCancelled()) {
+                        if (renewal != null) {
+                            renewal.close();
+                        }
                         active.get().cancel(false);
                     }
                 });
@@ -772,8 +709,7 @@ public final class WorkflowWorker {
         CompletableFuture<Outcome> result = new CompletableFuture<>();
         AtomicReference<CompletableFuture<?>> active = new AtomicReference<>();
         Thread submittingThread = Thread.currentThread();
-        java.util.concurrent.atomic.AtomicBoolean dispatchReturned =
-                new java.util.concurrent.atomic.AtomicBoolean();
+        AtomicBoolean dispatchReturned = new AtomicBoolean();
         try {
             handlerExecutor.execute(
                     () -> {
@@ -845,13 +781,7 @@ public final class WorkflowWorker {
                             .build());
         }
         if (outcome instanceof CompleteOutcome complete) {
-            return client.completeAsyncForWorker(
-                    CompleteOptions.builder(
-                                    current.id(), current.leaseToken(), current.fencingToken())
-                            .partitionKey(current.partitionKey())
-                            .result(complete.result())
-                            .payload(complete.payload())
-                            .build());
+            return client.completeAsyncForWorker(completeOptions(current, complete));
         }
         if (outcome instanceof RetryOutcome retry) {
             return client.retryAsyncForWorker(
@@ -873,12 +803,7 @@ public final class WorkflowWorker {
             return client.spawnChildrenAsyncForWorker(wait.spawnOptions(current));
         }
         if (outcome instanceof FailOutcome fail) {
-            return client.failAsyncForWorker(
-                    FailOptions.builder(current.id(), current.leaseToken(), current.fencingToken())
-                            .partitionKey(current.partitionKey())
-                            .error(fail.error())
-                            .payload(fail.payload())
-                            .build());
+            return client.failAsyncForWorker(failOptions(current, fail));
         }
         return CompletableFuture.completedFuture(null);
     }
@@ -904,15 +829,15 @@ public final class WorkflowWorker {
     }
 
     /** Runs the handler and settles its Flow; {@code false} when a drain took the Flow. */
-    private boolean apply(HeldFlows.Held flow, StateHandler own) {
+    private Settled apply(HeldFlows.Held flow, StateHandler own) {
         WorkflowContext context =
                 new WorkflowContext(
                         client,
                         flow.job(),
                         own.state(),
-                        DurableStepOptions.builder().leaseMs(leaseMs).build());
+                        DurableStepOptions.builder().leaseMs(settings.leaseMs()).build());
         if (!flow.start(context::heldClaim)) {
-            return false;
+            return Settled.HANDED_BACK;
         }
         try {
             return handle(flow, context, own.handler(), own.asyncHandler());
@@ -921,7 +846,7 @@ public final class WorkflowWorker {
         }
     }
 
-    private boolean handle(
+    private Settled handle(
             HeldFlows.Held flow,
             WorkflowContext context,
             WorkflowHandler handler,
@@ -940,23 +865,29 @@ public final class WorkflowWorker {
             }
             if (!flow.finish()) {
                 context.cancelActiveMutation();
-                return false;
+                return Settled.HANDED_BACK;
             }
             rethrowNonRetryable(failure, flow.job().id(), true);
             ClaimedItem current = context.claimForFinalization();
             client.retry(
                     RetryOptions.builder(current.id(), current.leaseToken(), current.fencingToken())
                             .partitionKey(current.partitionKey())
-                            .error(errorPayload(failure))
+                            .error(Encoded.error(client.codec(), failure))
                             .build());
-            return true;
+            return Settled.APPLIED;
         }
         if (!flow.finish()) {
             context.cancelActiveMutation();
-            return false;
+            return Settled.HANDED_BACK;
         }
-        settle(context.claimForFinalization(), outcome);
-        return true;
+        Outcome stored = Encoded.outcome(client.codec(), outcome);
+        settle(context.claimForFinalization(), stored);
+        return putsBack(stored) ? Settled.PUT_BACK : Settled.APPLIED;
+    }
+
+    /** Whether the Flow is ready again at once. */
+    private static boolean putsBack(Outcome outcome) {
+        return outcome instanceof ReleaseOutcome release && release.runAtMs() == null;
     }
 
     private void settle(ClaimedItem current, Outcome outcome) {
@@ -973,13 +904,7 @@ public final class WorkflowWorker {
                             .partitionKey(current.partitionKey())
                             .build());
         } else if (outcome instanceof CompleteOutcome complete) {
-            client.complete(
-                    CompleteOptions.builder(
-                                    current.id(), current.leaseToken(), current.fencingToken())
-                            .partitionKey(current.partitionKey())
-                            .result(complete.result())
-                            .payload(complete.payload())
-                            .build());
+            client.complete(completeOptions(current, complete));
         } else if (outcome instanceof RetryOutcome retry) {
             client.retry(
                     applyRetryOutcome(
@@ -997,12 +922,7 @@ public final class WorkflowWorker {
         } else if (outcome instanceof WaitForChildrenOutcome wait) {
             client.spawnChildren(wait.spawnOptions(current));
         } else if (outcome instanceof FailOutcome fail) {
-            client.fail(
-                    FailOptions.builder(current.id(), current.leaseToken(), current.fencingToken())
-                            .partitionKey(current.partitionKey())
-                            .error(fail.error())
-                            .payload(fail.payload())
-                            .build());
+            client.fail(failOptions(current, fail));
         }
     }
 
@@ -1073,8 +993,42 @@ public final class WorkflowWorker {
         return builder;
     }
 
-    private static Map<String, String> errorPayload(Throwable e) {
-        return Map.of("message", String.valueOf(e.getMessage()), "type", e.getClass().getName());
+    private static CompleteOptions completeOptions(ClaimedItem claim, CompleteOutcome complete) {
+        CompleteOptions.Builder options =
+                CompleteOptions.builder(claim.id(), claim.leaseToken(), claim.fencingToken())
+                        .partitionKey(claim.partitionKey())
+                        .result(complete.result())
+                        .payload(complete.payload());
+        if (complete.ttlMs() != null) {
+            options.ttlMs(complete.ttlMs());
+        }
+        return options.build();
+    }
+
+    private static FailOptions failOptions(ClaimedItem claim, FailOutcome fail) {
+        FailOptions.Builder options =
+                FailOptions.builder(claim.id(), claim.leaseToken(), claim.fencingToken())
+                        .partitionKey(claim.partitionKey())
+                        .error(fail.error())
+                        .payload(fail.payload());
+        if (fail.ttlMs() != null) {
+            options.ttlMs(fail.ttlMs());
+        }
+        return options.build();
+    }
+
+    /** What one poll did so far. */
+    private static final class Round {
+        private int claimed;
+        private int applied;
+    }
+
+    private enum Settled {
+        APPLIED,
+        // The handler released it for now, so it is ready again.
+        PUT_BACK,
+        // The Flow is no longer this worker's; it is not counted.
+        HANDED_BACK
     }
 
     /** What to run for a claimed Flow: one of the two handlers is there. */

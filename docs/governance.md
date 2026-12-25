@@ -57,7 +57,7 @@ public class Answers {
 
 A **scope** is your own name for what is counted, such as `llm-tokens` or `refunds`. Texts in the answers are `byte[]`, numbers are `Long`.
 
-A "no", such as an empty budget, is thrown as a `NativeServerException`. **FerricStore 0.12.26 sends it in a form this SDK cannot read over the native protocol:** you get a `NativeProtocolException`, and the connection is closed, so you have to connect again. ferricstore2 does not have this problem.
+A "no", such as an empty budget, is thrown as a `NativeServerException`.
 
 ## Limits: only so many at once
 

@@ -36,9 +36,9 @@ public class Photos {
 
 `enqueue(id, payload)` stores one job before it returns. Build the id from what the job is about: then putting the same job in twice makes one job. A used id with *another* payload is refused with "flow idempotency conflict".
 
-The payload is compared byte for byte. `Map.of` with several entries writes them in another order in every process, so the same job can look like another one. Use a record, or [sort the keys](configuration.md#json-that-stays-the-same).
+The payload is compared byte for byte, and `JsonCodec` writes the same data [always the same](configuration.md#json-that-stays-the-same).
 
-`enqueueMany` stores many jobs with one request. It throws nothing for a job that is refused: the answer has one entry for each, either `ok` or a list of `error` and the reason. A name that is taken counts as refused there, also when the payload is the same.
+`enqueueMany` stores many jobs with one request. It throws nothing for a job that is refused: the answer has one entry for each, either `ok` or a list of `error` and the reason. A name that is taken by the same job answers `ok`, and by a job with another payload it is refused.
 
 For a start time, a priority, a partition or attributes, create the job yourself. A queue is nothing but a type and the state `queued`:
 
@@ -65,7 +65,9 @@ client.create(CreateOptions.builder("reminder-1001", "send-email")
 
 A job can run twice, for example when a worker crashes after the work and before its answer. So write the handler such that a second run does no harm. The easiest way is an idempotency key for the other system, made from `job.id()`.
 
-`Outcomes.release(reason)` without a time makes the job ready at once, and the same worker may take it again in the same round, over and over. Give a time when the reason lasts. After 100 releases, or as many as the [policy](retries-and-errors.md#a-policy-for-the-whole-type) says with `maxReleases`, each further one counts as a failed try.
+A result that the codec cannot store ends the job as `failed`: the work was done, and doing it again would end the same way.
+
+`Outcomes.release(reason)` without a time makes the job ready at once. This round leaves it alone, and the next one may take it again. Give a time when the reason lasts. After 100 releases, or as many as the [policy](retries-and-errors.md#a-policy-for-the-whole-type) says with `maxReleases`, each further one counts as a failed try.
 
 ## Choose the settings
 
@@ -79,6 +81,8 @@ QueueWorker encoder = new QueueClient(client)
 
 - **`concurrency`** is how many jobs run at the same time. The worker claims only as many as it can start, so nothing waits in your process while its lease runs out. The default is 1.
 - **`batchSize`** is how many jobs one `runOnce` handles at most. The default is 100.
+- **`blockMs`** is how long `runOnce` waits at the server when there is no job. Without it, it returns at once.
+- **`leaseMs`** is how soon another worker gets the job after a crash. The default is 30,000.
 - **`virtualThreads()`** runs handlers on virtual threads: right for many jobs that mostly wait for other systems. It needs Java 21 or newer and throws `UnsupportedOperationException` on older ones.
 - **`executor(pool)`** runs handlers on a pool of yours. You close it.
 
@@ -89,38 +93,38 @@ A setting does not change the worker you call it on: it gives you a new one.
 `runOnce(handler)` is for tests, scripts, cron jobs and functions that live for one request. A service opens a **session**, which keeps its threads between rounds, and calls `session.runOnce()` in a loop:
 
 ```java
-QueueWorker mailer = new QueueClient(client).queue("send-email").worker("mailer-1").concurrency(8);
+QueueWorker mailer = new QueueClient(client).queue("send-email").worker("mailer-1")
+        .concurrency(8)
+        .blockMs(5_000); // a new job is there at once, and an empty queue costs next to nothing
 try (QueueWorkerSession session = mailer.openSession(mail -> "sent")) {
     while (running()) {
-        if (session.runOnce().claimed() == 0) {
-            Thread.sleep(200); // the worker does not wait for work by itself
-        }
+        session.runOnce();
     }
 }
 ```
 
-The SDK starts no hidden threads that poll: you decide when to ask. If 200 ms are too long to wait, use a [push subscription](push-subscriptions.md) or a claim with `blockMs`.
+The SDK starts no hidden threads that poll: you decide when to ask.
 
 - One `runOnce` at a time for each session. For more work at once raise `concurrency`, or open another session.
 - `close()` waits up to 30 seconds for the handlers that run, or as long as you say with `close(Duration)`. What is left then comes back when its lease ends. `drain` hands it back at once instead.
-- **A native client does not repair a lost connection.** Put the client and the session into an outer loop that makes new ones after a `FerricStoreException`. [Production](production.md#a-whole-worker-service) has the whole program, with a clean stop.
+- When the connection is lost, `runOnce` throws a `FerricStoreException`, and the next one connects again. [Production](production.md#a-whole-worker-service) has the whole program, with a clean stop.
 
 ## Work that takes longer than the lease
 
-A queue worker holds each job for 30 seconds and does not extend that by itself. When the time is over, another worker gets the job, and the first one's result is refused with a `StaleLeaseException`. For longer jobs extend the lease from the handler, before it ends:
+A handler may take as long as it needs. The worker renews the lease each time a third of it has gone, and stops when the handler ends or the process dies. So `leaseMs` is only about the crash:
 
 ```java
-QueueHandler encode = video -> {
-    for (int part = 1; part <= 20; part++) {
-        client.extendLease(video.id(), video.leaseToken(), video.fencingToken(),
-                120_000, video.partitionKey());
-        System.out.println("encoding part " + part); // each part takes less than two minutes
-    }
-    return Map.of("parts", 20);
-};
+QueueWorker encoder = new QueueClient(client)
+        .queue("encode-video")
+        .worker("encoder-1")
+        .leaseMs(60_000); // after a crash another worker begins within a minute
+encoder.runOnce(video -> {
+    Thread.sleep(Duration.ofMinutes(20).toMillis()); // still ours
+    return "encoded";
+});
 ```
 
-A [workflow worker](workflows.md#the-worker) lets you choose the lease itself.
+A handler that hangs keeps its job, too. Give its calls to other systems a time limit, or turn the renewal off with `leaseRenewal(false)`: then another worker gets the job when the lease ends, and what the first one answers is refused with a `StaleLeaseException`.
 
 ## Jobs with a partition
 
@@ -164,4 +168,4 @@ for (ClaimedItem mail : client.claimJobs(
 }
 ```
 
-For many at once there are `completeMany`, `retryMany`, `failMany` and `transitionMany`, which send one request. Set `independent(true)`, so one lost lease does not hold up the others, and see [what happens when the first one is refused](troubleshooting.md#failed-to-decode-json-payload).
+For many at once there are `completeMany`, `retryMany`, `failMany` and `transitionMany`, which send one request. Set `independent(true)`, so one lost lease does not hold up the others. The answer has one entry for each Flow, and for a refused one a list of `error` and the reason.

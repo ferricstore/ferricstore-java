@@ -49,8 +49,10 @@ import javax.net.ssl.SSLSocket;
  * <p>{@link FerricStoreClient#connect(String)} makes one for you. Make it yourself to put something
  * around every command, such as logging, or to send commands without a client.
  *
- * <p>It does not connect again after the connection was lost: every later command throws a {@link
- * NativeProtocolException}. Close it then and make a new one.
+ * <p>When the connection is lost, the commands that were on their way throw a {@link
+ * NativeProtocolException}, since nobody knows whether the server did them. The next command opens
+ * a new connection; it throws when the server cannot be reached, and the one after it tries again.
+ * What belongs to one connection ends with it: transactions, subscriptions and pushed Flows.
  *
  * <p>Measure how long each command takes:
  *
@@ -113,8 +115,13 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private final AtomicBoolean draining = new AtomicBoolean();
     private final AtomicBoolean transportRetired = new AtomicBoolean();
     private final AtomicReference<RuntimeException> terminationFailure = new AtomicReference<>();
+    // The connection that took the place of a lost or draining one. Only the first executor makes
+    // replacements, so many losses in a row do not build a chain.
     private final AtomicReference<CompletableFuture<NativeExecutor>> replacement =
             new AtomicReference<>();
+    private final NativeExecutor root;
+    private final Set<NativeExecutor> replacements = ConcurrentHashMap.newKeySet();
+    private final AtomicBoolean initialized = new AtomicBoolean();
     private final CountDownLatch dataWriteStarted = new CountDownLatch(1);
     private final ConcurrentHashMap<Long, PendingRequest> pending = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, FlowPushSubscription> pushSubscriptions =
@@ -127,6 +134,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private final NativeEndpoint endpoint;
     private final NativeTransportOptions transportOptions;
     private final Semaphore pendingSlots;
+    private final WaitingLanes waitingLanes = new WaitingLanes(DATA_LANES + 1L);
     private final LongSupplier nanoTime;
     private final Duration requestTimeout;
     private final boolean dedicatedSession;
@@ -167,7 +175,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             LongSupplier nanoTime,
             Duration requestTimeout)
             throws IOException {
-        this(endpoint, transportOptions, dedicatedSession, nanoTime, requestTimeout, null);
+        this(endpoint, transportOptions, dedicatedSession, nanoTime, requestTimeout, null, null);
     }
 
     private NativeExecutor(
@@ -176,7 +184,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             boolean dedicatedSession,
             LongSupplier nanoTime,
             Duration requestTimeout,
-            SessionOpening opening)
+            SessionOpening opening,
+            NativeExecutor root)
             throws IOException {
         this.endpoint = endpoint;
         this.transportOptions = transportOptions;
@@ -184,6 +193,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         this.nanoTime = Objects.requireNonNull(nanoTime, "nano time");
         this.requestTimeout = requirePositiveTimeout(requestTimeout);
         this.dedicatedSession = dedicatedSession;
+        this.root = root == null ? this : root;
         Socket connected = connectSocket(endpoint, transportOptions.sslContext(), opening);
         this.socket = connected;
         try {
@@ -357,7 +367,13 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         try {
             session =
                     new NativeExecutor(
-                            endpoint, transportOptions, true, nanoTime, requestTimeout, opening);
+                            endpoint,
+                            transportOptions,
+                            true,
+                            nanoTime,
+                            requestTimeout,
+                            opening,
+                            null);
             session.initialize();
             if (!publishSessionOpening(opening)) {
                 throw NativeProtocolException.notSent("native connection is closed");
@@ -683,9 +699,10 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         ? (byte[]) prepared.payload()
                         : encodeRequestBody(prepared.payload());
         validateRequestBody(body);
+        boolean waits = !dedicatedSession && waitsOnServer(command);
         return new PreparedSingleStep(
                 prepared.opcode(),
-                prepared.laneId(),
+                waits ? waitingLane(prepared.laneId()) : prepared.laneId(),
                 body,
                 prepared.flags(),
                 effectiveRequestTimeout(command));
@@ -1216,6 +1233,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                             options.includeState(), options.includeAttributes());
             laneId = laneForRoute(options.worker());
             if (options.blockMs() != null && options.blockMs() > 0) {
+                laneId = waitingLane(laneId);
                 long minMs = Math.addExact(options.blockMs(), 5_000L);
                 if (minMs > timeout.toMillis()) {
                     timeout = Duration.ofMillis(minMs);
@@ -1280,6 +1298,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                             claim.includeState(), claim.includeAttributes());
             laneId = laneForRoute(claim.worker());
             if (claim.blockMs() != null && claim.blockMs() > 0) {
+                laneId = waitingLane(laneId);
                 long minMs = Math.addExact(claim.blockMs(), 5_000L);
                 if (minMs > timeout.toMillis()) {
                     timeout = Duration.ofMillis(minMs);
@@ -1597,7 +1616,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             pendingSlots.release();
             return AsyncFutures.failed(notSent("failed to allocate native request id", error));
         }
-        NativeFrame.Identity identity = new NativeFrame.Identity(laneId, opcode, requestId);
+        long lane = laneId < 0 ? waitingLanes.take(nanoTime.getAsLong(), -laneId) : laneId;
+        NativeFrame.Identity identity = new NativeFrame.Identity(lane, opcode, requestId);
         CompletableFuture<NativeResponseCodec.Response> wireResponse = new CompletableFuture<>();
         CompletableFuture<NativeResponseCodec.Response> result = new CompletableFuture<>();
         PendingRequest request =
@@ -1619,6 +1639,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
         wireResponse.whenComplete(
                 (response, failure) -> {
+                    if (laneId < 0) {
+                        giveBackLane(lane, response != null, deadlineNanos);
+                    }
                     removePending(requestId, request);
                     if (wireResponse.isCancelled()) {
                         abortIncompleteWrite(request);
@@ -1650,14 +1673,31 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
         try {
             writeExecutor.execute(
-                    () -> writeRequest(laneId, opcode, requestId, flags, body, request));
+                    () -> writeRequest(lane, opcode, requestId, flags, body, request));
         } catch (RejectedExecutionException error) {
             if (removePending(requestId, request)) {
                 wireResponse.completeExceptionally(
-                        NativeProtocolException.notSent("native connection is closed", error));
+                        closed.get()
+                                ? NativeProtocolException.notSent(
+                                        "native connection is closed", error)
+                                : replacedBeforeSending(error));
             }
         }
         return result;
+    }
+
+    /** Marks a request that waits at the server, so it gets a lane of its own if one is free. */
+    private static long waitingLane(long laneId) {
+        return -laneId;
+    }
+
+    private void giveBackLane(long lane, boolean answered, Long deadlineNanos) {
+        if (answered) {
+            waitingLanes.giveBack(lane, nanoTime.getAsLong());
+        } else if (deadlineNanos != null) {
+            // The caller gave up, but the server may still wait for as long as it was asked to.
+            waitingLanes.giveBack(lane, deadlineNanos);
+        }
     }
 
     private CompletableFuture<NativeResponseCodec.Response> requestOnReplacementAsync(
@@ -1736,15 +1776,40 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         return result;
     }
 
+    @SuppressWarnings({
+        "PMD.CompareObjectsWithEquals", // the same executor, not an equal one
+        "PMD.AvoidInstantiatingObjectsInLoops" // the loop goes round again only after a lost race
+    })
     private CompletableFuture<NativeExecutor> replacementAsync() {
-        CompletableFuture<NativeExecutor> current = replacement.get();
-        if (current != null) {
-            return current;
+        if (root != this) {
+            return root.replacementAsync();
         }
-        CompletableFuture<NativeExecutor> created = new CompletableFuture<>();
-        if (!replacement.compareAndSet(null, created)) {
-            return replacement.get();
+        while (true) {
+            CompletableFuture<NativeExecutor> current = replacement.get();
+            if (current != null && !isSpent(current)) {
+                return current;
+            }
+            CompletableFuture<NativeExecutor> created = new CompletableFuture<>();
+            if (replacement.compareAndSet(current, created)) {
+                connectReplacement(created);
+                return created;
+            }
         }
+    }
+
+    /** Whether this replacement cannot take requests any more. */
+    private static boolean isSpent(CompletableFuture<NativeExecutor> current) {
+        if (!current.isDone()) {
+            return false;
+        }
+        if (current.isCompletedExceptionally()) {
+            return true;
+        }
+        NativeExecutor next = current.join();
+        return next.draining.get() || next.closed.get();
+    }
+
+    private void connectReplacement(CompletableFuture<NativeExecutor> created) {
         try {
             reconnectExecutor.execute(
                     () -> {
@@ -1756,19 +1821,20 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                                             transportOptions,
                                             dedicatedSession,
                                             nanoTime,
-                                            requestTimeout);
+                                            requestTimeout,
+                                            null,
+                                            this);
                             next.initialize();
-                            if (closed.get()) {
-                                next.close();
-                                replacement.compareAndSet(created, null);
-                                created.completeExceptionally(
-                                        NativeProtocolException.notSent(
-                                                "native executor is closed"));
-                            } else {
-                                maxRequestFrameBytes.set(next.maxRequestFrameBytes.get());
-                                negotiatedCapabilities.set(next.negotiatedCapabilities.get());
-                                created.complete(next);
+                            replacements.add(next);
+                            if (next.transportRetired.get()) {
+                                replacements.remove(next);
                             }
+                            if (closed.get()) {
+                                throw NativeProtocolException.notSent("native executor is closed");
+                            }
+                            maxRequestFrameBytes.set(next.maxRequestFrameBytes.get());
+                            negotiatedCapabilities.set(next.negotiatedCapabilities.get());
+                            created.complete(next);
                         } catch (IOException | RuntimeException error) {
                             if (next != null) {
                                 next.close();
@@ -1781,7 +1847,6 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             replacement.compareAndSet(created, null);
             created.completeExceptionally(error);
         }
-        return created;
     }
 
     private void writeRequest(
@@ -1903,29 +1968,37 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private void retireIfGoAwayDrained() {
-        if (draining.get() && pending.isEmpty() && transportRetired.compareAndSet(false, true)) {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-                // The old GOAWAY transport is no longer eligible for writes.
-            }
-            writeExecutor.shutdownNow();
+        if (draining.get() && pending.isEmpty()) {
+            closeTransport();
         }
     }
 
-    private void retireAfterGoAway(RuntimeException failure) {
-        if (transportRetired.compareAndSet(false, true)) {
-            try {
-                socket.close();
-            } catch (IOException ignored) {
-                // The original protocol or transport failure remains authoritative.
-            }
-            writeExecutor.shutdownNow();
+    /** Closes the socket for good; a replacement takes the next requests. */
+    private void closeTransport() {
+        if (!transportRetired.compareAndSet(false, true)) {
+            return;
         }
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // Nothing is written to it any more, and a failure that led here is the one to report.
+        }
+        writeExecutor.shutdownNow();
+        root.replacements.remove(this);
+    }
+
+    /** Ends this connection and leaves what comes next to a replacement. */
+    private void retire(RuntimeException failure) {
+        draining.set(true);
+        closeTransport();
         pending.forEach(
                 (requestId, request) -> {
                     if (removePending(requestId, request)) {
-                        request.future().completeExceptionally(deliveryFailure(request, failure));
+                        request.future()
+                                .completeExceptionally(
+                                        mayHaveBeenSent(request)
+                                                ? failure
+                                                : replacedBeforeSending(failure));
                     }
                 });
         endPushSubscriptions(
@@ -1935,13 +2008,22 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     private static RuntimeException deliveryFailure(
             PendingRequest request, RuntimeException failure) {
+        return mayHaveBeenSent(request)
+                ? failure
+                : NativeProtocolException.notSent(
+                        "native connection failed before the request was sent", failure);
+    }
+
+    private static boolean mayHaveBeenSent(PendingRequest request) {
         synchronized (request) {
-            if (request.priorAttemptSent() || request.sent().get()) {
-                return failure;
-            }
+            return request.priorAttemptSent() || request.sent().get();
         }
+    }
+
+    /** The request may go to the replacement, as this connection never sent it. */
+    private static RuntimeException replacedBeforeSending(RuntimeException failure) {
         return NativeProtocolException.notSent(
-                "native connection failed before the request was sent", failure);
+                "native connection failed before the request was sent", new GoAwaySignal(failure));
     }
 
     private static RuntimeException goAwayFailure() {
@@ -2035,6 +2117,11 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             NativeResponseCodec.requireOk(request(NativeProtocol.OP_AUTH, 0, auth));
         }
         authenticated.set(!capabilities.authRequired() || endpoint.password() != null);
+        initialized.set(true);
+        if (closed.get()) {
+            throw new NativeProtocolException(
+                    "native connection failed while it was opened", terminationFailure.get());
+        }
     }
 
     private void readLoop(InputStream connectionInput) {
@@ -2135,11 +2222,12 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
     }
 
+    /** A session ends with its connection; a client's shared connection is replaced. */
     private void failTransport(RuntimeException failure) {
-        if (draining.get()) {
-            retireAfterGoAway(failure);
-        } else {
+        if (dedicatedSession || !initialized.get()) {
             terminate(failure);
+        } else if (!closed.get()) {
+            retire(failure);
         }
     }
 
@@ -2177,15 +2265,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             retryOperations.forEach(operation -> operation.cancel(failure));
             retryOperations.clear();
         }
-        CompletableFuture<NativeExecutor> pendingReplacement = replacement.get();
-        if (pendingReplacement != null) {
-            pendingReplacement.whenComplete(
-                    (next, replacementFailure) -> {
-                        if (next != null) {
-                            next.close();
-                        }
-                    });
-        }
+        root.replacements.remove(this);
+        replacements.forEach(NativeExecutor::close);
         assembler.clear();
         pending.forEach(
                 (requestId, request) -> {
@@ -2377,6 +2458,9 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         ScheduledThreadPoolExecutor executor =
                 new ScheduledThreadPoolExecutor(1, NativeExecutor::retryThread);
         executor.setRemoveOnCancelPolicy(true);
+        // A replaced connection must leave no thread behind.
+        executor.setKeepAliveTime(1, TimeUnit.SECONDS);
+        executor.allowCoreThreadTimeOut(true);
         return executor;
     }
 
@@ -2665,7 +2749,16 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
     }
 
+    /** Marks a request that this connection did not send and a replacement may. */
     private static final class GoAwaySignal extends RuntimeException {
         private static final long serialVersionUID = 1L;
+
+        private GoAwaySignal() {
+            super();
+        }
+
+        private GoAwaySignal(Throwable cause) {
+            super(cause);
+        }
     }
 }
