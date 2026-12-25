@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Documentation: every public class, method, option and exception of the three modules has a comment
+  with what it is for, its limits and an example. The README is a front page now, and its contents
+  are in guides under `docs/`, with new ones for concepts, workflows, retries, signals, schedules,
+  governance, production, troubleshooting, Spring Boot and Spring Statemachine. The build fails when
+  a comment is missing or an example does not compile. Nothing about behaviour changed.
+
 ## 0.9.0 - 2026-12-24
 
 - `FlowQueryException`: a refused FQL1 query says what is wrong. The message carries the server's
