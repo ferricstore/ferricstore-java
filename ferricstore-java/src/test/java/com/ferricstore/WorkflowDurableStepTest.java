@@ -260,7 +260,13 @@ final class WorkflowDurableStepTest {
                         "charge");
 
         assertEquals("stored-value", context.value("input"));
-        assertEquals(List.of("FLOW.VALUE.MGET", "value-ref-1"), commands.lastCall());
+        assertEquals(
+                List.of(
+                        "FLOW.VALUE.MGET",
+                        "value-ref-1",
+                        "MAX_BYTES",
+                        DurableSteps.WHOLE_VALUE_BYTES),
+                commands.lastCall());
     }
 
     @Test

@@ -15,6 +15,12 @@ import java.util.concurrent.ForkJoinPool;
 import java.util.function.Supplier;
 
 final class DurableSteps {
+    /**
+     * The limit of a read without a limit: ferricstore2 answers only the size of a value over 64
+     * KiB when no limit is sent. No server stores a value of 1 GiB.
+     */
+    static final long WHOLE_VALUE_BYTES = 1L << 30;
+
     private static final String VALUE_PREFIX = "__ferricstore_step__:sha256:";
     private final CommandExecutor executor;
     private final Codec codec;
@@ -383,7 +389,7 @@ final class DurableSteps {
     private <T> CompletableFuture<T> storedResultAsync(
             String reference, DurableResultDecoder<T> resultDecoder) {
         return AsyncFutures.map(
-                executeAsync(command("FLOW.VALUE.MGET", reference)),
+                executeAsync(command("FLOW.VALUE.MGET", reference, "MAX_BYTES", WHOLE_VALUE_BYTES)),
                 response -> {
                     if (!(response instanceof List<?> values) || values.size() != 1) {
                         throw new FerricStoreException(

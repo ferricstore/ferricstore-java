@@ -2257,7 +2257,10 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         List<Object> cmd = args("FLOW.VALUE.MGET");
         cmd.addAll(refs);
-        append(cmd, "MAX_BYTES", maxBytes);
+        append(
+                cmd,
+                "MAX_BYTES",
+                Objects.requireNonNullElse(maxBytes, DurableSteps.WHOLE_VALUE_BYTES));
         return Resp.list(command(cmd)).stream()
                 .map(item -> item instanceof byte[] bytes ? codec.decode(bytes) : item)
                 .toList();

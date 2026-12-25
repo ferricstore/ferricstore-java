@@ -110,7 +110,13 @@ final class WorkflowChildrenTest {
         assertEquals(
                 List.of("FLOW.GET", "report-1", "PARTITION", "tenant-1"), commands.calls.get(0));
         assertEquals(
-                List.of("FLOW.VALUE.MGET", "ref-result-1", "ref-error-2"), commands.calls.get(1));
+                List.of(
+                        "FLOW.VALUE.MGET",
+                        "ref-result-1",
+                        "ref-error-2",
+                        "MAX_BYTES",
+                        DurableSteps.WHOLE_VALUE_BYTES),
+                commands.calls.get(1));
         assertEquals(
                 new ChildGroupResults(
                         "parts",
