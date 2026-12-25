@@ -289,8 +289,8 @@ final class ClientAnswersTest {
 
     private static Map<String, Object> ordered(String... namesAndValues) {
         Map<String, Object> values = new LinkedHashMap<>();
-        for (int index = 0; index < namesAndValues.length; index += 2) {
-            values.put(namesAndValues[index], namesAndValues[index + 1]);
+        for (int index = 1; index < namesAndValues.length; index += 2) {
+            values.put(namesAndValues[index - 1], namesAndValues[index]);
         }
         return values;
     }

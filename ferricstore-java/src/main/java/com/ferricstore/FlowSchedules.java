@@ -101,7 +101,7 @@ public final class FlowSchedules {
         append(command, "EVERY_MS", options.everyMs());
         append(command, "CRON", options.cron());
         append(command, "TIMEZONE", options.timezone());
-        append(command, "TARGET", encoded(options.target()));
+        append(command, "TARGET", storedTarget(options.target()));
         append(command, "CATCHUP_POLICY", options.catchupPolicy());
         append(command, "OVERLAP_POLICY", options.overlapPolicy());
         append(command, "OVERLAP_RETRY_MS", options.overlapRetryMs());
@@ -951,7 +951,7 @@ public final class FlowSchedules {
         }
     }
 
-    private Map<String, Object> encoded(Map<String, ?> target) {
+    private Map<String, Object> storedTarget(Map<String, ?> target) {
         Map<String, Object> encoded = new LinkedHashMap<>(target);
         encoded.computeIfPresent("payload", (field, payload) -> encoded(payload));
         if (target.get("values") instanceof Map<?, ?> values) {
