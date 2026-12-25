@@ -41,6 +41,9 @@
   `spawnChildren` is deprecated: it had no way to name them, so no server ever took it.
 - `signal` takes `null` for no values and no states, and says that a move needs `ifState`.
 - `createMany` keeps the shared values when an item has values of its own.
+- Values over 64 KiB come whole on ferricstore2, unless you give a `maxBytes`: from `valueMGet`,
+  `childResults` and `ctx.value`, which answered a map with the size, and from a `step` that was done
+  before, which failed.
 - `Queue.enqueueMany` is idempotent, as `enqueue` is.
 - The payload and the values of a schedule's target go through the client's codec. A `byte[]` is
   stored as it is.

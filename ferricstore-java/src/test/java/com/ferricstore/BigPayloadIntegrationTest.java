@@ -108,6 +108,36 @@ final class BigPayloadIntegrationTest {
     }
 
     @Test
+    void aStepThatWasDoneBeforeGivesItsWholeResult() {
+        assumeIntegration();
+        try (FerricStoreClient client = connectJson()) {
+            String run = suffix();
+            String type = "java-big-step-" + run;
+            new QueueClient(client).queue(type).enqueue("step-" + run, "a topic");
+            FlowRecord job =
+                    client.claimDue(
+                                    ClaimDueOptions.builder(type, "java-big-step-worker")
+                                            .state("queued")
+                                            .build())
+                            .get(0);
+            Map<String, Object> report = big("report");
+
+            ClaimedItem stepped = client.step(job, "write", () -> report, "written").job();
+            DurableStepResult<Object> again =
+                    client.step(
+                            stepped,
+                            "write",
+                            () -> {
+                                throw new IllegalStateException("the step ran again");
+                            },
+                            "written");
+
+            assertTrue(again.replayed());
+            assertEquals(report, again.result());
+        }
+    }
+
+    @Test
     void claimReportsTheReferenceWhenAPayloadLimitKeepsTheOmission() {
         assumeIntegration();
         try (FerricStoreClient client = connectJson()) {
