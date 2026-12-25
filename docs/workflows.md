@@ -100,7 +100,7 @@ order.state("charged", pack);
 ```
 
 - The first time, the work is done, its result is stored, and the Flow moves to `charged`, all of it before `step` returns. When the result is there already, the work is skipped and you get the stored result.
-- The Flow is now in `charged`. When something fails after the step, it is tried again **from there**, so register a handler for that state too.
+- The Flow is now in `charged`. When something fails after the step, or the worker crashes, it is tried again **from there**, so register a handler for that state too.
 - The name `charge:v1` is how the server finds the result. Do not change it for work that is under way; when the step does something else, call it `charge:v2`.
 - Between the work and the storing there is a small gap in which a worker can crash. So give the other system the same idempotency key every time.
 - A step must return something other than `null`. For work without a result pass `Void.class`.
@@ -131,6 +131,7 @@ WorkflowWorker shop = order.worker("shop-1", List.of("created", "packing"))
 ```
 
 - `null` for the states means every state that has a handler by now. Different processes can work on different states.
+- **When a worker dies**, its Flow comes to the next worker that claims, also to one that asked for another state. That worker runs the handler of the state the Flow is **in**. When it does not work on that state, it puts the Flow back, and a worker that does takes it.
 - **`leaseMs`** is how long a Flow is held, 30,000 unless you set it. The worker does not extend it while a handler runs; a step does.
 - One `runOnce()` goes through the states in their order, takes up to `batchSize` Flows of each (100 by default), and returns how many it handled. It does not wait for work, so pause when it returns 0.
 - A service opens a session with `openSession()`, as with [queue workers](queue-workers.md#run-it). Concurrency, virtual threads, partitions and preferences work the same there.

@@ -26,8 +26,10 @@ import java.util.List;
  * }</pre>
  *
  * @param type the kind of work
- * @param state take only Flows in this state; {@code null} for every state
- * @param states take only Flows in one of these states; not together with {@code state}
+ * @param state take only Flows that wait in this state; {@code null} for every state. Flows whose
+ *     lease ran out come from any state all the same: look at {@code runState()} before you work on
+ *     one, or set {@code reclaimExpired} to {@code false}
+ * @param states take only Flows that wait in one of these states; not together with {@code state}
  * @param worker your name, shown as the owner of the lease
  * @param partitionKey take only from this partition; {@code ANY} for all; {@code null} for Flows
  *     created without one
@@ -108,7 +110,7 @@ public record ClaimDueOptions(
      * }</pre>
      *
      * @param type the kind of work
-     * @param state take only Flows in this state; {@code null} for every state
+     * @param state take only Flows that wait in this state; {@code null} for every state
      * @param states take only Flows in one of these states
      * @param worker your name, shown as the owner of the lease
      * @param partitionKey take only from this partition; {@code ANY} for all
@@ -187,7 +189,7 @@ public record ClaimDueOptions(
      * }</pre>
      *
      * @param type the kind of work
-     * @param state take only Flows in this state; {@code null} for every state
+     * @param state take only Flows that wait in this state; {@code null} for every state
      * @param states take only Flows in one of these states
      * @param worker your name, shown as the owner of the lease
      * @param partitionKey take only from this partition; {@code ANY} for all
@@ -323,7 +325,10 @@ public record ClaimDueOptions(
         }
 
         /**
-         * Takes only Flows in this state. The default is {@code queued}.
+         * Takes only Flows that wait in this state. The default is {@code queued}.
+         *
+         * <p>Flows whose lease ran out come from any state all the same: look at {@code runState()}
+         * before you work on one, or call {@code reclaimExpired(false)}.
          *
          * @param value the state; {@code null} takes Flows in every state
          * @return this builder

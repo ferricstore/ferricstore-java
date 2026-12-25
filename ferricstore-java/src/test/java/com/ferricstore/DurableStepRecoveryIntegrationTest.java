@@ -66,6 +66,49 @@ final class DurableStepRecoveryIntegrationTest {
         }
     }
 
+    /**
+     * A worker dies with an order in "ship". The next claim is for "charge", and brings the order
+     * all the same.
+     */
+    @Test
+    void aCrashedFlowGoesOnInTheStateItWasIn() throws Exception {
+        assumeIntegration();
+        String type = "java-crashed-state-" + suffix();
+        String id = type + ":order";
+        List<String> ran = new java.util.concurrent.CopyOnWriteArrayList<>();
+        try (FerricStoreClient client = connectJson()) {
+            Workflow workflow = new WorkflowClient(client).workflow(type, "ship");
+            for (String state : List.of("charge", "ship")) {
+                workflow.state(
+                        state,
+                        context -> {
+                            ran.add(state);
+                            return Outcomes.complete("done");
+                        });
+            }
+            workflow.start(id, "3 books");
+
+            dieInShip(client, type);
+            workflow.worker("cashier", List.of("charge")).runOnce();
+            assertEquals(List.of(), ran);
+            assertEquals("ship", client.get(id, null).state());
+
+            dieInShip(client, type);
+            workflow.worker("all", List.of("charge", "ship")).runOnce();
+            assertEquals(List.of("ship"), ran);
+            assertEquals("completed", client.get(id, null).state());
+        }
+    }
+
+    private static void dieInShip(FerricStoreClient client, String type)
+            throws InterruptedException {
+        List<FlowRecord> held =
+                client.claimDue(
+                        ClaimDueOptions.builder(type, "dies").state("ship").leaseMs(50).build());
+        assertEquals(1, held.size());
+        Thread.sleep(200);
+    }
+
     @Test
     void waitingWorkflowReleasesItsWorkerAndResumesWithAFreshClaim() {
         assumeIntegration();

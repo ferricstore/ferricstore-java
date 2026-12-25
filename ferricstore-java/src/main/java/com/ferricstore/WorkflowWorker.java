@@ -25,6 +25,10 @@ import java.util.function.Supplier;
  *       Object)} makes. For others set {@link #partitionKey(String)}.
  * </ul>
  *
+ * <p>When a worker dies, its Flow comes to the next worker that claims, whatever state the Flow is
+ * in. That worker runs the handler of <em>that</em> state. When it does not work on it, it puts the
+ * Flow back, for a worker that does.
+ *
  * <p>The settings do not change a worker: each gives you a new one.
  *
  * <p>A complete worker process. A client does not repair a lost connection, so the outer loop makes
@@ -540,9 +544,7 @@ public final class WorkflowWorker {
     int runOnce(WorkerExecutorLease executorLease, HeldFlows flows) {
         int applied = 0;
         for (String state : states) {
-            WorkflowHandler handler = handlers.get(state);
-            AsyncWorkflowHandler asyncHandler = asyncHandlers.get(state);
-            if (handler == null && asyncHandler == null) {
+            if (!handles(state)) {
                 throw new FerricStoreException("no workflow handler for state " + state);
             }
             int claimed = 0;
@@ -559,7 +561,7 @@ public final class WorkflowWorker {
                                                 jobs,
                                                 concurrency,
                                                 executorLease,
-                                                job -> apply(job, state, handler, asyncHandler))
+                                                job -> apply(job, handlerFor(job.job(), state)))
                                         .stream()
                                         .filter(settled -> settled)
                                         .count();
@@ -569,6 +571,28 @@ public final class WorkflowWorker {
             }
         }
         return applied;
+    }
+
+    private boolean handles(String state) {
+        return handlers.containsKey(state) || asyncHandlers.containsKey(state);
+    }
+
+    /**
+     * The handler of the state that {@code job} is in. A claim for one state also brings Flows
+     * whose lease ran out in any other, so the state that was asked for does not say what to do.
+     * When this worker does not work on that state, the Flow goes back there. That is a transition,
+     * as servers before ferricstore2 0.2.11 cannot release.
+     */
+    private StateHandler handlerFor(FlowRecord job, String asked) {
+        String state = job.runState();
+        if (state == null || state.isEmpty() || "running".equals(asked)) {
+            state = asked;
+        }
+        if (states.contains(state) && handles(state)) {
+            return new StateHandler(state, handlers.get(state), asyncHandlers.get(state));
+        }
+        String back = state;
+        return new StateHandler(back, context -> Outcomes.transition(back), null);
     }
 
     private List<FlowRecord> claim(String state, int limit) {
@@ -597,14 +621,11 @@ public final class WorkflowWorker {
             return CompletableFuture.completedFuture(applied);
         }
         String state = states.get(stateIndex);
-        WorkflowHandler handler = handlers.get(state);
-        AsyncWorkflowHandler asyncHandler = asyncHandlers.get(state);
-        if (handler == null && asyncHandler == null) {
+        if (!handles(state)) {
             return CompletableFuture.failedFuture(
                     new FerricStoreException("no workflow handler for state " + state));
         }
-        return runStateBatchesAsync(
-                stateIndex, applied, 0, state, handler, asyncHandler, handlerExecutor);
+        return runStateBatchesAsync(stateIndex, applied, 0, state, handlerExecutor);
     }
 
     private CompletableFuture<Integer> runStateBatchesAsync(
@@ -612,8 +633,6 @@ public final class WorkflowWorker {
             int applied,
             int handledForState,
             String state,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler,
             Executor handlerExecutor) {
         if (handledForState >= batchSize) {
             return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
@@ -635,8 +654,6 @@ public final class WorkflowWorker {
                                 applied,
                                 handledForState,
                                 state,
-                                handler,
-                                asyncHandler,
                                 handlerExecutor));
     }
 
@@ -647,15 +664,13 @@ public final class WorkflowWorker {
             int applied,
             int handledForState,
             String state,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler,
             Executor handlerExecutor) {
         requireClaimLimit(jobs, claimLimit);
         if (jobs.isEmpty()) {
             return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
         }
         return AsyncFutures.compose(
-                runJobsAsync(jobs, 0, state, handler, asyncHandler, handlerExecutor),
+                runJobsAsync(jobs, 0, state, handlerExecutor),
                 handled -> {
                     int totalForState = handledForState + handled;
                     if (jobs.size() < claimLimit || totalForState >= batchSize) {
@@ -663,13 +678,7 @@ public final class WorkflowWorker {
                                 stateIndex + 1, applied + totalForState, handlerExecutor);
                     }
                     return runStateBatchesAsync(
-                            stateIndex,
-                            applied,
-                            totalForState,
-                            state,
-                            handler,
-                            asyncHandler,
-                            handlerExecutor);
+                            stateIndex, applied, totalForState, state, handlerExecutor);
                 });
     }
 
@@ -680,40 +689,31 @@ public final class WorkflowWorker {
     }
 
     private CompletableFuture<Integer> runJobsAsync(
-            List<FlowRecord> jobs,
-            int offset,
-            String state,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler,
-            Executor handlerExecutor) {
+            List<FlowRecord> jobs, int offset, String state, Executor handlerExecutor) {
         if (offset >= jobs.size()) {
             return CompletableFuture.completedFuture(jobs.size());
         }
         int end = Math.min(jobs.size(), offset + concurrency);
         List<CompletableFuture<Void>> wave =
                 jobs.subList(offset, end).stream()
-                        .map(job -> applyAsync(job, state, handler, asyncHandler, handlerExecutor))
+                        .map(job -> applyAsync(job, handlerFor(job, state), handlerExecutor))
                         .toList();
         return AsyncFutures.compose(
                 AsyncFutures.sequence(wave),
-                ignored -> runJobsAsync(jobs, end, state, handler, asyncHandler, handlerExecutor));
+                ignored -> runJobsAsync(jobs, end, state, handlerExecutor));
     }
 
     private CompletableFuture<Void> applyAsync(
-            FlowRecord job,
-            String state,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler,
-            Executor handlerExecutor) {
+            FlowRecord job, StateHandler own, Executor handlerExecutor) {
         WorkflowContext context =
                 new WorkflowContext(
                         client,
                         job,
-                        state,
+                        own.state(),
                         DurableStepOptions.builder().leaseMs(leaseMs).build(),
                         handlerExecutor);
         CompletableFuture<Outcome> handled =
-                invokeHandlerAsync(context, handler, asyncHandler, handlerExecutor);
+                invokeHandlerAsync(context, own.handler(), own.asyncHandler(), handlerExecutor);
         CompletableFuture<Void> result = new CompletableFuture<>();
         AtomicReference<CompletableFuture<?>> active = new AtomicReference<>(handled);
         handled.whenComplete(
@@ -904,22 +904,18 @@ public final class WorkflowWorker {
     }
 
     /** Runs the handler and settles its Flow; {@code false} when a drain took the Flow. */
-    private boolean apply(
-            HeldFlows.Held flow,
-            String state,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler) {
+    private boolean apply(HeldFlows.Held flow, StateHandler own) {
         WorkflowContext context =
                 new WorkflowContext(
                         client,
                         flow.job(),
-                        state,
+                        own.state(),
                         DurableStepOptions.builder().leaseMs(leaseMs).build());
         if (!flow.start(context::heldClaim)) {
             return false;
         }
         try {
-            return handle(flow, context, handler, asyncHandler);
+            return handle(flow, context, own.handler(), own.asyncHandler());
         } finally {
             flow.leave();
         }
@@ -1080,4 +1076,8 @@ public final class WorkflowWorker {
     private static Map<String, String> errorPayload(Throwable e) {
         return Map.of("message", String.valueOf(e.getMessage()), "type", e.getClass().getName());
     }
+
+    /** What to run for a claimed Flow: one of the two handlers is there. */
+    private record StateHandler(
+            String state, WorkflowHandler handler, AsyncWorkflowHandler asyncHandler) {}
 }
