@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Cancelling a request, or its timeout, while the request was being written no longer closes the
+  shared connection when the write completes: other requests on it failed with `native connection is
+  closed`. A write that stays blocked still closes it, a quarter of a second later.
 - Documentation: every public class, method, option and exception of the three modules has a comment
   with what it is for, its limits and an example. The README is a front page now, and its contents
   are in guides under `docs/`, with new ones for concepts, workflows, retries, signals, schedules,
