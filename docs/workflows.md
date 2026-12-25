@@ -52,7 +52,7 @@ FerricFlow, the part of the server that does this, never runs your code and neve
 
 A state says what has to happen next. There is nothing to declare: a state exists because a Flow is in it. Make one state for each step that can fail or wait by itself. `running`, `completed`, `failed` and `cancelled` belong to the server, so do not use them as names.
 
-`workflow("order", "created")` says in which state a new Flow starts, and `start(id, payload)` makes one. Starting the same Flow twice is fine and makes one, as long as the payload has [the same bytes](configuration.md#json-that-stays-the-same). For a partition, a start time or attributes use `client.create` with the same type and state.
+`workflow("order", "created")` says in which state a new Flow starts, and `start(id, payload)` makes one. Starting the same Flow twice is fine and makes one, as long as the payload is [the same](configuration.md#json-that-stays-the-same). For a partition, a start time or attributes use `client.create` with the same type and state.
 
 ## Say what comes next
 
@@ -127,13 +127,15 @@ order.state("packing", ctx -> Outcomes.complete("shipped"));
 
 WorkflowWorker shop = order.worker("shop-1", List.of("created", "packing"))
         .concurrency(8)    // Flows at the same time
-        .leaseMs(120_000); // longer than the longest step usually takes
+        .blockMs(5_000);   // wait at the server when there is nothing to do
 ```
 
 - `null` for the states means every state that has a handler by now. Different processes can work on different states.
 - **When a worker dies**, its Flow comes to the next worker that claims, also to one that asked for another state. That worker runs the handler of the state the Flow is **in**. When it does not work on that state, it puts the Flow back, and a worker that does takes it.
-- **`leaseMs`** is how long a Flow is held, 30,000 unless you set it. The worker does not extend it while a handler runs; a step does.
-- One `runOnce()` goes through the states in their order, takes up to `batchSize` Flows of each (100 by default), and returns how many it handled. It does not wait for work, so pause when it returns 0.
+- **`leaseMs`** is how long a Flow is held, 30,000 unless you set it. The worker renews it for as long as the handler runs, so it only says how soon another worker takes over after a crash. `leaseRenewal(false)` turns that off.
+- One `runOnce()` goes through the states in their order, takes up to `batchSize` Flows of each (100 by default), and returns how many it handled.
+- **`blockMs`** is how long `runOnce()` waits when no state has anything. Without it `runOnce()` returns 0 at once, so pause then.
+- A handler that returns `null`, or a value the codec cannot store, ends its Flow as `failed`, since another try would end the same way.
 - A service opens a session with `openSession()`, as with [queue workers](queue-workers.md#run-it). Concurrency, virtual threads, partitions and preferences work the same there.
 
 ## Without blocking threads

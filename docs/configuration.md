@@ -38,10 +38,10 @@ A codec turns your objects into the bytes the server stores, and back. It is use
 | Codec | It stores | You get back |
 | --- | --- | --- |
 | `new JsonCodec()` | maps, lists, records and classes as JSON | maps, lists, texts and numbers; your own class with `payloadAs(Order.class)` |
-| `new StringCodec()` | the text of the value | `String` |
-| `new RawCodec()`, the one you get when you name none | bytes as they are, anything else as its `toString()` | `byte[]` |
+| `new StringCodec()` | the text of the value; a map, a list or a record as JSON text | `String` |
+| `new RawCodec()`, the one you get when you name none | bytes as they are, and everything else as text, as above | `byte[]` |
 
-**Take `JsonCodec` unless you have a reason not to.** With `RawCodec` a map is stored as the text `{id=7}`, which nothing can read back. Programs in other languages that share the Flows read the same JSON.
+**Take `JsonCodec` unless you have a reason not to.** With the others you get text or bytes back and have to read them yourself. Programs in other languages that share the Flows read the same JSON.
 
 `JsonCodec` uses Jackson. For dates and other modules give it your own mapper:
 
@@ -56,14 +56,7 @@ For another format, such as Protobuf, or to compress large values, implement `Co
 
 ### JSON that stays the same
 
-When you send the same Flow twice, the server knows it by its bytes. A record always writes its fields in one order. `Map.of` with several entries has another order in every process, and then the second try is refused with "flow idempotency conflict". So put your data in records, or let Jackson sort the keys:
-
-```java
-ObjectMapper sorting = new ObjectMapper()
-        .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
-FerricStoreClient sorted =
-        FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec(sorting));
-```
+When you send the same Flow twice, the server knows it by its bytes. `JsonCodec` writes the entries of a map in the order of their keys, so the same data always gives the same bytes. A mapper of your own decides that itself: enable `SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS`, or the second try is refused with "flow idempotency conflict".
 
 ## The native protocol
 
@@ -81,7 +74,7 @@ FerricStoreClient orders =
         FerricStoreClient.connect("ferrics://flows.example.com:6388", new JsonCodec(), options);
 ```
 
-**When the connection is lost, the client does not connect again.** Every later command throws a `NativeProtocolException`. Close the client and connect a new one, as the program in [Production](production.md) does. A server that announces its restart is an exception: the client then moves over by itself.
+When the connection is lost, the commands that were on their way throw a `NativeProtocolException`, and the next command connects again. A server that announces its restart costs you nothing: the client moves over before the old connection ends.
 
 ## HTTP
 

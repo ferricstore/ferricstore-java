@@ -9,12 +9,10 @@ import java.time.Duration;
  * <pre>{@code
  * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
  * order.state("paid", ctx -> Outcomes.complete("shipped"));
- * WorkflowWorkerSession session = order.worker("shipper-1", null).openSession();
+ * WorkflowWorkerSession session = order.worker("shipper-1", null).blockMs(5_000).openSession();
  * Runtime.getRuntime().addShutdownHook(new Thread(() -> session.drain()));
  * while (running()) {
- *     if (session.runOnce() == 0) {
- *         Thread.sleep(500);
- *     }
+ *     session.runOnce();
  * }
  * session.close();
  * }</pre>
@@ -51,7 +49,7 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
      * order.state("paid", ctx -> Outcomes.complete("shipped"));
-     * WorkflowWorkerSession session = order.worker("shipper-1", null).openSession();
+     * WorkflowWorkerSession session = order.worker("shipper-1", null).blockMs(5_000).openSession();
      * session.runOnce();
      * session.drain();
      * }</pre>
@@ -70,7 +68,7 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
      * order.state("paid", ctx -> Outcomes.complete("shipped"));
-     * WorkflowWorkerSession session = order.worker("shipper-1", null).openSession();
+     * WorkflowWorkerSession session = order.worker("shipper-1", null).blockMs(5_000).openSession();
      * session.drain(Duration.ofSeconds(5));
      * }</pre>
      *
@@ -97,7 +95,7 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
      * order.state("paid", ctx -> Outcomes.complete("shipped"));
-     * WorkflowWorkerSession session = order.worker("shipper-1", null).openSession();
+     * WorkflowWorkerSession session = order.worker("shipper-1", null).blockMs(5_000).openSession();
      * session.drain(Duration.ofSeconds(20), "deploy 42");
      * }</pre>
      *
@@ -119,7 +117,7 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
      * order.state("paid", ctx -> Outcomes.complete("shipped"));
-     * WorkflowWorkerSession session = order.worker("shipper-1", null).openSession();
+     * WorkflowWorkerSession session = order.worker("shipper-1", null).blockMs(5_000).openSession();
      * boolean allDone = session.close(Duration.ofSeconds(10));
      * }</pre>
      *

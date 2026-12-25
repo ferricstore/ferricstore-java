@@ -25,13 +25,13 @@ package com.ferricstore;
 @FunctionalInterface
 public interface QueueHandler {
     /**
-     * Does one job. It must end before the lease does, 30 seconds after the claim; call {@link
-     * FerricStoreClient#extendLease} from it when it takes longer.
+     * Does one job. The worker holds the job for as long as this runs, unless you turned {@link
+     * QueueWorker#leaseRenewal(boolean)} off.
      *
      * @param job the job, with its payload
      * @return the result, any object your codec can encode; {@code null} for none; or an {@link
-     *     Outcome}. A {@link TransitionOutcome} or {@link WaitForChildrenOutcome} is refused: a
-     *     queue has one step
+     *     Outcome}. A result that the codec cannot encode ends the job as failed. A {@link
+     *     TransitionOutcome} or {@link WaitForChildrenOutcome} is refused: a queue has one step
      * @throws Exception for a failed try. The message and the class of the exception are stored
      *     with the job
      */

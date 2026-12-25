@@ -1,6 +1,9 @@
 package com.ferricstore;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonMappingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 
 /**
  * Stores values as JSON: the right choice for maps, lists, records and your own classes.
@@ -20,28 +23,20 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * }
  * }</pre>
  *
- * <p>The server takes a Flow that comes twice as one only when its bytes are the same. A record
- * always writes its fields in one order. {@code Map.of} with several entries has another order in
- * every process, and then sending the same work again is refused with "flow idempotency conflict".
- * If you send such maps, let Jackson sort them:
- *
- * <pre>{@code
- * ObjectMapper mapper = new ObjectMapper().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
- * FerricStoreClient client =
- *         FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec(mapper));
- * }</pre>
+ * <p>The entries of a map are written in the order of their keys, so the same map always has the
+ * same bytes. The server needs that to see that work sent twice is the same work.
  */
 public final class JsonCodec implements Codec {
     private final ObjectMapper mapper;
 
     /**
-     * Makes a codec with Jackson's default settings.
+     * Makes a codec with Jackson's default settings, except that maps are sorted by their keys.
      *
      * <p>It handles maps, lists, records and plain classes. Dates such as {@code Instant} need a
      * Jackson module: pass your own mapper to {@link #JsonCodec(ObjectMapper)}.
      */
     public JsonCodec() {
-        this(new ObjectMapper());
+        this(stableMapper());
     }
 
     /**
@@ -50,9 +45,14 @@ public final class JsonCodec implements Codec {
      * <p>Use this to share one configuration with the rest of your program: modules for dates,
      * naming rules, or ignoring unknown fields.
      *
+     * <p>If you send maps, sort them, as below. {@code Map.of} with several entries has another
+     * order in every process, and then sending the same work again is refused with "flow
+     * idempotency conflict".
+     *
      * <pre>{@code
-     * ObjectMapper mapper = new ObjectMapper();
-     * mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+     * ObjectMapper mapper = new ObjectMapper()
+     *         .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+     *         .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES);
      * FerricStoreClient client =
      *         FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec(mapper));
      * }</pre>
@@ -61,6 +61,26 @@ public final class JsonCodec implements Codec {
      */
     public JsonCodec(ObjectMapper mapper) {
         this.mapper = mapper;
+    }
+
+    static ObjectMapper stableMapper() {
+        return new ObjectMapper()
+                .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                .disable(SerializationFeature.FAIL_ON_ORDER_MAP_BY_INCOMPARABLE_KEY);
+    }
+
+    /** Writes JSON. A map whose keys cannot be compared, such as 1 and "a", keeps its order. */
+    static byte[] write(ObjectMapper mapper, Object value) throws JsonProcessingException {
+        try {
+            return mapper.writeValueAsBytes(value);
+        } catch (JsonMappingException failure) {
+            if (!(failure.getCause() instanceof ClassCastException)) {
+                throw failure;
+            }
+            return mapper.writer()
+                    .without(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValueAsBytes(value);
+        }
     }
 
     /**
@@ -81,7 +101,7 @@ public final class JsonCodec implements Codec {
             return null;
         }
         try {
-            return mapper.writeValueAsBytes(value);
+            return write(mapper, value);
         } catch (Exception e) {
             throw new FerricStoreException("failed to encode JSON payload", e);
         }

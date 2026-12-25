@@ -36,7 +36,7 @@ import java.util.List;
  * @param partitionKeys take only from these partitions; not together with {@code partitionKey}
  * @param leaseMs how long you hold the Flows, in milliseconds
  * @param limit how many Flows at most
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for tests,
  *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
  *     the clock
  * @param blockMs how long to wait when nothing is due, in milliseconds; {@code null} means not at
@@ -117,7 +117,7 @@ public record ClaimDueOptions(
      * @param partitionKeys take only from these partitions
      * @param leaseMs how long you hold the Flows, in milliseconds
      * @param limit how many Flows at most
-     * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for
+     * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for
      *     tests, and ferricstore2 ignores it unless it was started with {@code --client-clock
      *     true}. 0 means the clock
      * @param blockMs how long to wait when nothing is due, in milliseconds
@@ -196,7 +196,7 @@ public record ClaimDueOptions(
      * @param partitionKeys take only from these partitions
      * @param leaseMs how long you hold the Flows, in milliseconds
      * @param limit how many Flows at most
-     * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for
+     * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for
      *     tests, and ferricstore2 ignores it unless it was started with {@code --client-clock
      *     true}. 0 means the clock
      * @param blockMs how long to wait when nothing is due, in milliseconds
@@ -413,7 +413,7 @@ public record ClaimDueOptions(
          * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
          * unless it was started with {@code --client-clock true}.
          *
-         * @param value milliseconds since 1970; 0 means the clock of this machine
+         * @param value milliseconds since 1970; 0 means the clock of the server
          * @return this builder
          */
         public Builder nowMs(long value) {

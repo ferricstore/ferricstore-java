@@ -20,7 +20,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * like any other.
  *
  * <p>A subscription lives on one native connection. When that connection is lost, {@link
- * #nextBatch()} throws after the batches that had arrived: connect again and open a new one.
+ * #nextBatch()} throws after the batches that had arrived: open a new one with the same client.
  *
  * <p>Resize photos as they come in, never more than eight at a time:
  *

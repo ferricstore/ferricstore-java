@@ -288,9 +288,8 @@ final class DurableSteps {
                         "FENCING",
                         job.fencingToken(),
                         "LEASE_MS",
-                        options.leaseMs(),
-                        "NOW",
-                        now(options));
+                        options.leaseMs());
+        append(command, "NOW", options.nowMs());
         append(command, "PARTITION", job.partitionKey());
         CompletableFuture<FlowRecord> result = new CompletableFuture<>();
         CompletableFuture<Object> renewed = executeAsync(command);
@@ -331,9 +330,8 @@ final class DurableSteps {
                         "FENCING",
                         job.fencingToken(),
                         "LEASE_MS",
-                        options.leaseMs(),
-                        "NOW",
-                        now(options));
+                        options.leaseMs());
+        append(command, "NOW", options.nowMs());
         append(command, "PARTITION", job.partitionKey());
         if (commit != null) {
             command.add("VALUE");
@@ -641,10 +639,6 @@ final class DurableSteps {
         } catch (RuntimeException failure) {
             return AsyncFutures.failed(failure);
         }
-    }
-
-    private static long now(DurableStepOptions options) {
-        return options.nowMs() == null ? System.currentTimeMillis() : options.nowMs();
     }
 
     private record CommitValue(String name, byte[] encoded) {}

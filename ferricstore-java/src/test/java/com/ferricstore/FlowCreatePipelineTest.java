@@ -3,6 +3,7 @@ package com.ferricstore;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -39,6 +40,19 @@ final class FlowCreatePipelineTest {
                         List.of(
                                 create("one", "type", "queued"),
                                 create("two", "type", "queued\uD800"))));
+    }
+
+    @Test
+    void stampsABatchWhoseCommandsHaveNoTimeOfTheirOwn() {
+        List<Object> untimed = create("one", "type", "queued").subList(0, 6);
+        long before = System.currentTimeMillis();
+
+        FlowCreatePipeline.Metadata stamped =
+                FlowCreatePipeline.tryParse(List.of(untimed, untimed)).metadata();
+
+        assertTrue(stamped.nowMs() >= before);
+        assertEquals(stamped.nowMs(), stamped.runAtMs());
+        assertNull(FlowCreatePipeline.tryParse(List.of(untimed, create("two", "type", "queued"))));
     }
 
     private static List<Object> create(String id, Object type, Object state) {

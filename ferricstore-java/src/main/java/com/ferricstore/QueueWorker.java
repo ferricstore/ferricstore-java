@@ -1,7 +1,6 @@
 package com.ferricstore;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Supplier;
@@ -14,37 +13,35 @@ import java.util.function.Supplier;
  * <p>Three things to know:
  *
  * <ul>
- *   <li>It does not wait for work. {@link #runOnce(QueueHandler)} returns at once when nothing is
- *       due, so pause in your loop.
- *   <li>Each job is held for 30 seconds, and the worker does not extend that. For longer jobs call
- *       {@link FerricStoreClient#extendLease} from the handler, or use a {@link WorkflowWorker},
- *       whose lease you can choose.
+ *   <li>It waits for work only when you set {@link #blockMs(long)}. Without it {@link
+ *       #runOnce(QueueHandler)} returns at once when nothing is due.
+ *   <li>Each job is held for {@link #leaseMs(long)}, 30 seconds unless you set it, and for as long
+ *       as its handler runs. After a crash other workers get it when that time is over.
  *   <li>It takes only jobs without a partition, which is what {@link Queue#enqueue(String, Object)}
  *       makes. For others set {@link #partitionKey(String)}.
  * </ul>
  *
  * <p>The settings do not change a worker: each gives you a new one.
  *
- * <p>A complete worker process. A client does not repair a lost connection, so the outer loop makes
- * a new one:
+ * <p>A complete worker process. When the connection is lost, a call fails, and the next one
+ * connects again:
  *
  * <pre>{@code
- * while (running()) {
- *     try (FerricStoreClient connection =
- *                     FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec());
- *             QueueWorkerSession session = new QueueClient(connection)
- *                     .queue("send-email")
- *                     .worker("mailer-1")
- *                     .concurrency(8)
- *                     .openSession(mail -> "sent")) {
- *         while (running()) {
- *             if (session.runOnce().claimed() == 0) {
- *                 Thread.sleep(500);
- *             }
+ * try (FerricStoreClient connection =
+ *                 FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec());
+ *         QueueWorkerSession session = new QueueClient(connection)
+ *                 .queue("send-email")
+ *                 .worker("mailer-1")
+ *                 .concurrency(8)
+ *                 .blockMs(5_000)
+ *                 .openSession(mail -> "sent")) {
+ *     while (running()) {
+ *         try {
+ *             session.runOnce();
+ *         } catch (FerricStoreException problem) {
+ *             System.err.println("trying again soon: " + problem.getMessage());
+ *             Thread.sleep(2_000);
  *         }
- *     } catch (FerricStoreException problem) {
- *         System.err.println("connecting again soon: " + problem.getMessage());
- *         Thread.sleep(2_000);
  *     }
  * }
  * }</pre>
@@ -54,25 +51,10 @@ public final class QueueWorker {
     private final String type;
     private final String state;
     private final String worker;
-    private final int batchSize;
-    private final int concurrency;
-    private final boolean virtualThreads;
-    private final ExecutorService executor;
-    private final String partitionKey;
-    private final ClaimPreference preference;
+    private final WorkerSettings settings;
 
     QueueWorker(FerricStoreClient client, String type, String state, String worker) {
-        this(
-                client,
-                type,
-                state,
-                worker,
-                WorkerExecutors.DEFAULT_BATCH_SIZE,
-                1,
-                false,
-                null,
-                null,
-                ClaimPreference.NONE);
+        this(client, type, state, worker, WorkerSettings.DEFAULTS);
     }
 
     private QueueWorker(
@@ -80,22 +62,16 @@ public final class QueueWorker {
             String type,
             String state,
             String worker,
-            int batchSize,
-            int concurrency,
-            boolean virtualThreads,
-            ExecutorService executor,
-            String partitionKey,
-            ClaimPreference preference) {
+            WorkerSettings settings) {
         this.client = client;
         this.type = type;
         this.state = state;
         this.worker = worker;
-        this.batchSize = batchSize;
-        this.concurrency = concurrency;
-        this.virtualThreads = virtualThreads;
-        this.executor = executor;
-        this.partitionKey = partitionKey;
-        this.preference = preference;
+        this.settings = settings;
+    }
+
+    private QueueWorker with(WorkerSettings next) {
+        return new QueueWorker(client, type, state, worker, next);
     }
 
     /**
@@ -116,18 +92,7 @@ public final class QueueWorker {
      * @throws IllegalArgumentException if the number is not positive
      */
     public QueueWorker batchSize(int batchSize) {
-        WorkerExecutors.requirePositive("batchSize", batchSize);
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                partitionKey,
-                preference);
+        return with(settings.withBatchSize(batchSize));
     }
 
     /**
@@ -146,18 +111,7 @@ public final class QueueWorker {
      * @throws IllegalArgumentException if the number is not positive
      */
     public QueueWorker concurrency(int concurrency) {
-        WorkerExecutors.requirePositive("concurrency", concurrency);
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                partitionKey,
-                preference);
+        return with(settings.withConcurrency(concurrency));
     }
 
     /**
@@ -168,17 +122,7 @@ public final class QueueWorker {
      *     throws {@link UnsupportedOperationException} on Java older than 21
      */
     public QueueWorker virtualThreads() {
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                true,
-                null,
-                partitionKey,
-                preference);
+        return with(settings.withVirtualThreads());
     }
 
     /**
@@ -201,20 +145,61 @@ public final class QueueWorker {
      * @throws IllegalArgumentException if the pool is {@code null}
      */
     public QueueWorker executor(ExecutorService executor) {
-        if (executor == null) {
-            throw new IllegalArgumentException("executor cannot be null");
-        }
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                false,
-                executor,
-                partitionKey,
-                preference);
+        return with(settings.withExecutor(executor));
+    }
+
+    /**
+     * How long the worker holds a job at first. While the handler runs, the worker renews this each
+     * time a third of it has gone, so it need not be as long as the work. A shorter time brings the
+     * jobs of a crashed worker back sooner.
+     *
+     * <pre>{@code
+     * QueueWorker encoder = new QueueClient(client).queue("encode-video").worker("encoder-1")
+     *         .leaseMs(60_000);
+     * }</pre>
+     *
+     * @param value milliseconds; the default is 30,000
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is not positive
+     */
+    public QueueWorker leaseMs(long value) {
+        return with(settings.withLeaseMs(value));
+    }
+
+    /**
+     * Whether the worker keeps a job for as long as its handler runs. Turn it off when a handler
+     * that hangs should lose its job: another worker gets it after {@link #leaseMs(long)}, and what
+     * the first one answers then is refused.
+     *
+     * <pre>{@code
+     * QueueWorker caller = new QueueClient(client).queue("call-partner").worker("caller-1")
+     *         .leaseMs(120_000)
+     *         .leaseRenewal(false);
+     * }</pre>
+     *
+     * @param value {@code true} is the default
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public QueueWorker leaseRenewal(boolean value) {
+        return with(settings.withRenewLease(value));
+    }
+
+    /**
+     * How long {@link #runOnce(QueueHandler)} waits for a job when none is ready. The server
+     * answers as soon as there is one, so this is quicker than asking again and again, and costs
+     * less.
+     *
+     * <pre>{@code
+     * QueueWorker mailer = new QueueClient(client).queue("send-email").worker("mailer-1")
+     *         .blockMs(5_000);
+     * }</pre>
+     *
+     * @param value milliseconds; the default 0 does not wait
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if the number is negative
+     */
+    public QueueWorker blockMs(long value) {
+        return with(settings.withBlockMs(value));
     }
 
     /**
@@ -234,18 +219,7 @@ public final class QueueWorker {
      * @throws IllegalArgumentException if the key is blank
      */
     public QueueWorker partitionKey(String value) {
-        FlowValidation.requireText(value, "partitionKey");
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                value,
-                preference);
+        return with(settings.withPartitionKey(value));
     }
 
     /**
@@ -264,7 +238,7 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferPartitions(List<String> partitions) {
-        return prefer(ClaimPreference.of(partitions, preference.windowMs()));
+        return prefer(ClaimPreference.of(partitions, settings.preference().windowMs()));
     }
 
     /**
@@ -283,7 +257,7 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferPartitions(Supplier<List<String>> partitions) {
-        return prefer(new ClaimPreference(partitions, preference.windowMs()));
+        return prefer(new ClaimPreference(partitions, settings.preference().windowMs()));
     }
 
     /**
@@ -303,21 +277,11 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferWindowMs(long value) {
-        return prefer(new ClaimPreference(preference.partitions(), value));
+        return prefer(new ClaimPreference(settings.preference().partitions(), value));
     }
 
     private QueueWorker prefer(ClaimPreference next) {
-        return new QueueWorker(
-                client,
-                type,
-                state,
-                worker,
-                batchSize,
-                concurrency,
-                virtualThreads,
-                executor,
-                partitionKey,
-                next);
+        return with(settings.withPreference(next));
     }
 
     /**
@@ -367,11 +331,11 @@ public final class QueueWorker {
     }
 
     WorkerExecutorLease openExecutorLease() {
-        return WorkerExecutorLease.create(concurrency, virtualThreads, executor);
+        return settings.openExecutorLease();
     }
 
     HeldFlows holdFlows() {
-        return new HeldFlows(client);
+        return settings.holdFlows(client);
     }
 
     QueueWorkerResult runOnce(
@@ -381,9 +345,12 @@ public final class QueueWorker {
         int retried = 0;
         int failed = 0;
         int released = 0;
-        while (claimed < batchSize) {
-            int claimLimit = Math.min(concurrency, batchSize - claimed);
-            List<HeldFlows.Held> jobs = flows.claim(() -> claim(claimLimit));
+        int concurrency = settings.concurrency();
+        long waitMs = settings.blockMs();
+        while (claimed < settings.batchSize()) {
+            int claimLimit = Math.min(concurrency, settings.batchSize() - claimed);
+            List<HeldFlows.Held> jobs = flows.claim(waitMs, blockMs -> claim(claimLimit, blockMs));
+            waitMs = 0;
             if (jobs.isEmpty()) {
                 break;
             }
@@ -394,25 +361,22 @@ public final class QueueWorker {
             completed += count(results, JobResult.COMPLETED);
             retried += count(results, JobResult.RETRIED);
             failed += count(results, JobResult.FAILED);
-            released += count(results, JobResult.RELEASED);
-            if (jobs.size() < claimLimit) {
+            int ready = count(results, JobResult.RELEASED);
+            released += ready + count(results, JobResult.RELEASED_FOR_LATER);
+            // A job that was put back is ready again: the next claim would bring it at once.
+            if (jobs.size() < claimLimit || ready > 0) {
                 break;
             }
         }
         return new QueueWorkerResult(claimed, completed, retried, failed, released);
     }
 
-    private List<FlowRecord> claim(int limit) {
-        List<FlowRecord> jobs =
-                client.claimDue(
-                        preference
-                                .addTo(
-                                        ClaimDueOptions.builder(type, worker)
-                                                .state(state)
-                                                .partitionKey(partitionKey)
-                                                .payload(true)
-                                                .limit(limit))
-                                .build());
+    private List<FlowRecord> claim(int limit, Long blockMs) {
+        ClaimDueOptions.Builder claim = settings.claim(type, worker, limit).state(state);
+        if (blockMs != null) {
+            claim.blockMs(blockMs);
+        }
+        List<FlowRecord> jobs = client.claimDue(claim.build());
         if (jobs.size() > limit) {
             throw new FerricStoreException("FLOW.CLAIM_DUE returned more jobs than requested");
         }
@@ -448,47 +412,60 @@ public final class QueueWorker {
         client.retry(
                 RetryOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
                         .partitionKey(job.partitionKey())
-                        .error(errorPayload(failure))
+                        .error(Encoded.error(client.codec(), failure))
                         .build());
         return JobResult.RETRIED;
     }
 
     private JobResult settle(FlowRecord job, Object result) {
-        Outcome outcome = result instanceof Outcome typed ? typed : Outcomes.complete(result);
+        Outcome outcome =
+                Encoded.outcome(
+                        client.codec(),
+                        result instanceof Outcome typed ? typed : Outcomes.complete(result));
         if (outcome instanceof CompleteOutcome complete) {
-            client.complete(
+            CompleteOptions.Builder options =
                     CompleteOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
                             .partitionKey(job.partitionKey())
                             .result(complete.result())
-                            .payload(complete.payload())
-                            .build());
+                            .payload(complete.payload());
+            if (complete.ttlMs() != null) {
+                options.ttlMs(complete.ttlMs());
+            }
+            client.complete(options.build());
             return JobResult.COMPLETED;
         }
         if (outcome instanceof RetryOutcome retry) {
-            client.retry(
+            RetryOptions.Builder options =
                     RetryOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
                             .partitionKey(job.partitionKey())
                             .error(retry.error())
-                            .payload(retry.payload())
-                            .build());
+                            .payload(retry.payload());
+            if (retry.runAtMs() != null) {
+                options.runAtMs(retry.runAtMs());
+            }
+            client.retry(options.build());
             return JobResult.RETRIED;
         }
         if (outcome instanceof FailOutcome fail) {
-            client.fail(
+            FailOptions.Builder options =
                     FailOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
                             .partitionKey(job.partitionKey())
                             .error(fail.error())
-                            .payload(fail.payload())
-                            .build());
+                            .payload(fail.payload());
+            if (fail.ttlMs() != null) {
+                options.ttlMs(fail.ttlMs());
+            }
+            client.fail(options.build());
             return JobResult.FAILED;
         }
         if (outcome instanceof ReleaseOutcome release) {
             ClaimedItem claim =
                     new ClaimedItem(
                             job.id(), job.leaseToken(), job.fencingToken(), job.partitionKey());
-            return FlowReleases.release(client, claim, release)
-                    ? JobResult.RELEASED
-                    : JobResult.HANDED_BACK;
+            if (!FlowReleases.release(client, claim, release)) {
+                return JobResult.HANDED_BACK;
+            }
+            return release.runAtMs() == null ? JobResult.RELEASED : JobResult.RELEASED_FOR_LATER;
         }
         throw new FerricStoreException("Queue handlers cannot return transition outcomes");
     }
@@ -497,15 +474,12 @@ public final class QueueWorker {
         return (int) results.stream().filter(result -> result == expected).count();
     }
 
-    private static Map<String, String> errorPayload(Exception e) {
-        return Map.of("message", String.valueOf(e.getMessage()), "type", e.getClass().getName());
-    }
-
     private enum JobResult {
         COMPLETED,
         RETRIED,
         FAILED,
         RELEASED,
+        RELEASED_FOR_LATER,
         // The Flow is no longer this worker's; it is not counted.
         HANDED_BACK
     }

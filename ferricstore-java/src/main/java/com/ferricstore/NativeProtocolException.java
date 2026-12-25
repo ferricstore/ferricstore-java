@@ -4,17 +4,16 @@ package com.ferricstore;
  * The native connection failed: the server could not be reached, did not answer in time, or closed
  * the connection.
  *
- * <p>{@link #delivery()} tells whether the command may have been carried out. <strong>A client
- * whose connection was lost does not connect again by itself</strong>: every later command fails
- * with "native connection is closed". Close that client and connect a new one.
+ * <p>{@link #delivery()} tells whether the command may have been carried out. The client itself
+ * stays good: its next command connects again.
  *
  * <pre>{@code
- * FerricStoreClient orders = FerricStoreClient.connect("ferric://127.0.0.1:6388");
  * try {
- *     orders.ping();
+ *     client.kv().incr("visits:today");
  * } catch (NativeProtocolException lost) {
- *     orders.close();
- *     orders = FerricStoreClient.connect("ferric://127.0.0.1:6388");
+ *     if (lost.delivery() == RequestDelivery.NOT_SENT) {
+ *         client.kv().incr("visits:today"); // the first one never left, so nothing counts twice
+ *     }
  * }
  * }</pre>
  */

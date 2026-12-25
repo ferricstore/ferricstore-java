@@ -10,6 +10,20 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 final class NativeValueCodecTest {
+    /**
+     * FerricStore 0.12.26 answers governance refusals like this; the first code is the real one.
+     */
+    @Test
+    void keepsTheFirstOfARepeatedMapKey() {
+        byte[] twice = NativeValueCodec.encode(Map.of("code", 7L), 64);
+        byte[] entry = java.util.Arrays.copyOfRange(twice, 5, twice.length);
+        byte[] other = NativeValueCodec.encode(Map.of("code", 1L), 64);
+        java.nio.ByteBuffer body = java.nio.ByteBuffer.allocate(5 + 2 * entry.length);
+        body.put((byte) 6).putInt(2).put(entry).put(other, 5, entry.length);
+
+        assertEquals(Map.of("code", 7L), NativeValueCodec.decode(body.array()));
+    }
+
     @Test
     void encodesProtocolV1TypedValuesExactly() {
         Map<String, Object> value = new LinkedHashMap<>();
@@ -130,12 +144,5 @@ final class NativeValueCodecTest {
                 () ->
                         NativeValueCodec.decode(
                                 new byte[] {6, 0, 0, 0, 1, 0, 0, 0, 2, (byte) 0xc3, 0x28, 0}));
-        assertThrows(
-                NativeProtocolException.class,
-                () ->
-                        NativeValueCodec.decode(
-                                new byte[] {
-                                    6, 0, 0, 0, 2, 0, 0, 0, 1, 'x', 0, 0, 0, 0, 1, 'x', 0
-                                }));
     }
 }

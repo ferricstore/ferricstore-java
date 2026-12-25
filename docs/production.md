@@ -25,28 +25,27 @@ public class MailService {
         String name = "mailer-" + ProcessHandle.current().pid();
         Runtime.getRuntime().addShutdownHook(new Thread(MailService::stop));
 
-        while (!STOPPING.get()) {
-            // A new connection for each round of this loop: a client does not repair a lost one.
-            try (FerricStoreClient client = FerricStoreClient.connect(url, new JsonCodec());
-                    QueueWorkerSession session = new QueueClient(client)
-                            .queue("send-email")
-                            .worker(name)
-                            .concurrency(8)
-                            .openSession(MailService::send)) {
-                CURRENT.set(session);
-                while (!STOPPING.get()) {
+        try (FerricStoreClient client = FerricStoreClient.connect(url, new JsonCodec());
+                QueueWorkerSession session = new QueueClient(client)
+                        .queue("send-email")
+                        .worker(name)
+                        .concurrency(8)
+                        .blockMs(5_000) // wait at the server when there is nothing to do
+                        .openSession(MailService::send)) {
+            CURRENT.set(session);
+            while (!STOPPING.get()) {
+                try {
                     QueueWorkerResult round = session.runOnce();
-                    if (round.claimed() == 0) {
-                        Thread.sleep(200);
-                    } else {
+                    if (round.claimed() > 0) {
                         System.out.println(round);
                     }
+                } catch (FerricStoreException problem) {
+                    // The next round connects again when the connection was lost.
+                    System.err.println("trying again soon: " + problem.getMessage());
+                    Thread.sleep(2_000);
                 }
-                session.drain(); // stay connected until stop() has handed everything back
-            } catch (FerricStoreException problem) {
-                System.err.println("connecting again soon: " + problem.getMessage());
-                Thread.sleep(2_000);
             }
+            session.drain(); // stay connected until stop() has handed everything back
         }
     }
 
@@ -71,8 +70,9 @@ A [workflow worker](workflows.md#the-worker) runs in the same frame, with `openS
 ## Connect again
 
 - One client for the process, shared by all threads.
-- **A native client whose connection was lost stays closed.** Close it and connect a new one, as above. Do the same in a web application: when a command throws a `NativeProtocolException`, replace the client. The [Spring starter](spring-boot.md#when-the-connection-is-lost) does not do it for you either.
-- An HTTP client goes on by itself.
+- When the connection is lost, the commands that were on their way throw a `NativeProtocolException`. The next command opens a new connection, so keep the client. While the server is away each command throws, and the first one after it is back works.
+- Only the first `connect` has to succeed: it throws when the server is not there yet.
+- What belongs to one connection ends with it: a transaction, Pub/Sub and a push subscription. Open them again.
 - After an error, wait before the next try, and longer when it fails again. `OverloadedException.retryAfterMs()` says how long the server wants you to wait.
 - Whether a command may be sent again when no answer came, is in [a table of its own](retries-and-errors.md#no-answer-is-it-safe-to-send-again).
 
@@ -94,11 +94,11 @@ A worker can do the work and lose power before it says so; the Flow then runs ag
 
 ## Choose the lease
 
-The lease says how long a Flow waits when its worker crashes, and how long a handler may take. A worker of this SDK does not extend it while a handler runs.
+The lease says how long a Flow waits when its worker crashes. While a handler runs, the worker renews it, so it says nothing about how long a handler may take.
 
-- A queue worker holds a job for 30 seconds. Extend it from the handler for longer work: [how](queue-workers.md#work-that-takes-longer-than-the-lease).
-- For a workflow set `leaseMs` well above what the slowest step usually takes.
-- Give calls to other systems a time limit that is shorter than the lease.
+- 30 seconds are the default. A shorter `leaseMs` brings the Flows of a crashed worker back sooner, and costs a few more requests.
+- Take it long enough for a pause: a worker that stands still for longer than the lease, for example in a garbage collection, loses its Flows.
+- Give calls to other systems a time limit. A handler that hangs keeps its Flow for as long as the process lives, unless you say `leaseRenewal(false)`.
 
 ## Choose how much at once
 
@@ -171,7 +171,7 @@ The other way round you can lock yourself out: the server asks everybody to sign
 1. The worker connects again after the server was restarted.
 2. A deploy drains, and the platform waits long enough.
 3. Every handler may run twice.
-4. The lease is longer than the slowest step, or the handler extends it.
+4. Every call to another system has a time limit.
 5. The retry policy is what you want, and somebody hears about failed Flows.
 6. `JsonCodec` everywhere, or the same other codec.
 7. TLS, a password for `default`, and a user of its own for each program.

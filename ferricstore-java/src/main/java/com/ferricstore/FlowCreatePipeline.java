@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 
 /** Shared semantics-preserving parser for homogeneous FLOW.CREATE pipelines. */
 final class FlowCreatePipeline {
@@ -20,22 +21,22 @@ final class FlowCreatePipeline {
             return null;
         }
         List<CreateItem> items = new ArrayList<>(commands.size());
-        Metadata metadata = null;
+        Header header = null;
         for (List<Object> command : commands) {
-            ParsedCreate parsed = parse(command, metadata);
+            ParsedCreate parsed = parse(command, header);
             if (parsed == null) {
                 return null;
             }
-            if (metadata == null) {
-                metadata = parsed.metadata();
+            if (header == null) {
+                header = parsed.header();
             }
             items.add(parsed.item());
         }
-        return new Batch(metadata, List.copyOf(items));
+        return new Batch(header.metadata(), List.copyOf(items));
     }
 
     @SuppressWarnings("PMD.NcssCount") // One exhaustive option switch defines the compact shape.
-    private static ParsedCreate parse(List<Object> command, Metadata expected) {
+    private static ParsedCreate parse(List<Object> command, Header expected) {
         if (command == null || command.size() < 2 || !"FLOW.CREATE".equals(token(command.get(0)))) {
             return null;
         }
@@ -122,14 +123,16 @@ final class FlowCreatePipeline {
                 }
             }
         }
-        if (type == null || state == null || nowMs == null || runAtMs == null) {
+        if (type == null || state == null) {
             return null;
         }
-        if (expected != null && (expected.nowMs() != nowMs || expected.runAtMs() != runAtMs)) {
+        if (expected != null
+                && !(Objects.equals(expected.nowMs(), nowMs)
+                        && Objects.equals(expected.runAtMs(), runAtMs))) {
             return null;
         }
         return new ParsedCreate(
-                expected == null ? new Metadata(type, state, nowMs, runAtMs) : expected,
+                expected == null ? new Header(type, state, nowMs, runAtMs) : expected,
                 new CreateItem(id, payload, payloadSeen));
     }
 
@@ -270,7 +273,16 @@ final class FlowCreatePipeline {
 
     record CreateItem(byte[] id, byte[] payload, boolean payloadPresent) {}
 
-    private record ParsedCreate(Metadata metadata, CreateItem item) {}
+    private record ParsedCreate(Header header, CreateItem item) {}
+
+    /** What the commands of a batch have in common; the times are null when none were given. */
+    private record Header(byte[] type, byte[] state, Long nowMs, Long runAtMs) {
+        /** The compact forms always carry both times. */
+        private Metadata metadata() {
+            long now = nowMs == null ? System.currentTimeMillis() : nowMs;
+            return new Metadata(type, state, now, runAtMs == null ? now : runAtMs);
+        }
+    }
 
     record Metadata(byte[] type, byte[] state, long nowMs, long runAtMs) {}
 }

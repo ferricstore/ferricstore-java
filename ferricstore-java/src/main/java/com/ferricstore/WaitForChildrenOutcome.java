@@ -118,6 +118,21 @@ public record WaitForChildrenOutcome(
         }
     }
 
+    WaitForChildrenOutcome withChildren(List<ChildSpec> next) {
+        return new WaitForChildrenOutcome(
+                next,
+                waitState,
+                success,
+                failure,
+                groupId,
+                waitMode,
+                onChildFailed,
+                onParentClosed,
+                maxActiveMs,
+                values,
+                valueRefs);
+    }
+
     SpawnChildrenOptions spawnOptions(ClaimedItem claim) {
         SpawnChildrenOptions.Builder builder =
                 SpawnChildrenOptions.builder(claim.id(), children)

@@ -121,7 +121,7 @@ final class FlowReleases {
         return outcome.runAtMs() == null ? 0 : outcome.runAtMs();
     }
 
-    private static boolean leaseGone(Throwable failure) {
+    static boolean leaseGone(Throwable failure) {
         if (!(failure instanceof FerricStoreException refusal)) {
             return false;
         }

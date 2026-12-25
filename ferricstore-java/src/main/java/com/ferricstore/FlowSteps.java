@@ -62,10 +62,6 @@ public final class FlowSteps {
     @Deprecated(since = "0.2.0")
     public Object continueStep(ContinueOptions options) {
         Objects.requireNonNull(options, "options");
-        Object effectiveNow = options.nowMs();
-        if (effectiveNow == null) {
-            effectiveNow = System.currentTimeMillis();
-        }
         List<Object> command =
                 args(
                         FlowCommand.STEP_CONTINUE.wireName(),
@@ -76,9 +72,8 @@ public final class FlowSteps {
                         "FENCING",
                         options.fencingToken(),
                         "LEASE_MS",
-                        options.leaseMs(),
-                        "NOW",
-                        effectiveNow);
+                        options.leaseMs());
+        append(command, "NOW", options.nowMs());
         append(command, "PARTITION", options.partitionKey());
         append(command, "WORKER", options.worker());
         appendEncoded(command, "PAYLOAD", codec, options.payload());
@@ -160,9 +155,7 @@ public final class FlowSteps {
         command.add(options.worker());
         command.add("LEASE_MS");
         command.add(options.leaseMs());
-        command.add("NOW");
-        Object effectiveNow = options.nowMs();
-        command.add(effectiveNow == null ? System.currentTimeMillis() : effectiveNow);
+        append(command, "NOW", options.nowMs());
         appendEncoded(command, "PAYLOAD", codec, options.payload());
         appendEncoded(command, "RESULT", codec, options.result());
         append(command, "RETENTION_TTL_MS", options.retentionTtlMs());
@@ -248,8 +241,7 @@ public final class FlowSteps {
      * @param attributesDelete facts to remove
      * @param stateMeta facts about the next state
      * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
-     *     was started with {@code --client-clock true}); {@code null} means the clock of this
-     *     machine
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @param worker your name; {@code null} keeps the present one
      * @param returnJob {@code true} for the short answer, a {@link ClaimedItem}
      */
@@ -555,8 +547,7 @@ public final class FlowSteps {
      * @param worker the name of the worker that did them
      * @param leaseMs the lease of each step, in milliseconds
      * @param nowMs "now" in milliseconds since 1970, for tests (ferricstore2 ignores it unless it
-     *     was started with {@code --client-clock true}); {@code null} means the clock of this
-     *     machine
+     *     was started with {@code --client-clock true}); {@code null} means the clock of the server
      * @param payload the same payload for every Flow
      * @param result the same result for every Flow
      * @param retentionTtlMs how long to keep the Flows, in milliseconds

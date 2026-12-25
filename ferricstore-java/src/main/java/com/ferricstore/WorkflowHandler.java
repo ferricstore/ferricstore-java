@@ -21,12 +21,12 @@ package com.ferricstore;
 @FunctionalInterface
 public interface WorkflowHandler {
     /**
-     * Does one step. It must end before the lease does, unless it renews it with a step or with
-     * {@link FerricStoreClient#extendLease}.
+     * Does one step. The worker holds the Flow for as long as this runs, unless you turned {@link
+     * WorkflowWorker#leaseRenewal(boolean)} off.
      *
      * @param context the Flow, its payload and its steps
-     * @return what the Flow does next. Never return {@code null}: nothing is written then, and the
-     *     Flow stays held until its lease ends
+     * @return what the Flow does next. {@code null}, or a value that the codec cannot encode, ends
+     *     the Flow as failed, as another try would end the same way
      * @throws Exception for a failed try. The message and the class of the exception are stored
      *     with the Flow
      */

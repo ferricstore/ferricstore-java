@@ -153,11 +153,12 @@ final class NativeValueCodec {
         Map<String, Object> result = new LinkedHashMap<>(capacityFor(count));
         for (int index = 0; index < count; index++) {
             String key = decodeUtf8(readLengthPrefixed(input), "native protocol map keys");
-            if (result.containsKey(key)) {
-                throw new NativeProtocolException(
-                        "duplicate native protocol map key while decoding");
+            Object value = readValue(input, depth + 1, budget);
+            // FerricStore 0.12.26 repeats keys in its governance refusals: first the real code,
+            // then a general one.
+            if (!result.containsKey(key)) {
+                result.put(key, value);
             }
-            result.put(key, readValue(input, depth + 1, budget));
         }
         return result;
     }

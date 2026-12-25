@@ -6,8 +6,8 @@ import java.nio.charset.StandardCharsets;
  * Stores text as UTF-8 and always gives text back.
  *
  * <p>Choose it when every value is short text, such as a status, a token or an ID. A number comes
- * back as text ({@code "42"}), and a map loses its structure as it does with {@link RawCodec}. Use
- * {@link JsonCodec} for structured data.
+ * back as text ({@code "42"}), and a map as its JSON text. Use {@link JsonCodec} for structured
+ * data.
  *
  * <p>Session tokens:
  *
@@ -31,13 +31,13 @@ public final class StringCodec implements Codec {
      * byte[] sent = new StringCodec().encode(42); // the text "42"
      * }</pre>
      *
-     * @param value the value to store; anything that is not text is turned into text with {@code
-     *     String.valueOf}
+     * @param value the value to store. A {@code byte[]} is stored as it is, a map, a list, an array
+     *     or a record as JSON text, and anything else as {@code String.valueOf} writes it
      * @return the bytes to store, or {@code null} for {@code null}
      */
     @Override
     public byte[] encode(Object value) {
-        return value == null ? null : String.valueOf(value).getBytes(StandardCharsets.UTF_8);
+        return value == null ? null : PlainText.encode(value);
     }
 
     /**

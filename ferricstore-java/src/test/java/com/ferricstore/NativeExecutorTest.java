@@ -1667,7 +1667,7 @@ final class NativeExecutorTest {
                                 List.of("SET", "blocked", new byte[48 * 1024 * 1024]));
                 assertTrue(executor.awaitDataWriteStartedForTesting(Duration.ofSeconds(5)));
                 assertTrue(request.cancel(false));
-                assertConnectionCloses(executor);
+                assertConnectionIsReplaced(executor, server);
                 releaseRead.countDown();
                 served.get(5, TimeUnit.SECONDS);
             }
@@ -1704,7 +1704,7 @@ final class NativeExecutorTest {
                         assertInstanceOf(NativeProtocolException.class, failure.getCause());
                 assertEquals(RequestDelivery.UNKNOWN, timeout.delivery());
                 expired.set(false);
-                assertConnectionCloses(executor);
+                assertConnectionIsReplaced(executor, server);
                 releaseRead.countDown();
                 served.get(5, TimeUnit.SECONDS);
             }
@@ -2898,7 +2898,7 @@ final class NativeExecutorTest {
                 NativeExecutor.boundedRetryDelayNanos(25L, TimeUnit.SECONDS.toNanos(1)));
     }
 
-    private static Map<String, Object> hello(boolean authRequired, int maxResponseBytes) {
+    static Map<String, Object> hello(boolean authRequired, int maxResponseBytes) {
         Map<String, Object> codecs = new LinkedHashMap<>();
         codecs.put("flow_query_result_v1", List.of(0x0100L));
         codecs.put("kv_mget_v1", List.of(0x0104L, 0x020CL));
@@ -3180,7 +3180,7 @@ final class NativeExecutorTest {
                 0);
     }
 
-    private static NativeFrame readRequest(Socket socket) throws IOException {
+    static NativeFrame readRequest(Socket socket) throws IOException {
         byte[] header = socket.getInputStream().readNBytes(NativeProtocol.HEADER_BYTES);
         assertEquals(NativeProtocol.HEADER_BYTES, header.length);
         ByteBuffer input = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN);
@@ -3199,7 +3199,7 @@ final class NativeExecutorTest {
         return new NativeFrame(new NativeFrame.Identity(laneId, opcode, requestId), flags, body);
     }
 
-    private static void writeResponse(
+    static void writeResponse(
             Socket socket, NativeFrame.Identity identity, int flags, int status, Object value)
             throws IOException {
         writeRawResponse(socket, identity, flags, responseBody(status, value));
@@ -3349,10 +3349,19 @@ final class NativeExecutorTest {
                 });
     }
 
-    /** A request behind the blocked write fails, though the peer has read nothing. */
-    private static void assertConnectionCloses(NativeExecutor executor) {
-        CompletableFuture<Object> behind = executor.executeAsync(List.of("ECHO", "behind"));
-        assertThrows(ExecutionException.class, () -> behind.get(5, TimeUnit.SECONDS));
+    /** The next request opens a new connection, though the peer of the old one has read nothing. */
+    private static void assertConnectionIsReplaced(NativeExecutor executor, ServerSocket server)
+            throws IOException {
+        server.setSoTimeout(100);
+        for (int attempt = 1; ; attempt++) {
+            executor.executeAsync(List.of("ECHO", "next"));
+            try {
+                server.accept().close();
+                return;
+            } catch (SocketTimeoutException stillTheOldOne) {
+                assertTrue(attempt < 50, "the blocked connection was not replaced");
+            }
+        }
     }
 
     private static void closeExecutor(NativeExecutor executor) {

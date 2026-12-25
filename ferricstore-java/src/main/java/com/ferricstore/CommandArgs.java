@@ -36,7 +36,7 @@ final class CommandArgs {
     static void appendEncoded(List<Object> args, String name, Codec codec, Object value) {
         if (value != null) {
             args.add(name);
-            args.add(codec.encode(value));
+            args.add(Encoded.of(codec, value));
         }
     }
 
@@ -47,7 +47,7 @@ final class CommandArgs {
                     (name, value) -> {
                         args.add("VALUE");
                         args.add(name);
-                        args.add(codec.encode(value));
+                        args.add(Encoded.of(codec, value));
                     });
         }
         if (valueRefs != null) {

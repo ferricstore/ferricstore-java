@@ -7,6 +7,46 @@
   state it had asked for: an order whose worker died in `charge` could be shipped without a charge.
   It now runs the handler of the state the Flow is in, and puts the Flow back when it does not work
   on that state. So a state that `step` or `advance` moves to needs a handler.
+- **The native client connects again.** After a lost connection the commands that were on their way
+  throw a `NativeProtocolException` as before, and the next command opens a new connection. Until now
+  every later command failed until you made a new client. Requests that had not been sent yet go to
+  the new connection by themselves. Transactions, Pub/Sub and push subscriptions still end with their
+  connection.
+- **Workers keep a Flow for as long as its handler runs**: they renew the lease each time a third of
+  it has gone. `leaseRenewal(false)` turns that off. `QueueWorker` gains `leaseMs`, and both workers
+  gain `blockMs`, which waits at the server for work instead of asking again and again.
+- **Changes what is stored**: `RawCodec` and `StringCodec` store a map, a list, an array or a record
+  as JSON text, and no longer as its `toString()`. `StringCodec` stores a `byte[]` as it is.
+- **Changes what is stored**: `new JsonCodec()` sorts the keys of maps, so the same data always has the
+  same bytes. An `enqueue` or `start` that came twice was refused with "flow idempotency conflict".
+- **Changes what a worker does**: a workflow handler that returns `null`, and a handler whose result
+  the codec cannot store, end the Flow as failed. The first wrote nothing, and the second stopped the
+  worker.
+- Batch calls (`completeMany`, `retryMany`, `failMany`, `transitionMany`, `cancelMany`) answer one entry
+  for each Flow, and a list of `error` and the reason for one that was refused. When the first one was
+  refused, the answer was misread as "failed to decode JSON payload", or as empty records.
+- `RetryOutcome.runAtMs` of a queue worker, and `ttlMs` of `CompleteOutcome` and `FailOutcome`, are
+  sent. They were dropped.
+- A Flow that a handler releases without a time is not claimed again in the same poll.
+- A command that waits at the server, such as `BLPOP` or a claim with `blockMs`, no longer holds up
+  other commands of the same client.
+- Refusals of governance commands by FerricStore 0.12.26 can be read, and no longer end the
+  connection.
+- **The clock of the server counts.** A command for one Flow, and every claim, carries a time only when
+  you set `nowMs` or `runAtMs`. They used to carry the clock of your machine: a claim that waited at
+  FerricStore never saw work that was put in after the wait began, and work of a machine whose clock
+  ran ahead started late. The batch calls (`createMany`, `completeMany` and the others) still send
+  your machine's clock.
+- `spawnChildren` with `waitMode("none")` needs no `failure` state any more. The five-argument
+  `spawnChildren` is deprecated: it had no way to name them, so no server ever took it.
+- `signal` takes `null` for no values and no states, and says that a move needs `ifState`.
+- `createMany` keeps the shared values when an item has values of its own.
+- `Queue.enqueueMany` is idempotent, as `enqueue` is.
+- The payload and the values of a schedule's target go through the client's codec. A `byte[]` is
+  stored as it is.
+- `FerricStoreTransaction.aborted()` tells a transaction that `WATCH` stopped from an empty one.
+- `client.tdigest()` reads the `nan` of an empty digest. `FerricStoreErrors` no longer takes
+  `BUSYGROUP` for an overloaded server. `ferricstoreHotness` returns every prefix.
 - Cancelling a request, or its timeout, while the request was being written no longer closes the
   shared connection when the write completes: other requests on it failed with `native connection is
   closed`. A write that stays blocked still closes it, a quarter of a second later.

@@ -19,15 +19,15 @@ import java.util.Set;
  * <p>For one piece of work at a later time you need no schedule: {@link
  * com.ferricstore.CreateOptions.Builder#runAtMs(long)} does it.
  *
- * <p><strong>The payload of the target is stored as you give it, not encoded by the client's
- * codec.</strong> Encode it yourself when your workers use a codec, as below.
+ * <p>The payload and the values of the target go through the client's codec, as those of a new Flow
+ * do. A {@code byte[]} is stored as it is.
  *
  * <p>A sales report on weekdays at nine, Rome time:
  *
  * <pre>{@code
  * Map<String, Object> report = Map.of(
  *         "type", "daily-report",
- *         "payload", new JsonCodec().encode(Map.of("report", "sales")));
+ *         "payload", Map.of("report", "sales"));
  * client.flowSchedules().create("sales-report", FlowSchedules.CreateOptions.builder(report)
  *         .cron("0 9 * * MON-FRI")
  *         .timezone("Europe/Rome")
@@ -59,9 +59,11 @@ public final class FlowSchedules {
                     "value_refs");
 
     private final CommandExecutor executor;
+    private final Codec codec;
 
-    FlowSchedules(CommandExecutor executor) {
+    FlowSchedules(CommandExecutor executor, Codec codec) {
         this.executor = Objects.requireNonNull(executor, "executor");
+        this.codec = Objects.requireNonNull(codec, "codec");
     }
 
     /**
@@ -99,7 +101,7 @@ public final class FlowSchedules {
         append(command, "EVERY_MS", options.everyMs());
         append(command, "CRON", options.cron());
         append(command, "TIMEZONE", options.timezone());
-        append(command, "TARGET", options.target());
+        append(command, "TARGET", encoded(options.target()));
         append(command, "CATCHUP_POLICY", options.catchupPolicy());
         append(command, "OVERLAP_POLICY", options.overlapPolicy());
         append(command, "OVERLAP_RETRY_MS", options.overlapRetryMs());
@@ -368,8 +370,7 @@ public final class FlowSchedules {
          * @param target the Flow to make each time. {@code type} is required. The ids of its Flows
          *     are {@code <id_prefix>:<time>:<count>}, and the prefix is the schedule's name unless
          *     you give {@code id_prefix}; an {@code id} is only for a schedule that runs once.
-         *     {@code payload} and {@code values} are stored as they are, not encoded by the
-         *     client's codec
+         *     {@code payload} and {@code values} go through the client's codec
          * @return a new builder
          */
         public static CreateOptionsBuilder builder(Map<String, ?> target) {
@@ -948,6 +949,21 @@ public final class FlowSchedules {
         public ListOptions build() {
             return new ListOptions(kind, state, timezone, targetType, fromMs, toMs, count, reverse);
         }
+    }
+
+    private Map<String, Object> encoded(Map<String, ?> target) {
+        Map<String, Object> encoded = new LinkedHashMap<>(target);
+        encoded.computeIfPresent("payload", (field, payload) -> encoded(payload));
+        if (target.get("values") instanceof Map<?, ?> values) {
+            Map<String, Object> stored = new LinkedHashMap<>();
+            values.forEach((name, value) -> stored.put(String.valueOf(name), encoded(value)));
+            encoded.put("values", stored);
+        }
+        return encoded;
+    }
+
+    private Object encoded(Object value) {
+        return value instanceof byte[] ? value : codec.encode(value);
     }
 
     private static void validateTarget(Map<String, ?> target) {

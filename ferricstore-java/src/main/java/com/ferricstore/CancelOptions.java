@@ -29,7 +29,7 @@ import java.util.Map;
  *     without one
  * @param reason why, encoded by the client's codec; it is kept as the Flow's error
  * @param ttlMs keep the Flow this long from now, in milliseconds; {@code null} means its retention
- * @param nowMs "now" in milliseconds since 1970, in place of the clock of this machine; for tests,
+ * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; for tests,
  *     and ferricstore2 ignores it unless it was started with {@code --client-clock true}. 0 means
  *     the clock
  * @param values named values to store with the Flow in the same step
@@ -155,7 +155,7 @@ public record CancelOptions(
          * Sets the time the server takes as "now". Only for tests, and ferricstore2 ignores it
          * unless it was started with {@code --client-clock true}.
          *
-         * @param value milliseconds since 1970; 0 means the clock of this machine
+         * @param value milliseconds since 1970; 0 means the clock of the server
          * @return this builder
          */
         public Builder nowMs(long value) {

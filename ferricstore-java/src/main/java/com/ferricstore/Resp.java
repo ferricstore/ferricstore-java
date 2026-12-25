@@ -6,6 +6,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 final class Resp {
@@ -24,6 +25,29 @@ final class Resp {
             records.add(record(item, codec));
         }
         return Collections.unmodifiableList(records);
+    }
+
+    /**
+     * Reads the answer to a batch: one entry for each item, which is a record, or a word such as
+     * {@code ok}, or a list of {@code error} and the reason. Only the records are changed.
+     */
+    static Object batch(Object value, Codec codec) {
+        if (!(value instanceof List<?> entries)) {
+            return value;
+        }
+        List<Object> results = new ArrayList<>(entries.size());
+        for (Object entry : entries) {
+            boolean record = entry instanceof Map<?, ?> || entry instanceof List<?>;
+            results.add(record && !refusal(entry) ? record(entry, codec) : entry);
+        }
+        return Collections.unmodifiableList(results);
+    }
+
+    static boolean refusal(Object entry) {
+        return entry instanceof List<?> pair
+                && pair.size() == 2
+                && (pair.get(0) instanceof String || pair.get(0) instanceof byte[])
+                && "error".equalsIgnoreCase(string(pair.get(0)));
     }
 
     static FlowRecord optionalRecord(Object value, Codec codec) {
@@ -234,6 +258,15 @@ final class Resp {
 
     static double decimal(Object value) {
         String text = string(value);
+        switch (text.toLowerCase(Locale.ROOT)) {
+            case "nan":
+                return Double.NaN;
+            case "inf", "+inf", "infinity":
+                return Double.POSITIVE_INFINITY;
+            case "-inf", "-infinity":
+                return Double.NEGATIVE_INFINITY;
+            default:
+        }
         try {
             return Double.parseDouble(text);
         } catch (NumberFormatException error) {

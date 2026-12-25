@@ -1,15 +1,14 @@
 package com.ferricstore;
 
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
 /**
  * Stores bytes unchanged: the default codec, for programs that encode their own data.
  *
- * <p>A {@code byte[]} or {@link ByteBuffer} is stored as it is. Anything else is stored as the
- * UTF-8 text of {@code String.valueOf(value)}. That is right for text and numbers but <strong>loses
- * the structure of a map or an object</strong>: {@code Map.of("id", 7)} becomes the text <code>
- * {id=7}</code>, which nothing can read back. Use {@link JsonCodec} for those.
+ * <p>A {@code byte[]} or {@link java.nio.ByteBuffer} is stored as it is. A map, a list, an array or
+ * a record is stored as JSON text, and anything else as the UTF-8 text of {@code
+ * String.valueOf(value)}. You always get bytes back; {@link JsonCodec} also gives maps and lists
+ * back.
  *
  * <p>Keep images as they are:
  *
@@ -27,7 +26,8 @@ public final class RawCodec implements Codec {
     public RawCodec() {}
 
     /**
-     * Returns bytes as they are, and the UTF-8 text of anything else.
+     * Returns bytes as they are, JSON text for maps, lists, arrays and records, and the UTF-8 text
+     * of anything else.
      *
      * <p>A {@code byte[]} is not copied: do not change it until the call that sends it has
      * returned.
@@ -36,25 +36,13 @@ public final class RawCodec implements Codec {
      * byte[] sent = new RawCodec().encode("paid"); // the four bytes of "paid"
      * }</pre>
      *
-     * @param value a {@code byte[]}, a {@link ByteBuffer} (its remaining bytes), or a value whose
-     *     text form you want to store
+     * @param value a {@code byte[]}, a {@link java.nio.ByteBuffer} (its remaining bytes), or a
+     *     value whose text form you want to store
      * @return the bytes to store, or {@code null} for {@code null}
      */
     @Override
     public byte[] encode(Object value) {
-        if (value == null) {
-            return null;
-        }
-        if (value instanceof byte[] bytes) {
-            return bytes;
-        }
-        if (value instanceof ByteBuffer buffer) {
-            ByteBuffer copy = buffer.slice();
-            byte[] bytes = new byte[copy.remaining()];
-            copy.get(bytes);
-            return bytes;
-        }
-        return String.valueOf(value).getBytes(StandardCharsets.UTF_8);
+        return value == null ? null : PlainText.encode(value);
     }
 
     /**

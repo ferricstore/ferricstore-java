@@ -89,12 +89,12 @@ failed
 What happened:
 
 - `enqueue` made two **Flows**. A Flow is one piece of work, with a name that you choose. It was on the server's disk before the method returned. Run the program again and nothing is sent twice: the names are taken by mails that ended already.
-- The worker **claimed** both. A claimed Flow belongs to one worker for 30 seconds, so ten workers on ten machines never get the same mail at once.
+- The worker **claimed** both. A claimed Flow belongs to one worker for 30 seconds, and longer while its handler runs, so ten workers on ten machines never get the same mail at once.
 - What the handler returned became the result, and the mail was `completed`. When a handler throws an exception, the mail is tried again after a while; [`Outcomes`](retries-and-errors.md) say something else.
 
 ## 4. A worker that keeps running
 
-`runOnce` handles what is there and returns. A service asks again and again, and pauses when there is nothing to do:
+`runOnce` handles what is there and returns. A service asks again and again, and waits at the server when there is nothing to do:
 
 ```java
 import com.ferricstore.FerricStoreClient;
@@ -105,26 +105,24 @@ import com.ferricstore.QueueWorkerSession;
 
 public class Mailer {
     public static void main(String[] args) throws InterruptedException {
-        while (true) {
-            // A client does not repair a lost connection, so each round here makes a new one.
-            try (FerricStoreClient client =
-                            FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec());
-                    QueueWorkerSession session = new QueueClient(client)
-                            .queue("send-email")
-                            .worker("mailer-1")
-                            .concurrency(8)
-                            .openSession(mail -> {
-                                System.out.println("sending " + mail.id() + " to " + mail.payload());
-                                return "sent";
-                            })) {
-                while (true) {
-                    if (session.runOnce().claimed() == 0) {
-                        Thread.sleep(200);
-                    }
+        try (FerricStoreClient client =
+                        FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec());
+                QueueWorkerSession session = new QueueClient(client)
+                        .queue("send-email")
+                        .worker("mailer-1")
+                        .concurrency(8)
+                        .blockMs(5_000) // wait at the server when there is nothing to do
+                        .openSession(mail -> {
+                            System.out.println("sending " + mail.id() + " to " + mail.payload());
+                            return "sent";
+                        })) {
+            while (true) {
+                try {
+                    session.runOnce();
+                } catch (FerricStoreException problem) {
+                    System.err.println("trying again soon: " + problem.getMessage());
+                    Thread.sleep(2_000);
                 }
-            } catch (FerricStoreException problem) {
-                System.err.println("connecting again soon: " + problem.getMessage());
-                Thread.sleep(2_000);
             }
         }
     }
