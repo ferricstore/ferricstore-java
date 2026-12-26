@@ -40,7 +40,7 @@ Java 17 or newer. Virtual threads for workers need Java 21.
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-java</artifactId>
-  <version>0.10.0</version>
+  <version>0.10.1</version>
 </dependency>
 ```
 
