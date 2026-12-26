@@ -65,7 +65,7 @@ client.create(CreateOptions.builder("reminder-1001", "send-email")
 
 A job can run twice, for example when a worker crashes after the work and before its answer. So write the handler such that a second run does no harm. The easiest way is an idempotency key for the other system, made from `job.id()`.
 
-A result that the codec cannot store ends the job as `failed`: the work was done, and doing it again would end the same way.
+A result that the codec cannot store, or an outcome whose encoded frame exceeds the server-advertised `limits.max_frame_bytes` (16 MiB by default), ends only that job as `failed`: the work was done, doing it again would end the same way, and the native connection stays open for other jobs.
 
 `Outcomes.release(reason)` without a time makes the job ready at once. This round leaves it alone, and the next one may take it again. Give a time when the reason lasts. After 100 releases, or as many as the [policy](retries-and-errors.md#a-policy-for-the-whole-type) says with `maxReleases`, each further one counts as a failed try.
 

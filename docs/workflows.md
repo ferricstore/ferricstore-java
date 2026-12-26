@@ -135,7 +135,7 @@ WorkflowWorker shop = order.worker("shop-1", List.of("created", "packing"))
 - **`leaseMs`** is how long a Flow is held, 30,000 unless you set it. The worker renews it for as long as the handler runs, so it only says how soon another worker takes over after a crash. `leaseRenewal(false)` turns that off.
 - One `runOnce()` goes through the states in their order, takes up to `batchSize` Flows of each (100 by default), and returns how many it handled.
 - **`blockMs`** is how long `runOnce()` waits when no state has anything. Without it `runOnce()` returns 0 at once, so pause then.
-- A handler that returns `null`, or a value the codec cannot store, ends its Flow as `failed`, since another try would end the same way.
+- A handler that returns `null`, a value the codec cannot store, or an outcome whose encoded frame exceeds the server-advertised `limits.max_frame_bytes` (16 MiB by default), ends only that Flow as `failed` without dropping the native connection, since another try would end the same way.
 - A service opens a session with `openSession()`, as with [queue workers](queue-workers.md#run-it). Concurrency, virtual threads, partitions and preferences work the same there.
 
 ## Without blocking threads

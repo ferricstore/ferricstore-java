@@ -38,10 +38,12 @@ A codec turns your objects into the bytes the server stores, and back. It is use
 | Codec | It stores | You get back |
 | --- | --- | --- |
 | `new JsonCodec()` | maps, lists, records and classes as JSON | maps, lists, texts and numbers; your own class with `payloadAs(Order.class)` |
-| `new StringCodec()` | the text of the value; a map, a list or a record as JSON text | `String` |
+| `new StringCodec()` | the text of the value; a map, a list, an array or a record as JSON text | `String` |
 | `new RawCodec()`, the one you get when you name none | bytes as they are, and everything else as text, as above | `byte[]` |
 
 **Take `JsonCodec` unless you have a reason not to.** With the others you get text or bytes back and have to read them yourself. Programs in other languages that share the Flows read the same JSON.
+
+When `StringCodec` or `RawCodec` encodes a map, list, array or record as JSON text, it sorts map keys, auto-registers any Jackson modules on the classpath, writes `java.time` values as ISO-8601 JSON strings, and unwraps `Optional` (including `OptionalInt`, `OptionalLong` and `OptionalDouble`, or `null` when empty) even without extra Jackson modules. If such a value contains an object Jackson cannot serialize, it throws `FerricStoreException` instead of falling back to `toString()`.
 
 `JsonCodec` uses Jackson. For dates and other modules give it your own mapper:
 
@@ -75,6 +77,8 @@ FerricStoreClient orders =
 ```
 
 When the connection is lost, the commands that were on their way throw a `NativeProtocolException`, and the next command connects again. A server that announces its restart costs you nothing: the client moves over before the old connection ends.
+
+When the connection opens, the server advertises its largest request frame (`limits.max_frame_bytes`, 16 MiB by default). The client enforces that limit (including the 24-byte frame header) locally before sending: an oversized command is refused with a `NativeProtocolException` whose `delivery()` is `RequestDelivery.NOT_SENT`, and the shared native connection stays open for other commands. In a `QueueWorker` or `WorkflowWorker`, an outcome whose encoded frame exceeds the limit fails only the affected Flow instead of dropping the connection or stopping sibling work.
 
 ## HTTP
 

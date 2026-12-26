@@ -2778,8 +2778,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * <p><strong>Give a time</strong> with {@link ReleaseOptions.Builder#runAtMs(long)} when the
      * reason lasts. Without one the Flow is ready at once, and you may get the same one again.
      *
-     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12.26 does not know the
-     * command.
+     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12 does not know the command.
      *
      * <pre>{@code
      * for (FlowRecord job : client.claimDue(ClaimDueOptions.builder("sync-contacts", "w1").build())) {
@@ -3096,8 +3095,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * Hands many claimed Flows back without counting a failed try, for example when your program
      * stops. Without {@code independent} the server takes all of them or none.
      *
-     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12.26 does not know the
-     * command.
+     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12 does not know the command.
      *
      * <pre>{@code
      * List<ClaimedItem> notStarted = client.claimJobs(

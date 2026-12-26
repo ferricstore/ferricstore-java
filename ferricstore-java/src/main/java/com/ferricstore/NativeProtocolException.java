@@ -7,6 +7,11 @@ package com.ferricstore;
  * <p>{@link #delivery()} tells whether the command may have been carried out. The client itself
  * stays good: its next command connects again.
  *
+ * <p>The client also throws this locally with {@link RequestDelivery#NOT_SENT} without closing the
+ * shared connection, for example when a request exceeds the server-advertised {@code
+ * limits.max_frame_bytes} (16 MiB by default, including the 24-byte frame header) or {@link
+ * NativeTransportOptions.Builder#maxPendingRequests(int)} is reached.
+ *
  * <pre>{@code
  * try {
  *     client.kv().incr("visits:today");
