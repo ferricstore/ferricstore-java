@@ -465,7 +465,9 @@ public final class QueueWorker {
             if (!FlowReleases.release(client, claim, release)) {
                 return JobResult.HANDED_BACK;
             }
-            return release.runAtMs() == null ? JobResult.RELEASED : JobResult.RELEASED_FOR_LATER;
+            return release.runAtMs() == null || release.runAtMs() == 0L
+                    ? JobResult.RELEASED
+                    : JobResult.RELEASED_FOR_LATER;
         }
         throw new FerricStoreException("Queue handlers cannot return transition outcomes");
     }

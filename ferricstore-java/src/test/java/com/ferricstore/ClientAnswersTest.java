@@ -122,6 +122,23 @@ final class ClientAnswersTest {
     }
 
     @Test
+    void theTextCodecsFallBackWhenStructuredValuesHoldUnsupportedTypes() {
+        java.time.Instant now = java.time.Instant.parse("2026-12-26T00:00:00Z");
+        for (Codec codec : List.of(new RawCodec(), new StringCodec())) {
+            String mapText = text(codec.encode(Map.of("ts", now)));
+            assertTrue(mapText.contains("2026-12-26T00:00:00Z"), mapText);
+            String optionalText = text(codec.encode(Map.of("opt", java.util.Optional.of("ok"))));
+            assertTrue(optionalText.contains("ok"), optionalText);
+            String listText = text(codec.encode(List.of(now)));
+            assertTrue(listText.contains("2026-12-26T00:00:00Z"), listText);
+            String recordText = text(codec.encode(new Timestamped(now)));
+            assertTrue(recordText.contains("2026-12-26T00:00:00Z"), recordText);
+            String arrayText = text(codec.encode(new Object[] {now}));
+            assertTrue(arrayText.contains("2026-12-26T00:00:00Z"), arrayText);
+        }
+    }
+
+    @Test
     void aSignalWithoutValuesOrStatesNeedsNoEmptyCollections() {
         Answers answers = new Answers("OK");
         FerricStoreClient client = FerricStoreClient.fromExecutor(answers);
@@ -304,6 +321,8 @@ final class ClientAnswersTest {
     }
 
     private record Person(String name) {}
+
+    private record Timestamped(java.time.Instant ts) {}
 
     private static final class Answers implements CommandExecutor {
         private final Object answer;

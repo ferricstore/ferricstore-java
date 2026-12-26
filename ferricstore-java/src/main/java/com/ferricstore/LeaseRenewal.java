@@ -1,10 +1,12 @@
 package com.ferricstore;
 
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -14,24 +16,25 @@ import java.util.function.Supplier;
  * lease is gone, there is nothing to keep: the renewals end, and the server refuses the outcome.
  */
 final class LeaseRenewal implements AutoCloseable {
+    private static final int TIMER_THREADS = 4;
+    private static final AtomicInteger THREAD_IDS = new AtomicInteger();
     private static final ScheduledThreadPoolExecutor TIMER = timer();
 
     private final FerricStoreClient client;
-    private final long leaseMs;
     private final Supplier<ClaimedItem> claim;
+    private final Object lock = new Object();
     private final AtomicBoolean asking = new AtomicBoolean();
-    private final Future<?> ticks;
-
-    // Written by one renewal at a time.
-    @SuppressWarnings("PMD.AvoidUsingVolatile")
-    private volatile String refusedToken;
+    private long leaseMs;
+    private long generation;
+    private boolean closed;
+    private boolean refused;
+    private String refusedToken;
+    private Future<?> ticks;
 
     private LeaseRenewal(FerricStoreClient client, long leaseMs, Supplier<ClaimedItem> claim) {
         this.client = client;
         this.leaseMs = leaseMs;
         this.claim = claim;
-        long third = Math.max(1, leaseMs / 3);
-        this.ticks = TIMER.scheduleAtFixedRate(this::renew, third, third, TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -40,45 +43,167 @@ final class LeaseRenewal implements AutoCloseable {
      * @param claim gives the tokens at the time of asking, which a step may have changed
      */
     static LeaseRenewal start(FerricStoreClient client, long leaseMs, Supplier<ClaimedItem> claim) {
-        return new LeaseRenewal(client, leaseMs, claim);
+        LeaseRenewal renewal = new LeaseRenewal(client, leaseMs, claim);
+        client.registerLeaseRenewal(renewal);
+        renewal.scheduleInitial();
+        return renewal;
+    }
+
+    private void scheduleInitial() {
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            scheduleLocked(leaseMs);
+        }
+    }
+
+    /** Updates the active lease duration and reschedules background renewals to match. */
+    void updateLeaseMs(long newLeaseMs) {
+        if (newLeaseMs <= 0) {
+            return;
+        }
+        synchronized (lock) {
+            if (closed) {
+                return;
+            }
+            refused = false;
+            refusedToken = null;
+            if (leaseMs == newLeaseMs) {
+                return;
+            }
+            leaseMs = newLeaseMs;
+            generation++;
+            if (ticks != null) {
+                ticks.cancel(false);
+            }
+            scheduleLocked(newLeaseMs);
+        }
+    }
+
+    /** Adjusts the lease duration when application code extends this Flow's lease manually. */
+    void onExternalExtend(String id, String leaseToken, long fencingToken, long newLeaseMs) {
+        ClaimedItem held = claim.get();
+        if (held != null
+                && Objects.equals(held.id(), id)
+                && Objects.equals(held.leaseToken(), leaseToken)
+                && held.fencingToken() == fencingToken) {
+            updateLeaseMs(newLeaseMs);
+        }
     }
 
     @Override
     public void close() {
-        ticks.cancel(false);
+        synchronized (lock) {
+            closeLocked();
+        }
+        client.unregisterLeaseRenewal(this);
+    }
+
+    private void closeLocked() {
+        closed = true;
+        if (ticks != null) {
+            ticks.cancel(false);
+            ticks = null;
+        }
+    }
+
+    private void scheduleLocked(long activeLeaseMs) {
+        long third = Math.max(1, activeLeaseMs / 3);
+        ticks = TIMER.scheduleAtFixedRate(this::renew, third, third, TimeUnit.MILLISECONDS);
     }
 
     private void renew() {
         if (!asking.compareAndSet(false, true)) {
             return;
         }
-        ClaimedItem held = claim.get();
-        CompletableFuture<Object> answer;
+        ClaimedItem held = null;
+        String token = null;
+        CompletableFuture<Object> answer = null;
         try {
-            answer = client.extendLeaseAsyncForWorker(held, leaseMs);
+            long activeLeaseMs;
+            while (true) {
+                long snapshotGen;
+                synchronized (lock) {
+                    if (closed) {
+                        return;
+                    }
+                    activeLeaseMs = leaseMs;
+                    snapshotGen = generation;
+                }
+                held = claim.get();
+                if (held == null) {
+                    return;
+                }
+                synchronized (lock) {
+                    if (closed) {
+                        return;
+                    }
+                    if (generation == snapshotGen) {
+                        break;
+                    }
+                }
+            }
+            token = held.leaseToken();
+            answer = client.extendLeaseAsyncForWorker(held, activeLeaseMs);
         } catch (RuntimeException failure) {
-            answer = CompletableFuture.failedFuture(failure);
+            if (held != null) {
+                answer = CompletableFuture.failedFuture(failure);
+            }
+        } finally {
+            if (answer == null) {
+                asking.set(false);
+            }
         }
-        answer.whenComplete((ignored, failure) -> answered(held.leaseToken(), failure));
+        if (answer != null) {
+            String leaseToken = token;
+            answer.whenComplete((ignored, failure) -> answered(leaseToken, failure));
+        }
     }
 
-    private void answered(String leaseToken, Throwable failure) {
-        if (failure != null && FlowReleases.leaseGone(AsyncFutures.unwrap(failure))) {
-            // A step that is on its way changes the token, so one refusal does not say much.
-            if (leaseToken.equals(refusedToken)) {
-                close();
-            }
-            refusedToken = leaseToken;
+    boolean isClosed() {
+        synchronized (lock) {
+            return closed;
         }
-        asking.set(false);
+    }
+
+    void answered(String leaseToken, Throwable failure) {
+        boolean unregister = false;
+        try {
+            if (failure == null) {
+                synchronized (lock) {
+                    refused = false;
+                    refusedToken = null;
+                }
+            } else if (FlowReleases.leaseGone(AsyncFutures.unwrap(failure))) {
+                // A step that is on its way changes the token, so one refusal does not say much.
+                synchronized (lock) {
+                    if (refused && Objects.equals(leaseToken, refusedToken)) {
+                        closeLocked();
+                        unregister = true;
+                    }
+                    refused = true;
+                    refusedToken = leaseToken;
+                }
+            }
+        } finally {
+            asking.set(false);
+        }
+        if (unregister) {
+            client.unregisterLeaseRenewal(this);
+        }
     }
 
     private static ScheduledThreadPoolExecutor timer() {
         ScheduledThreadPoolExecutor timer =
                 new ScheduledThreadPoolExecutor(
-                        1,
+                        TIMER_THREADS,
                         task -> {
-                            Thread thread = new Thread(task, "ferricstore-lease-renewal");
+                            Thread thread =
+                                    new Thread(
+                                            task,
+                                            "ferricstore-lease-renewal-"
+                                                    + THREAD_IDS.incrementAndGet());
                             thread.setDaemon(true);
                             return thread;
                         });

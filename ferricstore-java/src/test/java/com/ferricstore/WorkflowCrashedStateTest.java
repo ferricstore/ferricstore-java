@@ -33,7 +33,7 @@ final class WorkflowCrashedStateTest {
     private void goesBackTo(String state) {
         CrashedFlow commands = new CrashedFlow(state);
 
-        workflow(commands).worker("cashier-1", List.of("charge")).runOnce();
+        assertEquals(0, workflow(commands).worker("cashier-1", List.of("charge")).runOnce());
 
         assertEquals(List.of(), ran);
         assertEquals(List.of("FLOW.TRANSITION order-1 running " + state), commands.changes());
@@ -44,11 +44,16 @@ final class WorkflowCrashedStateTest {
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
             CrashedFlow own = new CrashedFlow("ship");
-            workflow(own).worker("worker-1", List.of("charge", "ship")).runOnceAsync(pool).join();
+            assertEquals(
+                    1,
+                    workflow(own)
+                            .worker("worker-1", List.of("charge", "ship"))
+                            .runOnceAsync(pool)
+                            .join());
             assertEquals(List.of("ship for ship"), ran);
 
             CrashedFlow other = new CrashedFlow("elsewhere");
-            workflow(other).worker("worker-1", null).runOnceAsync(pool).join();
+            assertEquals(0, workflow(other).worker("worker-1", null).runOnceAsync(pool).join());
             assertEquals(List.of("ship for ship"), ran);
             assertEquals(List.of("FLOW.TRANSITION order-1 running elsewhere"), other.changes());
         } finally {

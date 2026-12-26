@@ -963,7 +963,7 @@ public final class FlowSchedules {
     }
 
     private Object encoded(Object value) {
-        return value instanceof byte[] ? value : codec.encode(value);
+        return value instanceof byte[] ? value : Encoded.of(codec, value);
     }
 
     private static void validateTarget(Map<String, ?> target) {

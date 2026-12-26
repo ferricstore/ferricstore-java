@@ -431,7 +431,7 @@ public final class WorkflowWorker {
             requireHandler(state);
             runState(state, executorLease, flows, round);
         }
-        if (round.claimed == 0 && settings.blockMs() > 0) {
+        if (round.claimed == 0 && settings.blockMs() > 0 && !states.isEmpty()) {
             waitForWork(executorLease, flows, round);
         }
         return round.applied;
@@ -476,7 +476,11 @@ public final class WorkflowWorker {
                         lease,
                         job -> apply(job, handlerFor(job.job(), asked)));
         round.claimed += jobs.size();
-        round.applied += (int) results.stream().filter(it -> it != Settled.HANDED_BACK).count();
+        round.applied +=
+                (int)
+                        results.stream()
+                                .filter(it -> it == Settled.APPLIED || it == Settled.PUT_BACK)
+                                .count();
         return results.contains(Settled.PUT_BACK);
     }
 
@@ -500,10 +504,10 @@ public final class WorkflowWorker {
                     "the server did not say in which state " + job.id() + " is");
         }
         if (states.contains(state) && handles(state)) {
-            return new StateHandler(state, handlers.get(state), asyncHandlers.get(state));
+            return new StateHandler(state, handlers.get(state), asyncHandlers.get(state), false);
         }
         String back = state;
-        return new StateHandler(back, context -> Outcomes.transition(back), null);
+        return new StateHandler(back, context -> Outcomes.transition(back), null, true);
     }
 
     private List<FlowRecord> claim(List<String> wanted, int limit, Long blockMs) {
@@ -541,13 +545,13 @@ public final class WorkflowWorker {
     private CompletableFuture<Integer> runStateBatchesAsync(
             int stateIndex,
             int applied,
-            int handledForState,
+            int claimedForState,
             String state,
             Executor handlerExecutor) {
-        if (handledForState >= settings.batchSize()) {
-            return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
+        if (claimedForState >= settings.batchSize()) {
+            return runStatesAsync(stateIndex + 1, applied, handlerExecutor);
         }
-        int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - handledForState);
+        int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimedForState);
         CompletableFuture<List<FlowRecord>> claimed;
         try {
             claimed = client.claimDueAsyncForWorker(claimOptions(List.of(state), claimLimit, null));
@@ -562,7 +566,7 @@ public final class WorkflowWorker {
                                 claimLimit,
                                 stateIndex,
                                 applied,
-                                handledForState,
+                                claimedForState,
                                 state,
                                 handlerExecutor));
     }
@@ -572,26 +576,26 @@ public final class WorkflowWorker {
             int claimLimit,
             int stateIndex,
             int applied,
-            int handledForState,
+            int claimedForState,
             String state,
             Executor handlerExecutor) {
         requireClaimLimit(jobs, claimLimit);
         if (jobs.isEmpty()) {
-            return runStatesAsync(stateIndex + 1, applied + handledForState, handlerExecutor);
+            return runStatesAsync(stateIndex + 1, applied, handlerExecutor);
         }
         AtomicBoolean putBack = new AtomicBoolean();
         return AsyncFutures.compose(
-                runJobsAsync(jobs, 0, state, handlerExecutor, putBack),
+                runJobsAsync(jobs, 0, 0, state, handlerExecutor, putBack),
                 handled -> {
-                    int totalForState = handledForState + handled;
+                    int totalClaimedForState = claimedForState + jobs.size();
+                    int totalApplied = applied + handled;
                     if (jobs.size() < claimLimit
-                            || totalForState >= settings.batchSize()
+                            || totalClaimedForState >= settings.batchSize()
                             || putBack.get()) {
-                        return runStatesAsync(
-                                stateIndex + 1, applied + totalForState, handlerExecutor);
+                        return runStatesAsync(stateIndex + 1, totalApplied, handlerExecutor);
                     }
                     return runStateBatchesAsync(
-                            stateIndex, applied, totalForState, state, handlerExecutor);
+                            stateIndex, totalApplied, totalClaimedForState, state, handlerExecutor);
                 });
     }
 
@@ -604,14 +608,15 @@ public final class WorkflowWorker {
     private CompletableFuture<Integer> runJobsAsync(
             List<FlowRecord> jobs,
             int offset,
+            int applied,
             String state,
             Executor handlerExecutor,
             AtomicBoolean putBack) {
         if (offset >= jobs.size()) {
-            return CompletableFuture.completedFuture(jobs.size());
+            return CompletableFuture.completedFuture(applied);
         }
         int end = Math.min(jobs.size(), offset + settings.concurrency());
-        List<CompletableFuture<Void>> wave =
+        List<CompletableFuture<Boolean>> wave =
                 jobs.subList(offset, end).stream()
                         .map(
                                 job ->
@@ -623,25 +628,37 @@ public final class WorkflowWorker {
                         .toList();
         return AsyncFutures.compose(
                 AsyncFutures.sequence(wave),
-                ignored -> runJobsAsync(jobs, end, state, handlerExecutor, putBack));
+                outcomes -> {
+                    int waveApplied = (int) outcomes.stream().filter(Boolean::booleanValue).count();
+                    return runJobsAsync(
+                            jobs, end, applied + waveApplied, state, handlerExecutor, putBack);
+                });
     }
 
-    private CompletableFuture<Void> applyAsync(
+    private CompletableFuture<Boolean> applyAsync(
             FlowRecord job, StateHandler own, Executor handlerExecutor, AtomicBoolean putBack) {
+        AtomicReference<LeaseRenewal> renewalRef = new AtomicReference<>();
         WorkflowContext context =
                 new WorkflowContext(
                         client,
                         job,
                         own.state(),
                         DurableStepOptions.builder().leaseMs(settings.leaseMs()).build(),
-                        handlerExecutor);
+                        handlerExecutor,
+                        newLeaseMs -> {
+                            LeaseRenewal current = renewalRef.get();
+                            if (current != null) {
+                                current.updateLeaseMs(newLeaseMs);
+                            }
+                        });
         LeaseRenewal renewal =
                 settings.renewLease()
                         ? LeaseRenewal.start(client, settings.leaseMs(), context::heldClaim)
                         : null;
+        renewalRef.set(renewal);
         CompletableFuture<Outcome> handled =
                 invokeHandlerAsync(context, own.handler(), own.asyncHandler(), handlerExecutor);
-        CompletableFuture<Void> result = new CompletableFuture<>();
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
         AtomicReference<CompletableFuture<?>> active = new AtomicReference<>(handled);
         handled.whenComplete(
                 (returned, handlerFailure) -> {
@@ -670,7 +687,7 @@ public final class WorkflowWorker {
                                 retry.cancel(false);
                                 return;
                             }
-                            completeVoid(retry, result);
+                            completeBoolean(retry, result, !own.bounced());
                             return;
                         }
                         Outcome outcome = Encoded.outcome(client.codec(), returned);
@@ -684,7 +701,7 @@ public final class WorkflowWorker {
                             mutation.cancel(false);
                             return;
                         }
-                        completeVoid(mutation, result);
+                        completeBoolean(mutation, result, !own.bounced());
                     } catch (RuntimeException | Error terminal) {
                         result.completeExceptionally(terminal);
                     }
@@ -808,12 +825,12 @@ public final class WorkflowWorker {
         return CompletableFuture.completedFuture(null);
     }
 
-    private static void completeVoid(
-            CompletableFuture<?> source, CompletableFuture<Void> destination) {
+    private static void completeBoolean(
+            CompletableFuture<?> source, CompletableFuture<Boolean> destination, boolean applied) {
         source.whenComplete(
                 (ignored, failure) -> {
                     if (failure == null) {
-                        destination.complete(null);
+                        destination.complete(applied);
                     } else {
                         destination.completeExceptionally(AsyncFutures.unwrap(failure));
                     }
@@ -835,29 +852,27 @@ public final class WorkflowWorker {
                         client,
                         flow.job(),
                         own.state(),
-                        DurableStepOptions.builder().leaseMs(settings.leaseMs()).build());
+                        DurableStepOptions.builder().leaseMs(settings.leaseMs()).build(),
+                        java.util.concurrent.ForkJoinPool.commonPool(),
+                        flow::updateLeaseMs);
         if (!flow.start(context::heldClaim)) {
             return Settled.HANDED_BACK;
         }
         try {
-            return handle(flow, context, own.handler(), own.asyncHandler());
+            return handle(flow, context, own);
         } finally {
             flow.leave();
         }
     }
 
-    private Settled handle(
-            HeldFlows.Held flow,
-            WorkflowContext context,
-            WorkflowHandler handler,
-            AsyncWorkflowHandler asyncHandler) {
+    private Settled handle(HeldFlows.Held flow, WorkflowContext context, StateHandler own) {
         Outcome outcome;
         try {
             outcome =
-                    handler != null
-                            ? handler.handle(context)
+                    own.handler() != null
+                            ? own.handler().handle(context)
                             : AsyncFutures.await(
-                                    stage(asyncHandler.handle(context)),
+                                    stage(own.asyncHandler().handle(context)),
                                     "asynchronous workflow handler was interrupted");
         } catch (Exception failure) {
             if (isCancellationOrInterruption(failure) || Thread.currentThread().isInterrupted()) {
@@ -882,12 +897,16 @@ public final class WorkflowWorker {
         }
         Outcome stored = Encoded.outcome(client.codec(), outcome);
         settle(context.claimForFinalization(), stored);
+        if (own.bounced()) {
+            return Settled.BOUNCED;
+        }
         return putsBack(stored) ? Settled.PUT_BACK : Settled.APPLIED;
     }
 
     /** Whether the Flow is ready again at once. */
     private static boolean putsBack(Outcome outcome) {
-        return outcome instanceof ReleaseOutcome release && release.runAtMs() == null;
+        return outcome instanceof ReleaseOutcome release
+                && (release.runAtMs() == null || release.runAtMs() == 0L);
     }
 
     private void settle(ClaimedItem current, Outcome outcome) {
@@ -1027,11 +1046,16 @@ public final class WorkflowWorker {
         APPLIED,
         // The handler released it for now, so it is ready again.
         PUT_BACK,
+        // Returned to a state this worker does not handle; not counted as applied.
+        BOUNCED,
         // The Flow is no longer this worker's; it is not counted.
         HANDED_BACK
     }
 
     /** What to run for a claimed Flow: one of the two handlers is there. */
     private record StateHandler(
-            String state, WorkflowHandler handler, AsyncWorkflowHandler asyncHandler) {}
+            String state,
+            WorkflowHandler handler,
+            AsyncWorkflowHandler asyncHandler,
+            boolean bounced) {}
 }

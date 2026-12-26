@@ -11,7 +11,11 @@ final class NativeResponseCodec {
                     "native response body must contain a status and one typed value");
         }
         int status = (Byte.toUnsignedInt(body[0]) << 8) | Byte.toUnsignedInt(body[1]);
-        return new Response(status, NativeValueCodec.decode(body, 2));
+        Object value =
+                status == NativeProtocol.STATUS_OK
+                        ? NativeValueCodec.decode(body, 2)
+                        : NativeValueCodec.decodeAllowingDuplicateMapKeys(body, 2);
+        return new Response(status, value);
     }
 
     /** The value of a successful response; a refusal is thrown as the type of what it refused. */

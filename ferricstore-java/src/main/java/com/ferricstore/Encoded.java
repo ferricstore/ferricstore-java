@@ -58,23 +58,31 @@ record Encoded(byte[] bytes) {
                     move.toState(), value(codec, move.payload()), move.runAtMs(), move.priority());
         }
         if (outcome instanceof WaitForChildrenOutcome wait) {
-            return wait.withChildren(
-                    wait.children().stream().map(child -> encoded(codec, child)).toList());
+            return wait.withEncoded(
+                    wait.children().stream().map(child -> encoded(codec, child)).toList(),
+                    encodedValues(codec, wait.values()));
         }
         return outcome;
     }
 
     private static ChildSpec encoded(Codec codec, ChildSpec child) {
-        Map<String, Object> values = new java.util.LinkedHashMap<>();
-        child.values().forEach((name, value) -> values.put(name, value(codec, value)));
         return new ChildSpec(
                 child.id(),
                 child.type(),
                 value(codec, child.payload()),
                 child.partitionKey(),
-                values,
+                encodedValues(codec, child.values()),
                 child.valueRefs(),
                 child.maxActiveMs());
+    }
+
+    private static Map<String, Object> encodedValues(Codec codec, Map<String, ?> values) {
+        if (values.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, Object> encoded = new java.util.LinkedHashMap<>();
+        values.forEach((name, value) -> encoded.put(name, value(codec, value)));
+        return encoded;
     }
 
     private static Object value(Codec codec, Object value) {

@@ -12,6 +12,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 final class DurableSteps {
@@ -21,6 +22,7 @@ final class DurableSteps {
      */
     static final long WHOLE_VALUE_BYTES = 1L << 30;
 
+    private static final LongConsumer NO_LEASE_LISTENER = DurableSteps::ignoreLeaseChange;
     private static final String VALUE_PREFIX = "__ferricstore_step__:sha256:";
     private final CommandExecutor executor;
     private final Codec codec;
@@ -83,7 +85,19 @@ final class DurableSteps {
             Callable<?> run,
             String toState,
             DurableStepOptions options) {
-        return step(job, name, run, toState, options, codec::decode);
+        return stepWithLeaseListener(
+                job, name, run, toState, options, codec::decode, NO_LEASE_LISTENER);
+    }
+
+    DurableStepResult<Object> stepWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Callable<?> run,
+            String toState,
+            DurableStepOptions options,
+            LongConsumer onLeaseChange) {
+        return stepWithLeaseListener(
+                job, name, run, toState, options, codec::decode, onLeaseChange);
     }
 
     <T> DurableStepResult<T> step(
@@ -93,9 +107,28 @@ final class DurableSteps {
             String toState,
             DurableStepOptions options,
             Class<T> resultType) {
+        return stepWithLeaseListener(
+                job, name, run, toState, options, resultType, NO_LEASE_LISTENER);
+    }
+
+    <T> DurableStepResult<T> stepWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Callable<? extends T> run,
+            String toState,
+            DurableStepOptions options,
+            Class<T> resultType,
+            LongConsumer onLeaseChange) {
         Objects.requireNonNull(resultType, "resultType");
         return step(
-                job, name, run, toState, options, decoder(resultType), resultType == Void.class);
+                job,
+                name,
+                run,
+                toState,
+                options,
+                decoder(resultType),
+                resultType == Void.class,
+                onLeaseChange);
     }
 
     <T> DurableStepResult<T> step(
@@ -105,7 +138,18 @@ final class DurableSteps {
             String toState,
             DurableStepOptions options,
             DurableResultDecoder<T> resultDecoder) {
-        return step(job, name, run, toState, options, resultDecoder, false);
+        return step(job, name, run, toState, options, resultDecoder, false, NO_LEASE_LISTENER);
+    }
+
+    <T> DurableStepResult<T> stepWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Callable<? extends T> run,
+            String toState,
+            DurableStepOptions options,
+            DurableResultDecoder<T> resultDecoder,
+            LongConsumer onLeaseChange) {
+        return step(job, name, run, toState, options, resultDecoder, false, onLeaseChange);
     }
 
     private <T> DurableStepResult<T> step(
@@ -115,11 +159,12 @@ final class DurableSteps {
             String toState,
             DurableStepOptions options,
             DurableResultDecoder<T> resultDecoder,
-            boolean allowNullResult) {
+            boolean allowNullResult,
+            LongConsumer onLeaseChange) {
         validateStep(job, name, run, toState);
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(resultDecoder, "resultDecoder");
-        FlowRecord current = preflight(job, options);
+        FlowRecord current = preflight(job, options, onLeaseChange);
         String valueName = valueName(name);
         String reference = committedReference(current, valueName);
         if (reference != null) {
@@ -178,7 +223,27 @@ final class DurableSteps {
             String toState,
             DurableStepOptions options,
             Executor closureExecutor) {
-        return stepAsync(job, name, run, toState, options, closureExecutor, codec::decode);
+        return stepAsyncWithLeaseListener(
+                job,
+                name,
+                run,
+                toState,
+                options,
+                closureExecutor,
+                codec::decode,
+                NO_LEASE_LISTENER);
+    }
+
+    CompletableFuture<DurableStepResult<Object>> stepAsyncWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Supplier<? extends CompletionStage<?>> run,
+            String toState,
+            DurableStepOptions options,
+            Executor closureExecutor,
+            LongConsumer onLeaseChange) {
+        return stepAsyncWithLeaseListener(
+                job, name, run, toState, options, closureExecutor, codec::decode, onLeaseChange);
     }
 
     <T> CompletableFuture<DurableStepResult<T>> stepAsync(
@@ -189,6 +254,19 @@ final class DurableSteps {
             DurableStepOptions options,
             Executor closureExecutor,
             Class<T> resultType) {
+        return stepAsyncWithLeaseListener(
+                job, name, run, toState, options, closureExecutor, resultType, NO_LEASE_LISTENER);
+    }
+
+    <T> CompletableFuture<DurableStepResult<T>> stepAsyncWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Supplier<? extends CompletionStage<? extends T>> run,
+            String toState,
+            DurableStepOptions options,
+            Executor closureExecutor,
+            Class<T> resultType,
+            LongConsumer onLeaseChange) {
         Objects.requireNonNull(resultType, "resultType");
         return stepAsync(
                 job,
@@ -198,7 +276,8 @@ final class DurableSteps {
                 options,
                 closureExecutor,
                 decoder(resultType),
-                resultType == Void.class);
+                resultType == Void.class,
+                onLeaseChange);
     }
 
     <T> CompletableFuture<DurableStepResult<T>> stepAsync(
@@ -209,7 +288,37 @@ final class DurableSteps {
             DurableStepOptions options,
             Executor closureExecutor,
             DurableResultDecoder<T> resultDecoder) {
-        return stepAsync(job, name, run, toState, options, closureExecutor, resultDecoder, false);
+        return stepAsync(
+                job,
+                name,
+                run,
+                toState,
+                options,
+                closureExecutor,
+                resultDecoder,
+                false,
+                NO_LEASE_LISTENER);
+    }
+
+    <T> CompletableFuture<DurableStepResult<T>> stepAsyncWithLeaseListener(
+            ClaimedItem job,
+            String name,
+            Supplier<? extends CompletionStage<? extends T>> run,
+            String toState,
+            DurableStepOptions options,
+            Executor closureExecutor,
+            DurableResultDecoder<T> resultDecoder,
+            LongConsumer onLeaseChange) {
+        return stepAsync(
+                job,
+                name,
+                run,
+                toState,
+                options,
+                closureExecutor,
+                resultDecoder,
+                false,
+                onLeaseChange);
     }
 
     private <T> CompletableFuture<DurableStepResult<T>> stepAsync(
@@ -220,14 +329,15 @@ final class DurableSteps {
             DurableStepOptions options,
             Executor closureExecutor,
             DurableResultDecoder<T> resultDecoder,
-            boolean allowNullResult) {
+            boolean allowNullResult,
+            LongConsumer onLeaseChange) {
         validateStep(job, name, run, toState);
         Objects.requireNonNull(options, "options");
         Objects.requireNonNull(closureExecutor, "closureExecutor");
         Objects.requireNonNull(resultDecoder, "resultDecoder");
         String valueName = valueName(name);
         return AsyncFutures.compose(
-                preflightAsync(job, options),
+                preflightAsync(job, options, onLeaseChange),
                 current -> {
                     String reference = committedReference(current, valueName);
                     if (reference != null) {
@@ -278,14 +388,15 @@ final class DurableSteps {
                 record.attributes());
     }
 
-    private FlowRecord preflight(ClaimedItem job, DurableStepOptions options) {
+    private FlowRecord preflight(
+            ClaimedItem job, DurableStepOptions options, LongConsumer onLeaseChange) {
         return AsyncFutures.await(
-                preflightAsync(job, options),
+                preflightAsync(job, options, onLeaseChange),
                 "durable step preflight was interrupted while waiting");
     }
 
     private CompletableFuture<FlowRecord> preflightAsync(
-            ClaimedItem job, DurableStepOptions options) {
+            ClaimedItem job, DurableStepOptions options, LongConsumer onLeaseChange) {
         List<Object> command =
                 command(
                         "FLOW.EXTEND_LEASE",
@@ -310,6 +421,7 @@ final class DurableSteps {
                     try {
                         FlowRecord current = Resp.optionalRecord(response, codec);
                         validatePreflight(job, current);
+                        onLeaseChange.accept(options.leaseMs());
                         result.complete(current);
                     } catch (RuntimeException error) {
                         result.completeExceptionally(error);
@@ -646,6 +758,8 @@ final class DurableSteps {
             return AsyncFutures.failed(failure);
         }
     }
+
+    private static void ignoreLeaseChange(long ignored) {}
 
     private record CommitValue(String name, byte[] encoded) {}
 

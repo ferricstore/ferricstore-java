@@ -2,13 +2,15 @@ package com.ferricstore;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Map;
 
 /** The bytes of a value for the codecs that do not turn everything into JSON. */
 final class PlainText {
-    private static final ObjectMapper JSON = JsonCodec.stableMapper();
+    private static final ObjectMapper JSON = mapper();
 
     private PlainText() {}
 
@@ -35,11 +37,21 @@ final class PlainText {
                 || value.getClass().isArray();
     }
 
+    private static ObjectMapper mapper() {
+        return JsonCodec.stableMapper()
+                .findAndRegisterModules()
+                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+    }
+
     private static byte[] json(Object value) {
         try {
             return JsonCodec.write(JSON, value);
-        } catch (JsonProcessingException error) {
-            throw new FerricStoreException("failed to write the value as JSON text", error);
+        } catch (JsonProcessingException ignored) {
+            String text =
+                    value instanceof Object[] array
+                            ? Arrays.deepToString(array)
+                            : String.valueOf(value);
+            return text.getBytes(StandardCharsets.UTF_8);
         }
     }
 }

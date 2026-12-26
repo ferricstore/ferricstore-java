@@ -2,20 +2,27 @@ package com.ferricstore;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -163,6 +170,242 @@ final class NativeReconnectTest {
         }
     }
 
+    @Test
+    void interruptingPushReconnectDoesNotCancelReplacementForOtherCallers() throws Exception {
+        try (Server server = new Server()) {
+            server.advertiseCompact = true;
+            server.pauseSecondHello = new CountDownLatch(1);
+            server.secondHelloReceived = new CountDownLatch(1);
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                lose(executor);
+
+                PushSubscriptionOptions options =
+                        PushSubscriptionOptions.builder(
+                                        ClaimDueOptions.builder("wf", "w1").state("queued").build())
+                                .build();
+                AtomicReference<RuntimeException> pushError = new AtomicReference<>();
+                CountDownLatch pushStarted = new CountDownLatch(1);
+                Thread pushCaller =
+                        new Thread(
+                                () -> {
+                                    pushStarted.countDown();
+                                    try {
+                                        executor.openPushSubscription(options).close();
+                                    } catch (RuntimeException failure) {
+                                        pushError.set(failure);
+                                    }
+                                },
+                                "push-reconnect-caller");
+                pushCaller.start();
+                assertTrue(pushStarted.await(5, TimeUnit.SECONDS));
+                assertTrue(server.secondHelloReceived.await(5, TimeUnit.SECONDS));
+
+                CompletableFuture<Object> otherCaller = executor.executeAsync(List.of("GET", "a"));
+                pushCaller.interrupt();
+                pushCaller.join(5_000);
+
+                NativeProtocolException interrupted =
+                        assertInstanceOf(NativeProtocolException.class, pushError.get());
+                assertEquals(RequestDelivery.NOT_SENT, interrupted.delivery());
+                assertInstanceOf(InterruptedException.class, interrupted.getCause());
+
+                server.pauseSecondHello.countDown();
+                assertEquals("2 GET", Resp.string(otherCaller.get(5, TimeUnit.SECONDS)));
+                assertEquals(2, server.connections.get());
+            }
+        }
+    }
+
+    @Test
+    void openPushSubscriptionWrapsReconnectFailureAsNotSentProtocolException() throws Exception {
+        Server server = new Server();
+        server.advertiseCompact = true;
+        try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+            server.close();
+            lose(executor);
+
+            PushSubscriptionOptions options =
+                    PushSubscriptionOptions.builder(
+                                    ClaimDueOptions.builder("wf", "w1").state("queued").build())
+                            .build();
+            NativeProtocolException failure =
+                    assertThrows(
+                            NativeProtocolException.class,
+                            () -> executor.openPushSubscription(options));
+            assertEquals(RequestDelivery.NOT_SENT, failure.delivery());
+        }
+    }
+
+    @Test
+    void closingRootCancelsPendingPipelineRetryOnRetiredReplacement() throws Exception {
+        try (Server server = new Server()) {
+            server.busyThenDropConnection = 2;
+            NativeExecutor executor = NativeExecutor.connect(server.uri());
+            lose(executor);
+
+            CompletableFuture<List<Object>> pipeline =
+                    executor.pipelineAsync(List.of(List.of("GET", "a"), List.of("GET", "b")));
+            assertTrue(server.busyDropCompleted.await(5, TimeUnit.SECONDS));
+            assertEquals(0, server.awaitOpen(0));
+
+            executor.close();
+
+            ExecutionException error =
+                    assertThrows(ExecutionException.class, () -> pipeline.get(2, TimeUnit.SECONDS));
+            assertInstanceOf(NativeProtocolException.class, error.getCause());
+        }
+    }
+
+    @Test
+    void repeatedPreWriteGoAwayIsBoundedEvenWithoutDeadlineAndNeverLeaksSignal() throws Exception {
+        try (Server server = new Server()) {
+            server.advertiseCompact = true;
+            server.alwaysGoAwayBeforeHello = true;
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                NativeProtocolException failure =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () -> executor.execute(List.of("BLPOP", "queue", "0")));
+                assertEquals(RequestDelivery.NOT_SENT, failure.delivery());
+                assertNoInternalGoAwaySignal(failure);
+                assertTrue(
+                        server.connections.get() <= 6,
+                        "expected bounded reconnects, saw " + server.connections.get());
+
+                NativeProtocolException queryFailure =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () -> executor.flowQuery("FROM runs RETURN RECORD", Map.of()));
+                assertEquals(RequestDelivery.NOT_SENT, queryFailure.delivery());
+                assertNoInternalGoAwaySignal(queryFailure);
+
+                ExecutionException ccError =
+                        assertThrows(
+                                ExecutionException.class,
+                                () ->
+                                        executor.completeAndClaimAsync(
+                                                        null,
+                                                        1_000L,
+                                                        ClaimDueOptions.builder("wf", "w1")
+                                                                .state("queued")
+                                                                .build(),
+                                                        30_000L,
+                                                        1)
+                                                .get(5, TimeUnit.SECONDS));
+                assertNoInternalGoAwaySignal(
+                        assertInstanceOf(NativeProtocolException.class, ccError.getCause()));
+
+                PushSubscriptionOptions pushOptions =
+                        PushSubscriptionOptions.builder(
+                                        ClaimDueOptions.builder("wf", "w1").state("queued").build())
+                                .build();
+                NativeProtocolException pushFailure =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () -> executor.openPushSubscription(pushOptions));
+                assertEquals(RequestDelivery.NOT_SENT, pushFailure.delivery());
+                assertNoInternalGoAwaySignal(pushFailure);
+            }
+        }
+    }
+
+    @Test
+    void flowQueryCompleteAndClaimAndPushRetryPreWriteDisconnect() throws Exception {
+        try (Server server = new Server()) {
+            server.advertiseCompact = true;
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                CompletableFuture<CompletableFuture<Object>> queryHolder =
+                        new CompletableFuture<>();
+                executor.runWithWriteLockForTesting(
+                        () -> {
+                            CompletableFuture<Object> query =
+                                    executor.flowQueryAsync("FROM runs RETURN RECORD", Map.of());
+                            server.dropConnections();
+                            query.orTimeout(5, TimeUnit.SECONDS).exceptionally(late -> late).join();
+                            queryHolder.complete(query);
+                        });
+                assertEquals("2 QUERY", Resp.string(queryHolder.join().get(5, TimeUnit.SECONDS)));
+            }
+        }
+
+        try (Server server = new Server()) {
+            server.advertiseCompact = true;
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                CompletableFuture<CompletableFuture<NativeCompactFlowCodec.DecodedCompleteAndClaim>>
+                        ccHolder = new CompletableFuture<>();
+                executor.runWithWriteLockForTesting(
+                        () -> {
+                            CompletableFuture<NativeCompactFlowCodec.DecodedCompleteAndClaim> cc =
+                                    executor.completeAndClaimAsync(
+                                            null,
+                                            1_000L,
+                                            ClaimDueOptions.builder("wf", "w1")
+                                                    .state("queued")
+                                                    .build(),
+                                            30_000L,
+                                            1);
+                            server.dropConnections();
+                            cc.orTimeout(5, TimeUnit.SECONDS).exceptionally(late -> null).join();
+                            ccHolder.complete(cc);
+                        });
+                assertEquals(0, ccHolder.join().get(5, TimeUnit.SECONDS).claimed().size());
+            }
+        }
+
+        try (Server server = new Server()) {
+            server.advertiseCompact = true;
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                PushSubscriptionOptions pushOptions =
+                        PushSubscriptionOptions.builder(
+                                        ClaimDueOptions.builder("wf", "w1").state("queued").build())
+                                .build();
+                AtomicReference<FlowPushSubscription> subRef = new AtomicReference<>();
+                AtomicReference<RuntimeException> subErr = new AtomicReference<>();
+                executor.runWithWriteLockForTesting(
+                        () -> {
+                            Thread opener =
+                                    new Thread(
+                                            () -> {
+                                                try {
+                                                    subRef.set(
+                                                            executor.openPushSubscription(
+                                                                    pushOptions));
+                                                } catch (RuntimeException failure) {
+                                                    subErr.set(failure);
+                                                }
+                                            },
+                                            "push-prewrite-drop");
+                            opener.start();
+                            try {
+                                Thread.sleep(30);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                            server.dropConnections();
+                            try {
+                                opener.join(5_000);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                        });
+                assertNull(subErr.get());
+                try (FlowPushSubscription sub = subRef.get()) {
+                    assertNotNull(sub);
+                }
+            }
+        }
+    }
+
+    private static void assertNoInternalGoAwaySignal(Throwable failure) {
+        Throwable current = failure;
+        while (current != null) {
+            assertTrue(
+                    !current.getClass().getName().contains("GoAwaySignal"),
+                    "leaked internal GoAwaySignal: " + current.getClass().getName());
+            current = current.getCause();
+        }
+    }
+
     private static void lose(NativeExecutor executor) {
         assertThrows(NativeProtocolException.class, () -> executor.execute(List.of("DROP", "a")));
     }
@@ -190,6 +433,12 @@ final class NativeReconnectTest {
         private final AtomicInteger connections = new AtomicInteger();
         private final CountDownLatch hanging = new CountDownLatch(1);
         private final List<Socket> open = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private boolean advertiseCompact;
+        private CountDownLatch pauseSecondHello;
+        private CountDownLatch secondHelloReceived;
+        private int busyThenDropConnection;
+        private final CountDownLatch busyDropCompleted = new CountDownLatch(1);
+        private boolean alwaysGoAwayBeforeHello;
 
         private Server() throws IOException {
             this(0);
@@ -234,13 +483,60 @@ final class NativeReconnectTest {
                 }
                 Object answer;
                 if (request.identity().opcode() == NativeProtocol.OP_HELLO) {
-                    answer = NativeExecutorTest.hello(false, 4096);
+                    if (number == 2 && secondHelloReceived != null) {
+                        secondHelloReceived.countDown();
+                        try {
+                            if (!pauseSecondHello.await(10, TimeUnit.SECONDS)) {
+                                return;
+                            }
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (alwaysGoAwayBeforeHello) {
+                        writeGoAway(socket);
+                    }
+                    answer =
+                            advertiseCompact
+                                    ? compactHello()
+                                    : NativeExecutorTest.hello(false, 4096);
+                    NativeExecutorTest.writeResponse(
+                            socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
+                    continue;
                 } else if (request.identity().opcode() == NativeProtocol.OP_PIPELINE) {
+                    if (number == busyThenDropConnection) {
+                        NativeExecutorTest.writeResponse(
+                                socket,
+                                request.identity(),
+                                0,
+                                NativeProtocol.STATUS_BUSY,
+                                Map.of(
+                                        "code",
+                                        "busy",
+                                        "retryable",
+                                        true,
+                                        "safe_to_retry",
+                                        true,
+                                        "retry_after_ms",
+                                        10_000L));
+                        busyDropCompleted.countDown();
+                        return;
+                    }
                     answer =
                             List.of(List.of("ok", number + " GET"), List.of("ok", number + " GET"));
+                } else if (request.identity().opcode() == NativeProtocol.OP_FLOW_QUERY) {
+                    answer = number + " QUERY";
+                } else if (request.identity().opcode()
+                        == NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM) {
+                    writeEmptyCompleteAndClaim(socket, request.identity());
+                    continue;
+                } else if (request.identity().opcode() == NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE
+                        || request.identity().opcode() == NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE) {
+                    answer = "OK";
                 } else {
                     Object body = NativeValueCodec.decode(request.body());
-                    String command = Resp.string(((java.util.Map<?, ?>) body).get("command"));
+                    String command = Resp.string(((Map<?, ?>) body).get("command"));
                     if ("DROP".equals(command)) {
                         return;
                     }
@@ -248,11 +544,85 @@ final class NativeReconnectTest {
                         hanging.countDown();
                         continue;
                     }
+                    if (number == busyThenDropConnection) {
+                        NativeExecutorTest.writeResponse(
+                                socket,
+                                request.identity(),
+                                0,
+                                NativeProtocol.STATUS_BUSY,
+                                Map.of(
+                                        "code",
+                                        "busy",
+                                        "retryable",
+                                        true,
+                                        "safe_to_retry",
+                                        true,
+                                        "retry_after_ms",
+                                        10_000L));
+                        busyDropCompleted.countDown();
+                        return;
+                    }
                     answer = number + " " + command;
                 }
                 NativeExecutorTest.writeResponse(
                         socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
             }
+        }
+
+        private static void writeGoAway(Socket socket) throws IOException {
+            NativeExecutorTest.writeResponse(
+                    socket,
+                    new NativeFrame.Identity(0, NativeProtocol.OP_GOAWAY, 0),
+                    0,
+                    NativeProtocol.STATUS_OK,
+                    Map.of("reason", "maintenance", "grace_ms", 100L, "reconnect", true));
+        }
+
+        private static void writeEmptyCompleteAndClaim(Socket socket, NativeFrame.Identity identity)
+                throws IOException {
+            ByteArrayOutputStream reply = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(reply)) {
+                out.writeShort(NativeProtocol.STATUS_OK);
+                out.writeByte(NativeCompactFlowCodec.COMPACT_COMPLETE_AND_CLAIM);
+                out.writeByte(0x00); // COMPLETE_ALL_OK
+                out.writeInt(0);
+                out.writeByte(0x00); // CLAIM_OK
+                out.writeInt(0);
+            }
+            writeRawResponse(
+                    socket, identity, NativeProtocol.FLAG_CUSTOM_PAYLOAD, reply.toByteArray());
+        }
+
+        private static Map<String, Object> compactHello() {
+            Map<String, Object> codecs = new LinkedHashMap<>();
+            codecs.put(
+                    "flow_complete_and_claim_v1",
+                    List.of((long) NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM));
+            codecs.put("flow_push_batch_v1", List.of((long) NativeProtocol.OP_FLOW_PUSH_BATCH));
+            Map<String, Object> caps = new LinkedHashMap<>();
+            caps.put("limits", Map.of("max_response_bytes", 1_048_576L));
+            caps.put("response_codecs", Map.of("compact_response_opcodes", codecs));
+            Map<String, Object> hello = new LinkedHashMap<>();
+            hello.put("protocol", "ferricstore-native");
+            hello.put("version", 1L);
+            hello.put("auth_required", false);
+            hello.put("capabilities", caps);
+            return hello;
+        }
+
+        private static void writeRawResponse(
+                Socket socket, NativeFrame.Identity identity, int flags, byte[] body)
+                throws IOException {
+            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
+            out.write(NativeProtocol.MAGIC);
+            out.writeByte(NativeProtocol.RESPONSE_VERSION);
+            out.writeByte(flags);
+            out.writeInt((int) identity.laneId());
+            out.writeShort(identity.opcode());
+            out.writeLong(identity.requestId());
+            out.writeInt(body.length);
+            out.write(body);
+            out.flush();
         }
 
         private void dropConnections() {
