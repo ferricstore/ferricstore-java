@@ -24,13 +24,16 @@ public final class NativeProtocolException extends FerricStoreException
     /** Whether the command may have reached the server. */
     private final RequestDelivery delivery;
 
+    /** Whether the request was refused locally because it exceeds the frame size limit. */
+    private final boolean frameTooLarge;
+
     /**
      * Makes the exception for a failure after which the command may have been carried out.
      *
      * @param message what went wrong
      */
     public NativeProtocolException(String message) {
-        this(message, null, RequestDelivery.UNKNOWN);
+        this(message, null, RequestDelivery.UNKNOWN, false);
     }
 
     /**
@@ -40,24 +43,39 @@ public final class NativeProtocolException extends FerricStoreException
      * @param cause the failure behind it
      */
     public NativeProtocolException(String message, Throwable cause) {
-        this(message, cause, RequestDelivery.UNKNOWN);
+        this(message, cause, RequestDelivery.UNKNOWN, false);
     }
 
-    private NativeProtocolException(String message, Throwable cause, RequestDelivery delivery) {
+    private NativeProtocolException(
+            String message, Throwable cause, RequestDelivery delivery, boolean frameTooLarge) {
         super(message, cause);
         this.delivery = delivery;
+        this.frameTooLarge = frameTooLarge;
     }
 
     static NativeProtocolException notSent(String message) {
-        return new NativeProtocolException(message, null, RequestDelivery.NOT_SENT);
+        return new NativeProtocolException(message, null, RequestDelivery.NOT_SENT, false);
     }
 
     static NativeProtocolException notSent(String message, Throwable cause) {
-        return new NativeProtocolException(message, cause, RequestDelivery.NOT_SENT);
+        return new NativeProtocolException(message, cause, RequestDelivery.NOT_SENT, false);
+    }
+
+    static NativeProtocolException frameTooLarge(String message) {
+        return new NativeProtocolException(message, null, RequestDelivery.NOT_SENT, true);
+    }
+
+    static NativeProtocolException frameTooLarge(String message, Throwable cause) {
+        return new NativeProtocolException(message, cause, RequestDelivery.NOT_SENT, true);
     }
 
     NativeProtocolException asNotSent() {
-        return new NativeProtocolException(getMessage(), getCause(), RequestDelivery.NOT_SENT);
+        return new NativeProtocolException(
+                getMessage(), getCause(), RequestDelivery.NOT_SENT, frameTooLarge);
+    }
+
+    boolean isFrameTooLarge() {
+        return frameTooLarge;
     }
 
     @Override

@@ -147,6 +147,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     private final AtomicInteger maxRequestFrameBytes =
             new AtomicInteger(NativeProtocol.DEFAULT_MAX_REQUEST_FRAME_BYTES);
+    private final AtomicInteger declaredMaxRequestFrameBytes = new AtomicInteger();
     private final AtomicInteger maxFrameBytes =
             new AtomicInteger(NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES);
     private final AtomicReference<NegotiatedCapabilities> negotiatedCapabilities =
@@ -754,7 +755,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private int pipelineBatchEnd(List<List<Object>> commands, int start) {
         int last = Math.min(start + MAX_PIPELINE_COMMANDS, commands.size());
         int frameLimit = effectiveMaxRequestFrameBytes();
-        long bytes = PIPELINE_COMMAND_OVERHEAD_BYTES;
+        long bytes = NativeProtocol.HEADER_BYTES + PIPELINE_COMMAND_OVERHEAD_BYTES;
         for (int index = start; index < last; index++) {
             bytes += PIPELINE_COMMAND_OVERHEAD_BYTES + encodedBytesAtMost(commands.get(index));
             if (bytes > frameLimit && index > start) {
@@ -777,6 +778,24 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             }
         }
         return maxRequestFrameBytes.get();
+    }
+
+    private int effectiveDeclaredMaxRequestFrameBytes() {
+        CompletableFuture<NativeExecutor> nextFuture = replacement.get();
+        if (nextFuture != null && nextFuture.isDone() && !nextFuture.isCompletedExceptionally()) {
+            NativeExecutor next = nextFuture.join();
+            if (next != null) {
+                return next.effectiveDeclaredMaxRequestFrameBytes();
+            }
+        }
+        return declaredMaxRequestFrameBytes.get();
+    }
+
+    private int effectiveMaxRequestBodyBytes() {
+        int declared = effectiveDeclaredMaxRequestFrameBytes();
+        return declared > 0
+                ? Math.max(0, declared - NativeProtocol.HEADER_BYTES)
+                : MAX_REQUEST_BYTES;
     }
 
     static long encodedBytesAtMost(Object value) {
@@ -874,7 +893,16 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     private byte[] encodeRequestBody(Object payload) {
-        return NativeValueCodec.encode(payload, MAX_REQUEST_BYTES);
+        int limit = effectiveMaxRequestBodyBytes();
+        try {
+            return NativeValueCodec.encode(payload, limit);
+        } catch (NativeProtocolException error) {
+            int declared = effectiveDeclaredMaxRequestFrameBytes();
+            if (error.isFrameTooLarge() && declared > 0) {
+                throw frameTooLarge(declared, error);
+            }
+            throw error;
+        }
     }
 
     private CompletableFuture<List<Object>> executePipelineBatch(PreparedPipelineBatch batch) {
@@ -1624,8 +1652,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             payload.put("params", typedParams);
             Object route = typedParams.getOrDefault("partition", query);
             long laneId = laneForRoute(route);
-            byte[] body = NativeValueCodec.encode(payload, MAX_REQUEST_BYTES);
-            validateUnauthenticatedSize(body.length);
+            byte[] body = encodeRequestBody(payload);
+            validateRequestBody(body);
             return AsyncFutures.map(
                     requestWithReconnectAsync(
                             NativeProtocol.OP_FLOW_QUERY,
@@ -2052,6 +2080,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                                 throw NativeProtocolException.notSent("native executor is closed");
                             }
                             maxRequestFrameBytes.set(next.maxRequestFrameBytes.get());
+                            declaredMaxRequestFrameBytes.set(
+                                    next.declaredMaxRequestFrameBytes.get());
                             negotiatedCapabilities.set(next.negotiatedCapabilities.get());
                             if (!created.complete(next)) {
                                 next.close();
@@ -2295,10 +2325,28 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     private void validateRequestBody(byte[] body) {
         Objects.requireNonNull(body, "native request body");
         if (body.length > MAX_REQUEST_BYTES) {
-            throw NativeProtocolException.notSent(
+            throw NativeProtocolException.frameTooLarge(
                     "native request exceeds the maximum request size");
         }
+        int declared = effectiveDeclaredMaxRequestFrameBytes();
+        if (declared > 0 && (long) NativeProtocol.HEADER_BYTES + body.length > declared) {
+            throw frameTooLarge(declared);
+        }
         validateUnauthenticatedSize(body.length);
+    }
+
+    private static NativeProtocolException frameTooLarge(int maxFrameBytes) {
+        return NativeProtocolException.frameTooLarge(frameTooLargeMessage(maxFrameBytes));
+    }
+
+    private static NativeProtocolException frameTooLarge(int maxFrameBytes, Throwable cause) {
+        return NativeProtocolException.frameTooLarge(frameTooLargeMessage(maxFrameBytes), cause);
+    }
+
+    private static String frameTooLargeMessage(int maxFrameBytes) {
+        return "native request frame exceeds the server max_frame_bytes limit ("
+                + maxFrameBytes
+                + " bytes)";
     }
 
     @Override
@@ -2350,6 +2398,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES, capabilities.maxResponseBytes());
         assembler.reconfigure(effectiveLimit);
         maxFrameBytes.set(effectiveLimit);
+        int declared = NativeHelloContract.declaredMaxFrameBytes(helloValue);
+        declaredMaxRequestFrameBytes.set(declared == 0 ? 0 : Math.min(MAX_REQUEST_BYTES, declared));
         maxRequestFrameBytes.set(
                 Math.min(MAX_REQUEST_BYTES, NativeHelloContract.maxFrameBytes(helloValue)));
         negotiatedCapabilities.set(capabilities);

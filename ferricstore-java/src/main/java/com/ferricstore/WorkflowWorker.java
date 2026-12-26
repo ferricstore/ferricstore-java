@@ -694,9 +694,9 @@ public final class WorkflowWorker {
                         if (putsBack(outcome)) {
                             putBack.set(true);
                         }
+                        ClaimedItem current = context.claimForFinalization();
                         CompletableFuture<Object> mutation =
-                                applyOutcomeAsync(context.claimForFinalization(), outcome);
-                        active.set(mutation);
+                                settleOutcomeAsync(current, outcome, result, active);
                         if (result.isCancelled()) {
                             mutation.cancel(false);
                             return;
@@ -781,6 +781,44 @@ public final class WorkflowWorker {
                     }
                 });
         return result;
+    }
+
+    private CompletableFuture<Object> settleOutcomeAsync(
+            ClaimedItem current,
+            Outcome outcome,
+            CompletableFuture<Boolean> result,
+            AtomicReference<CompletableFuture<?>> active) {
+        CompletableFuture<Object> mutation;
+        try {
+            mutation = applyOutcomeAsync(current, outcome);
+        } catch (NativeProtocolException failure) {
+            if (Encoded.isUnstorable(failure)) {
+                CompletableFuture<Object> fallback =
+                        client.failAsyncForWorker(
+                                failOptions(
+                                        current, Encoded.failUnstorable(client.codec(), failure)));
+                active.set(fallback);
+                return fallback;
+            }
+            throw failure;
+        }
+        active.set(mutation);
+        return mutation.exceptionallyCompose(
+                failure -> {
+                    if (result.isCancelled() || !Encoded.isUnstorable(failure)) {
+                        return AsyncFutures.failed(failure);
+                    }
+                    CompletableFuture<Object> fallback =
+                            client.failAsyncForWorker(
+                                    failOptions(
+                                            current,
+                                            Encoded.failUnstorable(client.codec(), failure)));
+                    active.set(fallback);
+                    if (result.isCancelled()) {
+                        fallback.cancel(false);
+                    }
+                    return fallback;
+                });
     }
 
     private CompletableFuture<Object> applyOutcomeAsync(ClaimedItem current, Outcome outcome) {
@@ -896,7 +934,16 @@ public final class WorkflowWorker {
             return Settled.HANDED_BACK;
         }
         Outcome stored = Encoded.outcome(client.codec(), outcome);
-        settle(context.claimForFinalization(), stored);
+        ClaimedItem current = context.claimForFinalization();
+        try {
+            settle(current, stored);
+        } catch (NativeProtocolException failure) {
+            if (Encoded.isUnstorable(failure)) {
+                client.fail(failOptions(current, Encoded.failUnstorable(client.codec(), failure)));
+                return Settled.APPLIED;
+            }
+            throw failure;
+        }
         if (own.bounced()) {
             return Settled.BOUNCED;
         }

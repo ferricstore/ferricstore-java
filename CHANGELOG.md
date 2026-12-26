@@ -24,8 +24,15 @@
   pre-write disconnects on the replacement connection, and internal `GoAwaySignal` is never exposed
   as `getCause()`.
 - `RawCodec` and `StringCodec` (`PlainText.encode`) now register Jackson modules present on the
-  classpath and fall back cleanly to string formatting when structured values contain types Jackson
-  cannot serialize (such as `java.time.Instant` or `Optional` without extra Jackson modules).
+  classpath and explicitly serialize `java.time` (`TemporalAccessor`, `TemporalAmount`, `ZoneId`)
+  as ISO-8601 JSON strings and `Optional` / primitive optionals as unwrapped JSON values (or
+  `null`) when those modules are absent, while continuing to reject unserializable POJOs with
+  `FerricStoreException` instead of silently falling back to `Object.toString()`.
+- `NativeExecutor` now enforces the server-advertised `limits.max_frame_bytes` (including the
+  24-byte frame header) locally before writing single requests, refusing oversized frames with
+  `NativeProtocolException` (`RequestDelivery.NOT_SENT`) without closing the shared connection;
+  `QueueWorker` and `WorkflowWorker` catch locally refused oversized outcomes and fail only that
+  single Flow cleanly so sibling jobs continue unaffected.
 - Scoped duplicate map-key first-wins tolerance in `NativeValueCodec` to non-OK error frames so
   normal `OK` responses and standalone maps keep strict duplicate-key rejection.
 - Treated `ReleaseOutcome` with `runAtMs == 0` as immediately ready in worker polling loops, stopped

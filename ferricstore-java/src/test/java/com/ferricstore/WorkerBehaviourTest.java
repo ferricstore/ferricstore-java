@@ -231,6 +231,34 @@ final class WorkerBehaviourTest {
     }
 
     @Test
+    void anOversizedOutcomeFrameFailsOnlyThatFlowAndKeepsTheWorkerRunning() throws Exception {
+        Server jobs = new Server(flow("a", "queued"), flow("b", "queued"));
+        jobs.rejectFlowOutcome = "a";
+        QueueWorkerResult result = queue(jobs).runOnce(job -> "payload-" + job.id());
+        assertEquals(new QueueWorkerResult(2, 1, 0, 1), result);
+        assertEquals(1, jobs.count("FLOW.FAIL"));
+        assertTrue(jobs.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+        assertEquals(2, jobs.count("FLOW.COMPLETE")); // a refused locally + b succeeded
+
+        for (boolean async : List.of(false, true)) {
+            Server server = new Server(flow("a", "paid"), flow("b", "paid"));
+            server.rejectFlowOutcome = "a";
+            Workflow order =
+                    workflow(
+                            server,
+                            ctx ->
+                                    "a".equals(ctx.id())
+                                            ? Outcomes.transition("next", "huge")
+                                            : Outcomes.complete("ok"),
+                            "paid");
+            assertEquals(2, runOnce(order.worker("w", null), async));
+            assertEquals(1, server.count("FLOW.FAIL"));
+            assertTrue(server.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+            assertEquals(1, server.count("FLOW.COMPLETE"));
+        }
+    }
+
+    @Test
     void anExceptionIsKeptWithItsMessageAlsoWhenTheCodecTakesOnlyBytes() {
         Codec bytesOnly = new BytesOnly();
         Server server = new Server(flow("a", "queued"));
@@ -766,6 +794,7 @@ final class WorkerBehaviourTest {
         private boolean releasedComeBack;
         private boolean sleepsWhileWaiting;
         private Map<Object, Object> arrivesWhileWaiting;
+        private String rejectFlowOutcome;
         private Function<Integer, FerricStoreException> renewal = asked -> null;
 
         @SafeVarargs
@@ -806,6 +835,14 @@ final class WorkerBehaviourTest {
                 case "FLOW.STEP_CONTINUE" -> {
                     String id = Resp.string(args.get(1));
                     return List.of(id, "p1", "renewed-" + id, 2L);
+                }
+                case "FLOW.COMPLETE", "FLOW.TRANSITION" -> {
+                    if (rejectFlowOutcome != null
+                            && rejectFlowOutcome.equals(Resp.string(args.get(1)))) {
+                        throw NativeProtocolException.frameTooLarge(
+                                "native request frame exceeds the server max_frame_bytes limit");
+                    }
+                    return "OK";
                 }
                 default -> {
                     return "OK";

@@ -230,7 +230,8 @@ final class NativeValueCodec {
     private static void writeLength(DataOutputStream output, int length, BoundedBuffer buffer)
             throws IOException {
         if (length < 0 || buffer.remaining() < Integer.BYTES + (long) length) {
-            throw new NativeProtocolException("encoded native protocol value exceeds maxBytes");
+            throw NativeProtocolException.frameTooLarge(
+                    "encoded native protocol value exceeds maxBytes");
         }
         output.writeInt(length);
     }
@@ -336,7 +337,8 @@ final class NativeValueCodec {
 
         private void ensure(int bytes) {
             if (bytes < 0 || bytes > remaining()) {
-                throw new NativeProtocolException("encoded native protocol value exceeds maxBytes");
+                throw NativeProtocolException.frameTooLarge(
+                        "encoded native protocol value exceeds maxBytes");
             }
         }
     }

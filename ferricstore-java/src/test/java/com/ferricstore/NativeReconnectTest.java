@@ -397,6 +397,107 @@ final class NativeReconnectTest {
         }
     }
 
+    @Test
+    void oversizedSingleRequestIsRefusedLocallyWithoutClosingConnection() throws Exception {
+        try (Server server = new Server()) {
+            server.maxFrameBytes = 64 * 1024;
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri())) {
+                assertEquals("1 GET", answer(executor, "GET", "before"));
+
+                NativeProtocolException oversized =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () ->
+                                        executor.execute(
+                                                List.of("SET", "huge", new byte[128 * 1024])));
+                assertEquals(RequestDelivery.NOT_SENT, oversized.delivery());
+                assertTrue(oversized.isFrameTooLarge());
+                assertEquals(1, server.connections.get());
+
+                // Also verify a body that fits max_frame_bytes alone, but exceeds it with the
+                // 24-byte header.
+                NativeProtocolException headerOverflow =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () ->
+                                        executor.execute(
+                                                List.of("SET", "edge", new byte[64 * 1024 - 16])));
+                assertEquals(RequestDelivery.NOT_SENT, headerOverflow.delivery());
+                assertTrue(headerOverflow.isFrameTooLarge());
+
+                assertEquals("1 GET", answer(executor, "GET", "after"));
+                assertEquals(1, server.connections.get());
+            }
+        }
+    }
+
+    @Test
+    void oversizedHandlerResultFailsOnlyThatFlowOverRealNativeConnection() throws Exception {
+        byte[] huge = new byte[128 * 1024];
+        try (Server server = new Server()) {
+            server.maxFrameBytes = 64 * 1024;
+            server.queueFlows(List.of(flow("job-1", "queued"), flow("job-2", "queued")));
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri());
+                    FerricStoreClient client =
+                            FerricStoreClient.fromExecutor(executor, new RawCodec())) {
+                QueueWorkerResult result =
+                        new Queue(client, "email", "queued")
+                                .worker("w")
+                                .runOnce(job -> "job-1".equals(job.id()) ? huge : "sent");
+
+                assertEquals(new QueueWorkerResult(2, 1, 0, 1), result);
+                assertEquals(List.of("job-1"), server.failedFlows);
+                assertEquals(List.of("job-2"), server.completedFlows);
+                assertEquals(1, server.connections.get());
+            }
+        }
+
+        verifyOversizedWorkflowResult(huge, false);
+        verifyOversizedWorkflowResult(huge, true);
+    }
+
+    private static void verifyOversizedWorkflowResult(byte[] huge, boolean async) throws Exception {
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (Server server = new Server()) {
+            server.maxFrameBytes = 64 * 1024;
+            server.queueFlows(List.of(flow("wf-1", "paid"), flow("wf-2", "paid")));
+            try (NativeExecutor executor = NativeExecutor.connect(server.uri());
+                    FerricStoreClient client =
+                            FerricStoreClient.fromExecutor(executor, new RawCodec())) {
+                Workflow order = new Workflow(client, "order", "paid");
+                order.state(
+                        "paid",
+                        ctx -> Outcomes.complete("wf-1".equals(ctx.id()) ? huge : "shipped"));
+
+                int handled =
+                        async
+                                ? order.worker("w", null)
+                                        .runOnceAsync(pool)
+                                        .get(5, TimeUnit.SECONDS)
+                                : order.worker("w", null).runOnce();
+
+                assertEquals(2, handled);
+                assertEquals(List.of("wf-1"), server.failedFlows);
+                assertEquals(List.of("wf-2"), server.completedFlows);
+                assertEquals(1, server.connections.get());
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static Map<String, Object> flow(String id, String runState) {
+        Map<String, Object> record = new LinkedHashMap<>();
+        record.put("id", id);
+        record.put("state", "running");
+        record.put("run_state", runState);
+        record.put("partition_key", "p1");
+        record.put("lease_token", "lease-" + id);
+        record.put("fencing_token", 1L);
+        return record;
+    }
+
     private static void assertNoInternalGoAwaySignal(Throwable failure) {
         Throwable current = failure;
         while (current != null) {
@@ -440,6 +541,12 @@ final class NativeReconnectTest {
         private int busyThenDropConnection;
         private final CountDownLatch busyDropCompleted = new CountDownLatch(1);
         private boolean alwaysGoAwayBeforeHello;
+        private int maxFrameBytes;
+        private final List<Map<String, Object>> dueFlows =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final List<String> failedFlows = new java.util.concurrent.CopyOnWriteArrayList<>();
+        private final List<String> completedFlows =
+                new java.util.concurrent.CopyOnWriteArrayList<>();
 
         private Server() throws IOException {
             this(0);
@@ -448,6 +555,10 @@ final class NativeReconnectTest {
         private Server(int port) throws IOException {
             listener = new ServerSocket(port, 50, InetAddress.getLoopbackAddress());
             start(this::accept);
+        }
+
+        private void queueFlows(List<Map<String, Object>> flows) {
+            dueFlows.addAll(flows);
         }
 
         private int port() {
@@ -500,11 +611,16 @@ final class NativeReconnectTest {
                     }
                     answer =
                             advertiseCompact
-                                    ? compactHello()
-                                    : NativeExecutorTest.hello(false, 4096);
+                                    ? compactHello(maxFrameBytes)
+                                    : helloAnswer(maxFrameBytes);
                     NativeExecutorTest.writeResponse(
                             socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
                     continue;
+                } else if (maxFrameBytes > 0
+                        && (long) NativeProtocol.HEADER_BYTES + request.body().length
+                                > maxFrameBytes) {
+                    // Simulate a real server killing the connection on an oversized frame.
+                    return;
                 } else if (request.identity().opcode() == NativeProtocol.OP_PIPELINE) {
                     if (number == busyThenDropConnection) {
                         NativeExecutorTest.writeResponse(
@@ -526,6 +642,19 @@ final class NativeReconnectTest {
                     }
                     answer =
                             List.of(List.of("ok", number + " GET"), List.of("ok", number + " GET"));
+                } else if (request.identity().opcode() == NativeProtocol.OP_FLOW_CLAIM_DUE) {
+                    Map<?, ?> body = (Map<?, ?>) NativeValueCodec.decode(request.body());
+                    answer = takeDueFlows(((Number) body.get("limit")).intValue());
+                } else if (request.identity().opcode()
+                        == FlowCommand.COMPLETE.nativeOpcode().orElseThrow()) {
+                    Map<?, ?> body = (Map<?, ?>) NativeValueCodec.decode(request.body());
+                    completedFlows.add(Resp.string(body.get("id")));
+                    answer = "OK";
+                } else if (request.identity().opcode()
+                        == FlowCommand.FAIL.nativeOpcode().orElseThrow()) {
+                    Map<?, ?> body = (Map<?, ?>) NativeValueCodec.decode(request.body());
+                    failedFlows.add(Resp.string(body.get("id")));
+                    answer = "OK";
                 } else if (request.identity().opcode() == NativeProtocol.OP_FLOW_QUERY) {
                     answer = number + " QUERY";
                 } else if (request.identity().opcode()
@@ -536,38 +665,85 @@ final class NativeReconnectTest {
                         || request.identity().opcode() == NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE) {
                     answer = "OK";
                 } else {
-                    Object body = NativeValueCodec.decode(request.body());
-                    String command = Resp.string(((Map<?, ?>) body).get("command"));
-                    if ("DROP".equals(command)) {
+                    if (!serveCommandExec(socket, request, number)) {
                         return;
                     }
-                    if ("HANG".equals(command)) {
-                        hanging.countDown();
-                        continue;
-                    }
-                    if (number == busyThenDropConnection) {
-                        NativeExecutorTest.writeResponse(
-                                socket,
-                                request.identity(),
-                                0,
-                                NativeProtocol.STATUS_BUSY,
-                                Map.of(
-                                        "code",
-                                        "busy",
-                                        "retryable",
-                                        true,
-                                        "safe_to_retry",
-                                        true,
-                                        "retry_after_ms",
-                                        10_000L));
-                        busyDropCompleted.countDown();
-                        return;
-                    }
-                    answer = number + " " + command;
+                    continue;
                 }
                 NativeExecutorTest.writeResponse(
                         socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
             }
+        }
+
+        private boolean serveCommandExec(Socket socket, NativeFrame request, int number)
+                throws IOException {
+            Map<?, ?> body = (Map<?, ?>) NativeValueCodec.decode(request.body());
+            String command = Resp.string(body.get("command"));
+            if ("DROP".equals(command)) {
+                return false;
+            }
+            if ("HANG".equals(command)) {
+                hanging.countDown();
+                return true;
+            }
+            if ("FLOW.CLAIM_DUE".equals(command)) {
+                List<?> args = (List<?>) body.get("args");
+                int limit = intOption(args, "LIMIT");
+                NativeExecutorTest.writeResponse(
+                        socket,
+                        request.identity(),
+                        0,
+                        NativeProtocol.STATUS_OK,
+                        takeDueFlows(limit));
+                return true;
+            }
+            if ("FLOW.EXTEND_LEASE".equals(command)) {
+                NativeExecutorTest.writeResponse(
+                        socket, request.identity(), 0, NativeProtocol.STATUS_OK, "OK");
+                return true;
+            }
+            if (number == busyThenDropConnection) {
+                NativeExecutorTest.writeResponse(
+                        socket,
+                        request.identity(),
+                        0,
+                        NativeProtocol.STATUS_BUSY,
+                        Map.of(
+                                "code",
+                                "busy",
+                                "retryable",
+                                true,
+                                "safe_to_retry",
+                                true,
+                                "retry_after_ms",
+                                10_000L));
+                busyDropCompleted.countDown();
+                return false;
+            }
+            NativeExecutorTest.writeResponse(
+                    socket,
+                    request.identity(),
+                    0,
+                    NativeProtocol.STATUS_OK,
+                    number + " " + command);
+            return true;
+        }
+
+        private static int intOption(List<?> args, String name) {
+            for (int i = 0; i + 1 < args.size(); i++) {
+                if (name.equals(Resp.string(args.get(i)))) {
+                    return ((Number) args.get(i + 1)).intValue();
+                }
+            }
+            return 1;
+        }
+
+        private List<Map<String, Object>> takeDueFlows(int limit) {
+            List<Map<String, Object>> batch = new java.util.ArrayList<>();
+            while (batch.size() < limit && !dueFlows.isEmpty()) {
+                batch.add(dueFlows.remove(0));
+            }
+            return batch;
         }
 
         private static void writeGoAway(Socket socket) throws IOException {
@@ -594,14 +770,37 @@ final class NativeReconnectTest {
                     socket, identity, NativeProtocol.FLAG_CUSTOM_PAYLOAD, reply.toByteArray());
         }
 
-        private static Map<String, Object> compactHello() {
+        private static Map<String, Object> helloAnswer(int maxFrameBytes) {
+            if (maxFrameBytes <= 0) {
+                return NativeExecutorTest.hello(false, 4096);
+            }
+            Map<String, Object> limits = new LinkedHashMap<>();
+            limits.put("max_response_bytes", 1_048_576L);
+            limits.put("max_frame_bytes", (long) maxFrameBytes);
+            Map<String, Object> caps = new LinkedHashMap<>();
+            caps.put("limits", limits);
+            caps.put("response_codecs", Map.of("compact_response_opcodes", Map.of()));
+            Map<String, Object> hello = new LinkedHashMap<>();
+            hello.put("protocol", "ferricstore-native");
+            hello.put("version", 1L);
+            hello.put("auth_required", false);
+            hello.put("capabilities", caps);
+            return hello;
+        }
+
+        private static Map<String, Object> compactHello(int maxFrameBytes) {
             Map<String, Object> codecs = new LinkedHashMap<>();
             codecs.put(
                     "flow_complete_and_claim_v1",
                     List.of((long) NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM));
             codecs.put("flow_push_batch_v1", List.of((long) NativeProtocol.OP_FLOW_PUSH_BATCH));
+            Map<String, Object> limits = new LinkedHashMap<>();
+            limits.put("max_response_bytes", 1_048_576L);
+            if (maxFrameBytes > 0) {
+                limits.put("max_frame_bytes", (long) maxFrameBytes);
+            }
             Map<String, Object> caps = new LinkedHashMap<>();
-            caps.put("limits", Map.of("max_response_bytes", 1_048_576L));
+            caps.put("limits", limits);
             caps.put("response_codecs", Map.of("compact_response_opcodes", codecs));
             Map<String, Object> hello = new LinkedHashMap<>();
             hello.put("protocol", "ferricstore-native");

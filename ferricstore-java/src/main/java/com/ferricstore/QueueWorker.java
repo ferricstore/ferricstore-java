@@ -422,6 +422,23 @@ public final class QueueWorker {
                 Encoded.outcome(
                         client.codec(),
                         result instanceof Outcome typed ? typed : Outcomes.complete(result));
+        try {
+            return applyOutcome(job, outcome);
+        } catch (NativeProtocolException failure) {
+            if (Encoded.isUnstorable(failure)) {
+                FailOutcome unstorable = Encoded.failUnstorable(client.codec(), failure);
+                client.fail(
+                        FailOptions.builder(job.id(), job.leaseToken(), job.fencingToken())
+                                .partitionKey(job.partitionKey())
+                                .error(unstorable.error())
+                                .build());
+                return JobResult.FAILED;
+            }
+            throw failure;
+        }
+    }
+
+    private JobResult applyOutcome(FlowRecord job, Outcome outcome) {
         if (outcome instanceof CompleteOutcome complete) {
             CompleteOptions.Builder options =
                     CompleteOptions.builder(job.id(), job.leaseToken(), job.fencingToken())

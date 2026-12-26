@@ -38,6 +38,23 @@ record Encoded(byte[] bytes) {
         return problem(codec, String.valueOf(thrown.getMessage()), thrown);
     }
 
+    /**
+     * Whether a transport refused the outcome locally because its frame exceeds the server limit.
+     */
+    static boolean isUnstorable(Throwable failure) {
+        Throwable unwrapped = AsyncFutures.unwrap(failure);
+        return unwrapped instanceof NativeProtocolException protocol
+                && protocol.delivery() == RequestDelivery.NOT_SENT
+                && protocol.isFrameTooLarge();
+    }
+
+    /** Turns a locally refused oversized outcome into a compact failure for that Flow only. */
+    static FailOutcome failUnstorable(Codec codec, Throwable refused) {
+        Throwable unwrapped = AsyncFutures.unwrap(refused);
+        String message = "the handler's outcome cannot be stored: " + unwrapped.getMessage();
+        return new FailOutcome(problem(codec, message, unwrapped), null, null);
+    }
+
     private static Outcome encoded(Codec codec, Outcome outcome) {
         if (outcome instanceof CompleteOutcome complete) {
             return new CompleteOutcome(
