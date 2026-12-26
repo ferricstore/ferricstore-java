@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -613,16 +614,20 @@ final class NativeReconnectTest {
         private static void writeRawResponse(
                 Socket socket, NativeFrame.Identity identity, int flags, byte[] body)
                 throws IOException {
-            DataOutputStream out = new DataOutputStream(socket.getOutputStream());
-            out.write(NativeProtocol.MAGIC);
-            out.writeByte(NativeProtocol.RESPONSE_VERSION);
-            out.writeByte(flags);
-            out.writeInt((int) identity.laneId());
-            out.writeShort(identity.opcode());
-            out.writeLong(identity.requestId());
-            out.writeInt(body.length);
-            out.write(body);
-            out.flush();
+            ByteArrayOutputStream frame = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(frame)) {
+                out.write(NativeProtocol.MAGIC);
+                out.writeByte(NativeProtocol.RESPONSE_VERSION);
+                out.writeByte(flags);
+                out.writeInt((int) identity.laneId());
+                out.writeShort(identity.opcode());
+                out.writeLong(identity.requestId());
+                out.writeInt(body.length);
+                out.write(body);
+            }
+            OutputStream raw = socket.getOutputStream();
+            raw.write(frame.toByteArray());
+            raw.flush();
         }
 
         private void dropConnections() {

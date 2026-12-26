@@ -7,6 +7,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 /**
@@ -24,8 +25,8 @@ final class LeaseRenewal implements AutoCloseable {
     private final Supplier<ClaimedItem> claim;
     private final Object lock = new Object();
     private final AtomicBoolean asking = new AtomicBoolean();
+    private final AtomicLong generation = new AtomicLong();
     private long leaseMs;
-    private long generation;
     private boolean closed;
     private boolean refused;
     private String refusedToken;
@@ -73,7 +74,7 @@ final class LeaseRenewal implements AutoCloseable {
                 return;
             }
             leaseMs = newLeaseMs;
-            generation++;
+            generation.incrementAndGet();
             if (ticks != null) {
                 ticks.cancel(false);
             }
@@ -129,7 +130,7 @@ final class LeaseRenewal implements AutoCloseable {
                         return;
                     }
                     activeLeaseMs = leaseMs;
-                    snapshotGen = generation;
+                    snapshotGen = generation.get();
                 }
                 held = claim.get();
                 if (held == null) {
@@ -139,7 +140,7 @@ final class LeaseRenewal implements AutoCloseable {
                     if (closed) {
                         return;
                     }
-                    if (generation == snapshotGen) {
+                    if (generation.get() == snapshotGen) {
                         break;
                     }
                 }
