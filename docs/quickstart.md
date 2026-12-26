@@ -35,7 +35,7 @@ Both listen on port 6388. `FERRICSTORE_PROTECTED_MODE=false` lets clients in wit
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-java</artifactId>
-  <version>0.10.0</version>
+  <version>0.10.1</version>
 </dependency>
 ```
 

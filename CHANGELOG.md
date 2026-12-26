@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.1 - 2026-12-26
+
 - Fixed `WaitForChildrenOutcome` with per-child `values` being double-encoded (or throwing
   `ClassCastException` with strict codecs) in `FLOW.SPAWN_CHILDREN` (`ITEMS_EXT`), and audited Flow
   encoding paths so pre-encoded worker values are never encoded twice.
