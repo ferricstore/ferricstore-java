@@ -54,10 +54,14 @@ public final class OrderWorkflowExample {
                         return Outcomes.complete(Map.of("ok", true));
                     });
 
+            // The Flow is here when a worker stops after the step and before the line above.
+            order.state("done", ctx -> Outcomes.complete(Map.of("ok", true)));
+
             order.start(
                     "order-" + System.currentTimeMillis(),
                     Map.of("amount", 42, "userId", "user-1"));
-            int applied = order.worker("order-worker-1", List.of("created", "charged")).runOnce();
+            int applied =
+                    order.worker("order-worker-1", List.of("created", "charged", "done")).runOnce();
 
             LOG.log(System.Logger.Level.INFO, "applied={0}", applied);
         }

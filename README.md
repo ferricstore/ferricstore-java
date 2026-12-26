@@ -64,6 +64,7 @@ The SDK talks to both, over TCP, TLS or [HTTP](docs/configuration.md#http).
 - **Queues** for work with one step: [Queue workers](docs/queue-workers.md)
 - **Workflows** for work with several: [Workflows and states](docs/workflows.md), [children](docs/children.md), [signals](docs/signals.md), [schedules](docs/schedules.md)
 - **When things fail**: [Retries and errors](docs/retries-and-errors.md), [Troubleshooting](docs/troubleshooting.md)
+- **Find mistakes** in a workflow before it runs: [Check a workflow](docs/check.md)
 - **Look into it**: [Queries](docs/queries.md), [History](docs/history.md)
 - **Costs and permissions**: [Limits, budgets, circuits, approvals and effects](docs/governance.md)
 - **Data beside your Flows**: [Key-value stores](docs/key-value.md)

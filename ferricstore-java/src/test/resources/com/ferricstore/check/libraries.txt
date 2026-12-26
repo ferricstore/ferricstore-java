@@ -1,0 +1,494 @@
+Other libraries, with the names and types of the real ones and nothing in them. The tests check code
+that uses them.
+
+=== elsewhere/Library.java
+package elsewhere;
+
+import com.ferricstore.*;
+
+public final class Library {
+    public static final String KEY = String.valueOf(1);
+
+    public static Outcome choose(WorkflowContext context) { return null; }
+
+    public static String next(Object value) { return null; }
+
+    public static WorkflowHandler limit(WorkflowHandler handler) { return null; }
+
+    public static WorkflowHandler handler(Object value) { return null; }
+
+    public static Workflow workflow() { return null; }
+
+    public static void pay(int total, String idempotencyKey) {}
+
+    public static void sign(java.net.http.HttpRequest.Builder request) {}
+
+    public static java.net.http.HttpRequest request() { return null; }
+
+    public static java.util.Map<String, String> headers() { return null; }
+
+    public static Object post(String url) { return null; }
+
+    public static void execute(String sql) {}
+}
+
+=== okhttp3/OkHttpClient.java
+package okhttp3;
+
+public class OkHttpClient {
+    public Call newCall(Request request) { return null; }
+}
+
+=== okhttp3/Call.java
+package okhttp3;
+
+public interface Call {
+    Object execute() throws java.io.IOException;
+
+    void enqueue(Runnable callback);
+}
+
+=== okhttp3/RequestBody.java
+package okhttp3;
+
+public abstract class RequestBody {
+    public static RequestBody create(String text, Object type) { return null; }
+}
+
+=== okhttp3/Headers.java
+package okhttp3;
+
+public final class Headers {
+    public static Headers of(String... pairs) { return null; }
+}
+
+=== okhttp3/Request.java
+package okhttp3;
+
+public final class Request {
+    public static class Builder {
+        public Builder url(String url) { return this; }
+
+        public Builder header(String name, String value) { return this; }
+
+        public Builder addHeader(String name, String value) { return this; }
+
+        public Builder headers(Headers headers) { return this; }
+
+        public Builder get() { return this; }
+
+        public Builder post(RequestBody body) { return this; }
+
+        public Builder put(RequestBody body) { return this; }
+
+        public Builder method(String method, RequestBody body) { return this; }
+
+        public Request build() { return null; }
+    }
+}
+
+=== org/apache/hc/client5/http/classic/HttpClient.java
+package org.apache.hc.client5.http.classic;
+
+public interface HttpClient {
+    Object execute(Object request) throws java.io.IOException;
+}
+
+=== org/apache/hc/client5/http/classic/methods/HttpPost.java
+package org.apache.hc.client5.http.classic.methods;
+
+public class HttpPost {
+    public HttpPost(String url) {}
+
+    public void setHeader(String name, Object value) {}
+}
+
+=== org/apache/hc/client5/http/classic/methods/HttpGet.java
+package org.apache.hc.client5.http.classic.methods;
+
+public class HttpGet {
+    public HttpGet(String url) {}
+}
+
+=== org/springframework/http/HttpMethod.java
+package org.springframework.http;
+
+public final class HttpMethod {
+    public static final HttpMethod GET = null;
+    public static final HttpMethod POST = null;
+    public static final HttpMethod PUT = null;
+}
+
+=== org/springframework/http/HttpHeaders.java
+package org.springframework.http;
+
+public class HttpHeaders {
+    public void set(String name, String value) {}
+
+    public void add(String name, String value) {}
+
+    public void setAll(java.util.Map<String, String> values) {}
+
+    public void setBearerAuth(String token) {}
+}
+
+=== org/springframework/http/HttpEntity.java
+package org.springframework.http;
+
+public class HttpEntity<T> {
+    public HttpEntity(T body) {}
+
+    public HttpEntity(T body, HttpHeaders headers) {}
+}
+
+=== org/springframework/http/RequestEntity.java
+package org.springframework.http;
+
+public class RequestEntity<T> extends HttpEntity<T> {
+    RequestEntity() { super(null); }
+
+    public static BodyBuilder post(String url) { return null; }
+
+    public static BodyBuilder put(String url) { return null; }
+
+    public interface BodyBuilder {
+        BodyBuilder header(String name, String... values);
+
+        <T> RequestEntity<T> body(T body);
+    }
+}
+
+=== org/springframework/web/client/RestTemplate.java
+package org.springframework.web.client;
+
+import org.springframework.http.*;
+
+public class RestTemplate {
+    public <T> T postForObject(String url, Object request, Class<T> type, Object... values) { return null; }
+
+    public <T> T getForObject(String url, Class<T> type, Object... values) { return null; }
+
+    public <T> Object exchange(String url, HttpMethod method, HttpEntity<?> entity, Class<T> type) { return null; }
+
+    public <T> Object exchange(RequestEntity<?> entity, Class<T> type) { return null; }
+}
+
+=== org/springframework/web/client/RestClient.java
+package org.springframework.web.client;
+
+import java.util.function.Consumer;
+import org.springframework.http.*;
+
+public interface RestClient {
+    static RestClient create() { return null; }
+
+    static Builder builder() { return null; }
+
+    RequestHeadersUriSpec<?> get();
+
+    RequestBodyUriSpec post();
+
+    RequestBodyUriSpec put();
+
+    RequestBodyUriSpec method(HttpMethod method);
+
+    interface Builder {
+        Builder baseUrl(String url);
+
+        RestClient build();
+    }
+
+    interface UriSpec<S extends RequestHeadersSpec<?>> {
+        S uri(String uri, Object... values);
+    }
+
+    interface RequestHeadersSpec<S extends RequestHeadersSpec<S>> {
+        S header(String name, String... values);
+
+        S headers(Consumer<HttpHeaders> consumer);
+
+        ResponseSpec retrieve();
+    }
+
+    interface RequestBodySpec extends RequestHeadersSpec<RequestBodySpec> {
+        RequestBodySpec body(Object body);
+    }
+
+    interface RequestHeadersUriSpec<S extends RequestHeadersSpec<S>> extends UriSpec<S>, RequestHeadersSpec<S> {}
+
+    interface RequestBodyUriSpec extends RequestBodySpec, RequestHeadersUriSpec<RequestBodySpec> {}
+
+    interface ResponseSpec {
+        <T> T body(Class<T> type);
+
+        Object toBodilessEntity();
+    }
+}
+
+=== jakarta/ws/rs/client/WebTarget.java
+package jakarta.ws.rs.client;
+
+public interface WebTarget {
+    Invocation.Builder request();
+}
+
+=== jakarta/ws/rs/client/SyncInvoker.java
+package jakarta.ws.rs.client;
+
+public interface SyncInvoker {
+    Object get();
+
+    Object post(Object entity);
+
+    Object method(String name);
+}
+
+=== jakarta/ws/rs/client/Invocation.java
+package jakarta.ws.rs.client;
+
+public interface Invocation {
+    interface Builder extends SyncInvoker {
+        Builder header(String name, Object value);
+    }
+}
+
+=== com/stripe/net/RequestOptions.java
+package com.stripe.net;
+
+public class RequestOptions {
+    public static RequestOptionsBuilder builder() { return null; }
+
+    public static class RequestOptionsBuilder {
+        public RequestOptionsBuilder setApiKey(String key) { return this; }
+
+        public RequestOptionsBuilder setIdempotencyKey(String key) { return this; }
+
+        public RequestOptions build() { return null; }
+    }
+}
+
+=== com/stripe/param/ChargeCreateParams.java
+package com.stripe.param;
+
+public class ChargeCreateParams {
+    public static Builder builder() { return null; }
+
+    public static class Builder {
+        public Builder setAmount(Long amount) { return this; }
+
+        public Builder putMetadata(String name, String value) { return this; }
+
+        public ChargeCreateParams build() { return null; }
+    }
+}
+
+=== com/stripe/model/Charge.java
+package com.stripe.model;
+
+import com.stripe.net.RequestOptions;
+import com.stripe.param.ChargeCreateParams;
+
+public class Charge {
+    public static Charge create(ChargeCreateParams params) { return null; }
+
+    public static Charge create(ChargeCreateParams params, RequestOptions options) { return null; }
+
+    public static Charge retrieve(String id) { return null; }
+}
+
+=== com/stripe/service/ChargeService.java
+package com.stripe.service;
+
+import com.stripe.model.Charge;
+import com.stripe.param.ChargeCreateParams;
+
+public final class ChargeService {
+    public Charge create(ChargeCreateParams params) { return null; }
+}
+
+=== com/resend/core/net/RequestOptions.java
+package com.resend.core.net;
+
+public class RequestOptions {
+    public static Builder builder() { return null; }
+
+    public static class Builder {
+        public Builder setIdempotencyKey(String key) { return this; }
+
+        public RequestOptions build() { return null; }
+    }
+}
+
+=== com/resend/services/emails/Emails.java
+package com.resend.services.emails;
+
+import com.resend.core.net.RequestOptions;
+
+public final class Emails {
+    public Object send(Object options) { return null; }
+
+    public Object send(Object options, RequestOptions request) { return null; }
+}
+
+=== com/twilio/base/Creator.java
+package com.twilio.base;
+
+public abstract class Creator<T> {
+    public T create() { return null; }
+}
+
+=== com/twilio/rest/api/v2010/account/MessageCreator.java
+package com.twilio.rest.api.v2010.account;
+
+public class MessageCreator extends com.twilio.base.Creator<Message> {}
+
+=== com/twilio/rest/api/v2010/account/Message.java
+package com.twilio.rest.api.v2010.account;
+
+public class Message {
+    public static MessageCreator creator(String to, String from, String text) { return null; }
+}
+
+=== com/twilio/rest/api/v2010/account/KeyCreator.java
+package com.twilio.rest.api.v2010.account;
+
+public class KeyCreator extends com.twilio.base.Creator<Object> {}
+
+=== com/slack/api/methods/MethodsClient.java
+package com.slack.api.methods;
+
+public interface MethodsClient {
+    Object chatPostMessage(java.util.function.Consumer<StringBuilder> request);
+}
+
+=== jakarta/mail/Transport.java
+package jakarta.mail;
+
+public abstract class Transport {
+    public static void send(Object message) {}
+}
+
+=== org/springframework/mail/SimpleMailMessage.java
+package org.springframework.mail;
+
+public class SimpleMailMessage {}
+
+=== org/springframework/mail/MailSender.java
+package org.springframework.mail;
+
+public interface MailSender {
+    void send(SimpleMailMessage... messages);
+}
+
+=== org/springframework/mail/javamail/JavaMailSender.java
+package org.springframework.mail.javamail;
+
+public interface JavaMailSender extends org.springframework.mail.MailSender {}
+
+=== software/amazon/awssdk/services/sesv2/SesV2Client.java
+package software.amazon.awssdk.services.sesv2;
+
+public interface SesV2Client {
+    Object sendEmail(java.util.function.Consumer<StringBuilder> request);
+}
+
+=== org/springframework/dao/DuplicateKeyException.java
+package org.springframework.dao;
+
+public class DuplicateKeyException extends RuntimeException {}
+
+=== org/springframework/dao/EmptyResultDataAccessException.java
+package org.springframework.dao;
+
+public class EmptyResultDataAccessException extends RuntimeException {}
+
+=== org/springframework/jdbc/core/JdbcTemplate.java
+package org.springframework.jdbc.core;
+
+public class JdbcTemplate {
+    public void execute(String sql) {}
+
+    public int update(String sql, Object... values) { return 0; }
+
+    public int[] batchUpdate(String sql, java.util.List<Object[]> values) { return null; }
+
+    public <T> T queryForObject(String sql, Class<T> type, Object... values) { return null; }
+
+    public <T> java.util.List<T> queryForList(String sql, Class<T> type, Object... values) { return null; }
+}
+
+=== org/springframework/jdbc/core/simple/JdbcClient.java
+package org.springframework.jdbc.core.simple;
+
+public interface JdbcClient {
+    StatementSpec sql(String sql);
+
+    interface StatementSpec {
+        StatementSpec param(Object value);
+
+        int update();
+    }
+}
+
+=== org/springframework/transaction/support/TransactionTemplate.java
+package org.springframework.transaction.support;
+
+public class TransactionTemplate {
+    public <T> T execute(java.util.function.Function<Object, T> action) { return null; }
+
+    public void executeWithoutResult(java.util.function.Consumer<Object> action) {}
+}
+
+=== org/springframework/data/repository/Repository.java
+package org.springframework.data.repository;
+
+public interface Repository<T, K> {}
+
+=== org/springframework/data/repository/CrudRepository.java
+package org.springframework.data.repository;
+
+public interface CrudRepository<T, K> extends Repository<T, K> {
+    <S extends T> S save(S entity);
+
+    boolean existsById(K id);
+
+    java.util.Optional<T> findById(K id);
+}
+
+=== org/springframework/data/jpa/repository/Query.java
+package org.springframework.data.jpa.repository;
+
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+public @interface Query {
+    String value();
+
+    boolean nativeQuery() default false;
+}
+
+=== org/apache/ibatis/annotations/Update.java
+package org.apache.ibatis.annotations;
+
+@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)
+public @interface Update {
+    String[] value();
+}
+
+=== jakarta/persistence/EntityManager.java
+package jakarta.persistence;
+
+public interface EntityManager {
+    <T> T find(Class<T> type, Object key);
+
+    void persist(Object entity);
+
+    Query createNativeQuery(String sql);
+}
+
+=== jakarta/persistence/Query.java
+package jakarta.persistence;
+
+public interface Query {
+    Query setParameter(String name, Object value);
+
+    int executeUpdate();
+}

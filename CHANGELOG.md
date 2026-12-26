@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Added a checker that finds mistakes in workflow code before it runs: a state without a handler, a
+  loop without an end, an outcome that is not returned, a handler that returns `null`. It also points
+  at work that a second run of a handler would do twice: calls without an idempotency key, keys that
+  change with each run, and SQL such as `x = x + 1`. It reads the code only, and needs no server:
+  `mvn -q compile exec:java -Dexec.mainClass=com.ferricstore.check.Main`. See
+  [Check a workflow](docs/check.md).
+- Corrected two guides. A workflow handler that returns `null` ends its Flow as `failed`; the Flow is
+  not held until its lease ends. And a `ChildSpec` has no state and no start time: a child starts in
+  `queued`.
+- Fixed two examples. `SignalsExample` stopped with an `IllegalArgumentException`, because its signal
+  did not say from which states it moves the Flow. `OrderWorkflowExample` moved to a state that no
+  handler serves.
 - Fixed `WaitForChildrenOutcome` with per-child `values` being double-encoded (or throwing
   `ClassCastException` with strict codecs) in `FLOW.SPAWN_CHILDREN` (`ITEMS_EXT`), and audited Flow
   encoding paths so pre-encoded worker values are never encoded twice.

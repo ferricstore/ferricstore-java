@@ -41,7 +41,8 @@ public final class SignalsExample {
                     "approve",
                     "approved",
                     null,
-                    Map.of("approvedAt", Instant.now().toString(), "approvedBy", "user-1"));
+                    Map.of("approvedAt", Instant.now().toString(), "approvedBy", "user-1"),
+                    List.of("pending_review"));
 
             LOG.log(
                     System.Logger.Level.INFO,
