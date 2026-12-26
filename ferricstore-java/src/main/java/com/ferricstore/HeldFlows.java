@@ -316,6 +316,19 @@ final class HeldFlows {
             renewal = LeaseRenewal.start(client, leaseMs, this::heldClaim);
         }
 
+        void updateLeaseMs(long newLeaseMs) {
+            LeaseRenewal current;
+            lock.lock();
+            try {
+                current = renewal;
+            } finally {
+                lock.unlock();
+            }
+            if (current != null) {
+                current.updateLeaseMs(newLeaseMs);
+            }
+        }
+
         private void endRenewal() {
             if (renewal != null) {
                 renewal.close();

@@ -122,6 +122,68 @@ final class ClientAnswersTest {
     }
 
     @Test
+    void theTextCodecsSerializeJavaTimeAndOptionalsAsJsonAndRejectUnserializablePojos() {
+        java.time.Instant now = java.time.Instant.parse("2026-12-26T00:00:00Z");
+        java.time.LocalDate day = java.time.LocalDate.of(2026, 12, 26);
+        Duration span = Duration.ofSeconds(30);
+        java.time.Period week = java.time.Period.ofDays(7);
+        java.time.ZoneId utc = java.time.ZoneId.of("UTC");
+        for (Codec codec : List.of(new RawCodec(), new StringCodec())) {
+            assertEquals(
+                    "{\"day\":\"2026-12-26\",\"opt\":\"x\",\"ts\":\"2026-12-26T00:00:00Z\"}",
+                    text(
+                            codec.encode(
+                                    Map.of(
+                                            "ts",
+                                            now,
+                                            "day",
+                                            day,
+                                            "opt",
+                                            java.util.Optional.of("x")))));
+            assertEquals(
+                    "{\"d\":1.5,\"empty\":null,\"i\":7,\"l\":9,\"period\":\"P7D\",\"span\":\"PT30S\",\"zone\":\"UTC\"}",
+                    text(
+                            codec.encode(
+                                    Map.of(
+                                            "empty",
+                                            java.util.Optional.empty(),
+                                            "i",
+                                            java.util.OptionalInt.of(7),
+                                            "l",
+                                            java.util.OptionalLong.of(9L),
+                                            "d",
+                                            java.util.OptionalDouble.of(1.5),
+                                            "span",
+                                            span,
+                                            "period",
+                                            week,
+                                            "zone",
+                                            utc))));
+            assertEquals("[\"2026-12-26T00:00:00Z\"]", text(codec.encode(List.of(now))));
+            assertEquals(
+                    "{\"ts\":\"2026-12-26T00:00:00Z\"}", text(codec.encode(new Timestamped(now))));
+            assertEquals("[\"2026-12-26T00:00:00Z\"]", text(codec.encode(new Object[] {now})));
+
+            FerricStoreException refused =
+                    assertThrows(
+                            FerricStoreException.class,
+                            () -> codec.encode(Map.of("it", new UnserializablePojo(), "n", 1)));
+            assertEquals("failed to write the value as JSON text", refused.getMessage());
+
+            FerricStoreException wrappedRefused =
+                    assertThrows(
+                            FerricStoreException.class,
+                            () ->
+                                    codec.encode(
+                                            Map.of(
+                                                    "opt",
+                                                    java.util.Optional.of(
+                                                            new UnserializablePojo()))));
+            assertEquals("failed to write the value as JSON text", wrappedRefused.getMessage());
+        }
+    }
+
+    @Test
     void aSignalWithoutValuesOrStatesNeedsNoEmptyCollections() {
         Answers answers = new Answers("OK");
         FerricStoreClient client = FerricStoreClient.fromExecutor(answers);
@@ -304,6 +366,11 @@ final class ClientAnswersTest {
     }
 
     private record Person(String name) {}
+
+    private record Timestamped(java.time.Instant ts) {}
+
+    /** Has no readable properties, so Jackson refuses it. */
+    private static final class UnserializablePojo {}
 
     private static final class Answers implements CommandExecutor {
         private final Object answer;

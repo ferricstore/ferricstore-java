@@ -118,9 +118,9 @@ public record WaitForChildrenOutcome(
         }
     }
 
-    WaitForChildrenOutcome withChildren(List<ChildSpec> next) {
+    WaitForChildrenOutcome withEncoded(List<ChildSpec> nextChildren, Map<String, ?> nextValues) {
         return new WaitForChildrenOutcome(
-                next,
+                nextChildren,
                 waitState,
                 success,
                 failure,
@@ -129,7 +129,7 @@ public record WaitForChildrenOutcome(
                 onChildFailed,
                 onParentClosed,
                 maxActiveMs,
-                values,
+                nextValues,
                 valueRefs);
     }
 

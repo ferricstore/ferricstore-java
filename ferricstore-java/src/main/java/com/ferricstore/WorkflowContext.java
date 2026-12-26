@@ -9,6 +9,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
 /**
@@ -43,6 +44,7 @@ public final class WorkflowContext {
     private final FlowRecord job;
     private final DurableStepOptions defaultStepOptions;
     private final Executor continuationExecutor;
+    private final LongConsumer onLeaseChange;
     private final AtomicInteger mutationState = new AtomicInteger(MUTATION_IDLE);
     private final AtomicReference<ContextMutationFuture<?>> activeMutation =
             new AtomicReference<>();
@@ -56,7 +58,8 @@ public final class WorkflowContext {
                 job,
                 state,
                 DurableStepOptions.defaults(),
-                java.util.concurrent.ForkJoinPool.commonPool());
+                java.util.concurrent.ForkJoinPool.commonPool(),
+                WorkflowContext::ignoreLeaseChange);
     }
 
     WorkflowContext(
@@ -69,7 +72,8 @@ public final class WorkflowContext {
                 job,
                 state,
                 defaultStepOptions,
-                java.util.concurrent.ForkJoinPool.commonPool());
+                java.util.concurrent.ForkJoinPool.commonPool(),
+                WorkflowContext::ignoreLeaseChange);
     }
 
     WorkflowContext(
@@ -78,12 +82,29 @@ public final class WorkflowContext {
             String state,
             DurableStepOptions defaultStepOptions,
             Executor continuationExecutor) {
+        this(
+                client,
+                job,
+                state,
+                defaultStepOptions,
+                continuationExecutor,
+                WorkflowContext::ignoreLeaseChange);
+    }
+
+    WorkflowContext(
+            FerricStoreClient client,
+            FlowRecord job,
+            String state,
+            DurableStepOptions defaultStepOptions,
+            Executor continuationExecutor,
+            LongConsumer onLeaseChange) {
         this.client = client;
         this.job = job;
         this.defaultStepOptions =
                 java.util.Objects.requireNonNull(defaultStepOptions, "defaultStepOptions");
         this.continuationExecutor =
                 java.util.Objects.requireNonNull(continuationExecutor, "continuationExecutor");
+        this.onLeaseChange = java.util.Objects.requireNonNull(onLeaseChange, "onLeaseChange");
         String runState = job.runState() == null ? state : job.runState();
         claim.set(
                 new ClaimedItem(
@@ -241,7 +262,7 @@ public final class WorkflowContext {
      * @throws IllegalStateException if another step or {@code advance} of this handler still runs
      */
     public ClaimedItem advance(String toState) {
-        return mutate(() -> retain(client.advance(claim(), toState, defaultStepOptions)));
+        return advance(toState, defaultStepOptions);
     }
 
     /**
@@ -263,7 +284,7 @@ public final class WorkflowContext {
      * @throws IllegalStateException if another step or {@code advance} of this handler still runs
      */
     public ClaimedItem advance(String toState, DurableStepOptions options) {
-        return mutate(() -> retain(client.advance(claim(), toState, options)));
+        return mutate(() -> retain(client.advance(claim(), toState, options), options));
     }
 
     /**
@@ -279,11 +300,7 @@ public final class WorkflowContext {
      * @throws IllegalStateException if another step or {@code advance} of this handler still runs
      */
     public CompletableFuture<ClaimedItem> advanceAsync(String toState) {
-        return mutateAsync(
-                () ->
-                        AsyncFutures.map(
-                                client.advanceAsync(claim(), toState, defaultStepOptions),
-                                this::retain));
+        return advanceAsync(toState, defaultStepOptions);
     }
 
     /**
@@ -304,7 +321,8 @@ public final class WorkflowContext {
         return mutateAsync(
                 () ->
                         AsyncFutures.map(
-                                client.advanceAsync(claim(), toState, options), this::retain));
+                                client.advanceAsync(claim(), toState, options),
+                                refreshed -> retain(refreshed, options)));
     }
 
     /**
@@ -334,8 +352,7 @@ public final class WorkflowContext {
      * @throws IllegalStateException if another step or {@code advance} of this handler still runs
      */
     public Object step(String name, Callable<?> run, String toState) {
-        return mutate(
-                () -> retainResult(client.step(claim(), name, run, toState, defaultStepOptions)));
+        return step(name, run, toState, defaultStepOptions);
     }
 
     /**
@@ -361,7 +378,18 @@ public final class WorkflowContext {
      * @throws IllegalStateException if another step or {@code advance} of this handler still runs
      */
     public Object step(String name, Callable<?> run, String toState, DurableStepOptions options) {
-        return mutate(() -> retainResult(client.step(claim(), name, run, toState, options)));
+        return mutate(
+                () ->
+                        retainResult(
+                                client.durableSteps()
+                                        .stepWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -420,7 +448,19 @@ public final class WorkflowContext {
             String toState,
             Class<T> type,
             DurableStepOptions options) {
-        return mutate(() -> retainResult(client.step(claim(), name, run, toState, type, options)));
+        return mutate(
+                () ->
+                        retainResult(
+                                client.durableSteps()
+                                        .stepWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                type,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -488,7 +528,16 @@ public final class WorkflowContext {
         return mutate(
                 () ->
                         retainResult(
-                                client.step(claim(), name, run, toState, resultDecoder, options)));
+                                client.durableSteps()
+                                        .stepWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                resultDecoder,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -513,16 +562,7 @@ public final class WorkflowContext {
      */
     public CompletableFuture<Object> stepAsync(
             String name, Supplier<? extends CompletionStage<?>> run, String toState) {
-        return mutateAsync(
-                () ->
-                        retainResultAsync(
-                                client.stepAsync(
-                                        claim(),
-                                        name,
-                                        run,
-                                        toState,
-                                        defaultStepOptions,
-                                        continuationExecutor)));
+        return stepAsync(name, run, toState, defaultStepOptions, continuationExecutor);
     }
 
     /**
@@ -552,16 +592,7 @@ public final class WorkflowContext {
             Supplier<? extends CompletionStage<?>> run,
             String toState,
             DurableStepOptions options) {
-        return mutateAsync(
-                () ->
-                        retainResultAsync(
-                                client.stepAsync(
-                                        claim(),
-                                        name,
-                                        run,
-                                        toState,
-                                        options,
-                                        continuationExecutor)));
+        return stepAsync(name, run, toState, options, continuationExecutor);
     }
 
     /**
@@ -598,8 +629,16 @@ public final class WorkflowContext {
         return mutateAsync(
                 () ->
                         retainResultAsync(
-                                client.stepAsync(
-                                        claim(), name, run, toState, options, closureExecutor)));
+                                client.durableSteps()
+                                        .stepAsyncWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                closureExecutor,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -703,14 +742,17 @@ public final class WorkflowContext {
         return mutateAsync(
                 () ->
                         retainResultAsync(
-                                client.stepAsync(
-                                        claim(),
-                                        name,
-                                        run,
-                                        toState,
-                                        type,
-                                        options,
-                                        closureExecutor)));
+                                client.durableSteps()
+                                        .stepAsyncWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                closureExecutor,
+                                                type,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -817,14 +859,17 @@ public final class WorkflowContext {
         return mutateAsync(
                 () ->
                         retainResultAsync(
-                                client.stepAsync(
-                                        claim(),
-                                        name,
-                                        run,
-                                        toState,
-                                        resultDecoder,
-                                        options,
-                                        closureExecutor)));
+                                client.durableSteps()
+                                        .stepAsyncWithLeaseListener(
+                                                claim(),
+                                                name,
+                                                run,
+                                                toState,
+                                                options,
+                                                closureExecutor,
+                                                resultDecoder,
+                                                onLeaseChange),
+                                options));
     }
 
     /**
@@ -877,19 +922,22 @@ public final class WorkflowContext {
         return client.valueMGet(java.util.List.of(reference)).stream().findFirst().orElse(null);
     }
 
-    private ClaimedItem retain(ClaimedItem refreshed) {
+    private static void ignoreLeaseChange(long ignored) {}
+
+    private ClaimedItem retain(ClaimedItem refreshed, DurableStepOptions options) {
+        onLeaseChange.accept(options.leaseMs());
         claim.set(refreshed);
         return refreshed;
     }
 
-    private <T> T retainResult(DurableStepResult<T> result) {
-        retain(result.job());
+    private <T> T retainResult(DurableStepResult<T> result, DurableStepOptions options) {
+        retain(result.job(), options);
         return result.result();
     }
 
     private <T> CompletableFuture<T> retainResultAsync(
-            CompletableFuture<DurableStepResult<T>> source) {
-        return AsyncFutures.map(source, this::retainResult);
+            CompletableFuture<DurableStepResult<T>> source, DurableStepOptions options) {
+        return AsyncFutures.map(source, result -> retainResult(result, options));
     }
 
     private <T> T mutate(Callable<T> action) {

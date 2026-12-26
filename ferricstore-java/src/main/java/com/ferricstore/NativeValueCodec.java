@@ -42,12 +42,25 @@ final class NativeValueCodec {
     }
 
     static Object decode(byte[] encoded, int offset) {
+        return decode(encoded, offset, false);
+    }
+
+    /**
+     * Decodes a response error payload, keeping the first occurrence of repeated map keys.
+     * FerricStore 0.12.26 repeats keys in its governance refusals: first the real code, then a
+     * general one.
+     */
+    static Object decodeAllowingDuplicateMapKeys(byte[] encoded, int offset) {
+        return decode(encoded, offset, true);
+    }
+
+    private static Object decode(byte[] encoded, int offset, boolean allowDuplicateMapKeys) {
         if (encoded == null || offset < 0 || offset >= encoded.length) {
             throw new NativeProtocolException("native protocol value is empty");
         }
         ByteBuffer input = ByteBuffer.wrap(encoded).order(ByteOrder.BIG_ENDIAN);
         input.position(offset);
-        Object value = readValue(input, 0, newBudget());
+        Object value = readValue(input, 0, newBudget(), allowDuplicateMapKeys);
         if (input.hasRemaining()) {
             throw new NativeProtocolException("native protocol value has trailing bytes");
         }
@@ -59,7 +72,7 @@ final class NativeValueCodec {
     }
 
     static Object readValue(ByteBuffer input, DecodeBudget budget) {
-        return readValue(input, 0, budget);
+        return readValue(input, 0, budget, false);
     }
 
     private static void writeValue(
@@ -114,7 +127,8 @@ final class NativeValueCodec {
         }
     }
 
-    private static Object readValue(ByteBuffer input, int depth, DecodeBudget budget) {
+    private static Object readValue(
+            ByteBuffer input, int depth, DecodeBudget budget, boolean allowDuplicateMapKeys) {
         checkDepth(depth);
         require(input, 1);
         int tag = Byte.toUnsignedInt(input.get());
@@ -127,8 +141,8 @@ final class NativeValueCodec {
                 yield input.getLong();
             }
             case 4 -> readBinary(input);
-            case 5 -> readList(input, depth, budget);
-            case 6 -> readMap(input, depth, budget);
+            case 5 -> readList(input, depth, budget, allowDuplicateMapKeys);
+            case 6 -> readMap(input, depth, budget, allowDuplicateMapKeys);
             case 7 -> {
                 require(input, Double.BYTES);
                 yield input.getDouble();
@@ -139,24 +153,29 @@ final class NativeValueCodec {
         };
     }
 
-    private static List<Object> readList(ByteBuffer input, int depth, DecodeBudget budget) {
+    private static List<Object> readList(
+            ByteBuffer input, int depth, DecodeBudget budget, boolean allowDuplicateMapKeys) {
         int count = readCount(input, budget);
         List<Object> result = new ArrayList<>(count);
         for (int index = 0; index < count; index++) {
-            result.add(readValue(input, depth + 1, budget));
+            result.add(readValue(input, depth + 1, budget, allowDuplicateMapKeys));
         }
         return result;
     }
 
-    private static Map<String, Object> readMap(ByteBuffer input, int depth, DecodeBudget budget) {
+    private static Map<String, Object> readMap(
+            ByteBuffer input, int depth, DecodeBudget budget, boolean allowDuplicateMapKeys) {
         int count = readCount(input, budget);
         Map<String, Object> result = new LinkedHashMap<>(capacityFor(count));
         for (int index = 0; index < count; index++) {
             String key = decodeUtf8(readLengthPrefixed(input), "native protocol map keys");
-            Object value = readValue(input, depth + 1, budget);
-            // FerricStore 0.12.26 repeats keys in its governance refusals: first the real code,
-            // then a general one.
-            if (!result.containsKey(key)) {
+            Object value = readValue(input, depth + 1, budget, allowDuplicateMapKeys);
+            if (result.containsKey(key)) {
+                if (!allowDuplicateMapKeys) {
+                    throw new NativeProtocolException(
+                            "duplicate native protocol map key while decoding");
+                }
+            } else {
                 result.put(key, value);
             }
         }
@@ -211,7 +230,8 @@ final class NativeValueCodec {
     private static void writeLength(DataOutputStream output, int length, BoundedBuffer buffer)
             throws IOException {
         if (length < 0 || buffer.remaining() < Integer.BYTES + (long) length) {
-            throw new NativeProtocolException("encoded native protocol value exceeds maxBytes");
+            throw NativeProtocolException.frameTooLarge(
+                    "encoded native protocol value exceeds maxBytes");
         }
         output.writeInt(length);
     }
@@ -317,7 +337,8 @@ final class NativeValueCodec {
 
         private void ensure(int bytes) {
             if (bytes < 0 || bytes > remaining()) {
-                throw new NativeProtocolException("encoded native protocol value exceeds maxBytes");
+                throw NativeProtocolException.frameTooLarge(
+                        "encoded native protocol value exceeds maxBytes");
             }
         }
     }

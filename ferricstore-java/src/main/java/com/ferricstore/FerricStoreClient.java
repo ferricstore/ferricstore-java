@@ -20,9 +20,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
@@ -91,6 +93,7 @@ public final class FerricStoreClient implements AutoCloseable {
     private final FlowSchedules flowSchedules;
     private final FlowGovernance flowGovernance;
     private final FlowForks flowForks;
+    private final Set<LeaseRenewal> leaseRenewals = ConcurrentHashMap.newKeySet();
 
     private FerricStoreClient(CommandExecutor executor, AutoCloseable closeable, Codec codec) {
         this.executor = executor;
@@ -2060,7 +2063,7 @@ public final class FerricStoreClient implements AutoCloseable {
             for (CreateItem item : options.items()) {
                 cmd.add(item.id());
                 cmd.add("MIXED".equals(wirePartition) ? requiredPartition(item) : "-");
-                cmd.add(codec.encode(item.payload()));
+                cmd.add(Encoded.of(codec, item.payload()));
                 appendNamedCounts(
                         cmd,
                         mergeValues(options.values(), item.values()),
@@ -2074,7 +2077,7 @@ public final class FerricStoreClient implements AutoCloseable {
                 if ("MIXED".equals(wirePartition)) {
                     cmd.add(requiredPartition(item));
                 }
-                cmd.add(codec.encode(item.payload()));
+                cmd.add(Encoded.of(codec, item.payload()));
             }
         }
         return command(cmd);
@@ -2202,7 +2205,7 @@ public final class FerricStoreClient implements AutoCloseable {
             String partitionKey,
             Long ttlMs,
             Boolean override) {
-        List<Object> cmd = args("FLOW.VALUE.PUT", codec.encode(value));
+        List<Object> cmd = args("FLOW.VALUE.PUT", Encoded.of(codec, value));
         append(cmd, "PARTITION", partitionKey);
         append(cmd, "OWNER_FLOW_ID", ownerFlowId);
         append(cmd, "NAME", name);
@@ -2602,8 +2605,9 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Holds a claimed Flow for longer. Call it well before the lease ends, for example after a
-     * third of it. <strong>Workers do not do this for you</strong>, so a long job must do it
-     * itself.
+     * third of it. {@link QueueWorker} and {@link WorkflowWorker} renew leases for you while a
+     * handler runs (unless {@code leaseRenewal(false)} is set), so you mainly need this when you
+     * claim Flows yourself with {@link #claimDue(ClaimDueOptions)} or turn automatic renewal off.
      *
      * <p>Encode for as long as it takes, and say so every ten seconds:
      *
@@ -2633,9 +2637,35 @@ public final class FerricStoreClient implements AutoCloseable {
      */
     public Object extendLease(
             String id, String leaseToken, long fencingToken, long leaseMs, String partitionKey) {
-        return command(
-                extendLeaseCommand(
-                        new ClaimedItem(id, leaseToken, fencingToken, partitionKey), leaseMs));
+        Object response =
+                command(
+                        extendLeaseCommand(
+                                new ClaimedItem(id, leaseToken, fencingToken, partitionKey),
+                                leaseMs));
+        notifyLeaseExtended(id, leaseToken, fencingToken, leaseMs);
+        return response;
+    }
+
+    DurableSteps durableSteps() {
+        return durableSteps;
+    }
+
+    void registerLeaseRenewal(LeaseRenewal renewal) {
+        leaseRenewals.add(renewal);
+    }
+
+    void unregisterLeaseRenewal(LeaseRenewal renewal) {
+        leaseRenewals.remove(renewal);
+    }
+
+    private void notifyLeaseExtended(
+            String id, String leaseToken, long fencingToken, long leaseMs) {
+        if (leaseRenewals.isEmpty()) {
+            return;
+        }
+        for (LeaseRenewal renewal : leaseRenewals) {
+            renewal.onExternalExtend(id, leaseToken, fencingToken, leaseMs);
+        }
     }
 
     CompletableFuture<Object> extendLeaseAsyncForWorker(ClaimedItem claim, long leaseMs) {
@@ -4732,7 +4762,7 @@ public final class FerricStoreClient implements AutoCloseable {
         values.forEach(
                 (name, value) -> {
                     cmd.add(name);
-                    cmd.add(codec.encode(value));
+                    cmd.add(Encoded.of(codec, value));
                 });
         cmd.add(valueRefs.size());
         valueRefs.forEach(
@@ -4745,7 +4775,7 @@ public final class FerricStoreClient implements AutoCloseable {
     private Map<String, Object> createItemMap(CreateItem item, CreateManyOptions shared) {
         Map<String, Object> mapped = new LinkedHashMap<>();
         mapped.put("id", item.id());
-        mapped.put("payload", codec.encode(item.payload()));
+        mapped.put("payload", Encoded.of(codec, item.payload()));
         if (item.partitionKey() != null && !item.partitionKey().isEmpty()) {
             mapped.put("partition_key", item.partitionKey());
         }

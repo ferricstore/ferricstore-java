@@ -100,6 +100,108 @@ final class WorkerBehaviourTest {
     }
 
     @Test
+    void aChildGetsPerChildAndSharedValuesWithoutDoubleEncoding() {
+        for (Codec codec : List.of(new JsonCodec(), new RawCodec())) {
+            Server server = new Server(flow("a", "paid"));
+            FerricStoreClient client = FerricStoreClient.fromExecutor(server, codec);
+            ChildSpec child =
+                    new ChildSpec(
+                            "a:small",
+                            "resize",
+                            Map.of("size", "small"),
+                            null,
+                            Map.of("label", "small"),
+                            Map.of());
+            Workflow order = new Workflow(client, "order", "paid");
+            order.state(
+                    "paid",
+                    ctx ->
+                            WaitForChildrenOutcome.builder(
+                                            List.of(child), "waiting", "done", "broken")
+                                    .values(Map.of("shared", "ok"))
+                                    .build());
+
+            assertEquals(1, order.worker("w", null).runOnce());
+
+            List<Object> spawn = server.call("FLOW.SPAWN_CHILDREN");
+            assertTrue(spawn.contains("ITEMS_EXT"), spawn.toString());
+            String expectedLabel = codec instanceof JsonCodec ? "\"small\"" : "small";
+            String expectedShared = codec instanceof JsonCodec ? "\"ok\"" : "ok";
+            assertEquals(expectedLabel, valueAfter(spawn, "label"), spawn.toString());
+            assertEquals(expectedShared, valueAfter(spawn, "shared"), spawn.toString());
+        }
+    }
+
+    @Test
+    void aChildWithPerChildAndSharedValuesWorksWithBytesOnlyCodec() {
+        for (String partition : new String[] {null, "eu"}) {
+            Server server = new Server(flow("a", "paid"));
+            FerricStoreClient client = FerricStoreClient.fromExecutor(server, new BytesOnly());
+            byte[] payload = "small".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] own = "own-val".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] shared = "shared-val".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            ChildSpec child =
+                    new ChildSpec(
+                            "a:small", "resize", payload, partition, Map.of("own", own), Map.of());
+            Workflow order = new Workflow(client, "order", "paid");
+            order.state(
+                    "paid",
+                    ctx ->
+                            WaitForChildrenOutcome.builder(
+                                            List.of(child), "waiting", "done", "broken")
+                                    .values(Map.of("shared", shared))
+                                    .build());
+
+            assertEquals(1, order.worker("w", null).runOnce());
+
+            List<Object> spawn = server.call("FLOW.SPAWN_CHILDREN");
+            if (partition == null) {
+                assertEquals("own-val", valueAfter(spawn, "own"), spawn.toString());
+                assertEquals("shared-val", valueAfter(spawn, "shared"), spawn.toString());
+            } else {
+                Map<?, ?> item =
+                        spawn.stream()
+                                .filter(Map.class::isInstance)
+                                .map(Map.class::cast)
+                                .findFirst()
+                                .orElseThrow();
+                Map<?, ?> values = (Map<?, ?>) item.get("values");
+                assertEquals("own-val", Resp.string(values.get("own")));
+                assertEquals("shared-val", Resp.string(values.get("shared")));
+            }
+        }
+    }
+
+    @Test
+    void anUnstorableSharedChildValueFailsTheFlowAndNotTheWorker() throws Exception {
+        for (boolean async : List.of(false, true)) {
+            Server server = new Server(flow("a", "paid"));
+            ChildSpec child = new ChildSpec("a:small", "resize", Map.of("size", "small"));
+            Workflow order =
+                    workflow(
+                            server,
+                            ctx ->
+                                    WaitForChildrenOutcome.builder(
+                                                    List.of(child), "waiting", "done", "broken")
+                                            .values(Map.of("bad", new Unstorable()))
+                                            .build(),
+                            "paid");
+
+            assertEquals(1, runOnce(order.worker("w", null), async));
+
+            assertEquals(0, server.count("FLOW.SPAWN_CHILDREN"));
+            assertEquals(1, server.count("FLOW.FAIL"));
+            assertTrue(server.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+        }
+    }
+
+    private static String valueAfter(List<Object> command, String key) {
+        int index = command.indexOf(key);
+        assertTrue(index >= 0 && index + 1 < command.size(), command.toString());
+        return Resp.string(command.get(index + 1));
+    }
+
+    @Test
     void aHandlerThatReturnsNothingFailsItsFlow() throws Exception {
         for (boolean async : List.of(false, true)) {
             Server server = new Server(flow("a", "paid"));
@@ -125,6 +227,34 @@ final class WorkerBehaviourTest {
             Workflow order = workflow(server, ctx -> Outcomes.complete(new Unstorable()), "paid");
             assertEquals(1, runOnce(order.worker("w", null), async));
             assertTrue(server.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+        }
+    }
+
+    @Test
+    void anOversizedOutcomeFrameFailsOnlyThatFlowAndKeepsTheWorkerRunning() throws Exception {
+        Server jobs = new Server(flow("a", "queued"), flow("b", "queued"));
+        jobs.rejectFlowOutcome = "a";
+        QueueWorkerResult result = queue(jobs).runOnce(job -> "payload-" + job.id());
+        assertEquals(new QueueWorkerResult(2, 1, 0, 1), result);
+        assertEquals(1, jobs.count("FLOW.FAIL"));
+        assertTrue(jobs.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+        assertEquals(2, jobs.count("FLOW.COMPLETE")); // a refused locally + b succeeded
+
+        for (boolean async : List.of(false, true)) {
+            Server server = new Server(flow("a", "paid"), flow("b", "paid"));
+            server.rejectFlowOutcome = "a";
+            Workflow order =
+                    workflow(
+                            server,
+                            ctx ->
+                                    "a".equals(ctx.id())
+                                            ? Outcomes.transition("next", "huge")
+                                            : Outcomes.complete("ok"),
+                            "paid");
+            assertEquals(2, runOnce(order.worker("w", null), async));
+            assertEquals(1, server.count("FLOW.FAIL"));
+            assertTrue(server.text("FLOW.FAIL", "ERROR").contains("cannot be stored"));
+            assertEquals(1, server.count("FLOW.COMPLETE"));
         }
     }
 
@@ -165,6 +295,26 @@ final class WorkerBehaviourTest {
             Server server = new Server(flow("a", "paid"));
             server.releasedComeBack = true;
             Workflow order = workflow(server, ctx -> Outcomes.release(), "paid");
+
+            assertEquals(1, runOnce(order.worker("w", null).batchSize(50), async));
+
+            assertEquals(1, server.count("FLOW.RELEASE"));
+        }
+    }
+
+    @Test
+    void aReleasedFlowWithZeroRunAtIsNotTakenAgainInTheSamePoll() throws Exception {
+        Server queueServer = new Server(flow("a", "queued"));
+        queueServer.releasedComeBack = true;
+        QueueWorkerResult queueResult =
+                queue(queueServer).batchSize(50).runOnce(job -> new ReleaseOutcome("busy", 0L));
+        assertEquals(new QueueWorkerResult(1, 0, 0, 0, 1), queueResult);
+        assertEquals(1, queueServer.count("FLOW.RELEASE"));
+
+        for (boolean async : List.of(false, true)) {
+            Server server = new Server(flow("a", "paid"));
+            server.releasedComeBack = true;
+            Workflow order = workflow(server, ctx -> new ReleaseOutcome("busy", 0L), "paid");
 
             assertEquals(1, runOnce(order.worker("w", null).batchSize(50), async));
 
@@ -252,6 +402,186 @@ final class WorkerBehaviourTest {
         order.worker("w", null).leaseMs(90).runOnce();
 
         assertEquals("renewed-a", server.call("FLOW.COMPLETE").get(2));
+    }
+
+    @Test
+    void aLongerStepOrAdvanceLeaseIsKeptByBackgroundRenewal() throws Exception {
+        for (boolean async : List.of(false, true)) {
+            Server stepServer = new Server(flow("a", "paid"));
+            DurableStepOptions longer = DurableStepOptions.builder().leaseMs(180).build();
+            Workflow stepWorkflow =
+                    workflow(
+                            stepServer,
+                            ctx -> {
+                                ctx.step("charge", () -> "paid", "shipping", String.class, longer);
+                                stepServer.awaitRenewalWith("renewed-a");
+                                return Outcomes.complete("shipped");
+                            },
+                            "paid");
+
+            runOnce(stepWorkflow.worker("w", null).leaseMs(60), async);
+
+            List<Object> stepRenewal =
+                    stepServer.calls("FLOW.EXTEND_LEASE").stream()
+                            .filter(call -> "renewed-a".equals(call.get(2)))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(
+                    180L,
+                    ((Number) stepRenewal.get(stepRenewal.indexOf("LEASE_MS") + 1)).longValue());
+
+            Server advanceServer = new Server(flow("a", "paid"));
+            Workflow advanceWorkflow =
+                    workflow(
+                            advanceServer,
+                            ctx -> {
+                                ctx.advance(
+                                        "shipping",
+                                        DurableStepOptions.builder().leaseMs(600_000).build());
+                                Thread.sleep(150);
+                                return Outcomes.complete("shipped");
+                            },
+                            "paid");
+
+            runOnce(advanceWorkflow.worker("w", null).leaseMs(60), async);
+
+            assertTrue(
+                    advanceServer.calls("FLOW.EXTEND_LEASE").stream()
+                            .noneMatch(
+                                    call ->
+                                            "renewed-a".equals(call.get(2))
+                                                    && ((Number)
+                                                                            call.get(
+                                                                                    call.indexOf(
+                                                                                                    "LEASE_MS")
+                                                                                            + 1))
+                                                                    .longValue()
+                                                            == 60L),
+                    advanceServer.calls("FLOW.EXTEND_LEASE").toString());
+        }
+    }
+
+    @Test
+    void aShorterStepOrAdvanceLeaseReschedulesRenewalPromptly() throws Exception {
+        for (boolean async : List.of(false, true)) {
+            Server server = new Server(flow("a", "paid"));
+            DurableStepOptions shorter = DurableStepOptions.builder().leaseMs(90).build();
+            Workflow order =
+                    workflow(
+                            server,
+                            ctx -> {
+                                ctx.advance("shipping", shorter);
+                                server.awaitRenewalWith("renewed-a");
+                                return Outcomes.complete("shipped");
+                            },
+                            "paid");
+
+            runOnce(order.worker("w", null).leaseMs(30_000), async);
+
+            List<Object> renewal =
+                    server.calls("FLOW.EXTEND_LEASE").stream()
+                            .filter(call -> "renewed-a".equals(call.get(2)))
+                            .findFirst()
+                            .orElseThrow();
+            assertEquals(90L, ((Number) renewal.get(renewal.indexOf("LEASE_MS") + 1)).longValue());
+        }
+    }
+
+    @Test
+    void manualExtendLeaseUpdatesBackgroundRenewalLeaseMs() throws Exception {
+        Server server = new Server(flow("a", "paid"));
+        Workflow order =
+                workflow(
+                        server,
+                        ctx -> {
+                            ClaimedItem held = ctx.claim();
+                            ctx.client()
+                                    .extendLease(
+                                            held.id(),
+                                            held.leaseToken(),
+                                            held.fencingToken(),
+                                            90,
+                                            held.partitionKey());
+                            server.awaitCount("FLOW.EXTEND_LEASE", 2);
+                            return Outcomes.complete("shipped");
+                        },
+                        "paid");
+
+        order.worker("w", null).leaseMs(30_000).runOnce();
+
+        List<Object> background = server.calls("FLOW.EXTEND_LEASE").get(1);
+        assertEquals(
+                90L, ((Number) background.get(background.indexOf("LEASE_MS") + 1)).longValue());
+    }
+
+    @Test
+    void leaseRenewalRecoversFromClaimSupplierExceptionAndNullLeaseToken() throws Exception {
+        Server server = new Server(flow("a", "queued"));
+        FerricStoreClient client = FerricStoreClient.fromExecutor(server, new JsonCodec());
+        java.util.concurrent.atomic.AtomicInteger calls =
+                new java.util.concurrent.atomic.AtomicInteger();
+        try (LeaseRenewal renewal =
+                LeaseRenewal.start(
+                        client,
+                        30,
+                        () -> {
+                            if (calls.incrementAndGet() == 1) {
+                                throw new IllegalStateException("transient supplier failure");
+                            }
+                            return new ClaimedItem("a", "lease-a", 1L, "p1");
+                        })) {
+            server.awaitCount("FLOW.EXTEND_LEASE", 1);
+            assertFalse(renewal.isClosed());
+        }
+
+        Server staleServer = new Server(flow("a", "queued"));
+        FerricStoreClient staleClient =
+                FerricStoreClient.fromExecutor(staleServer, new JsonCodec());
+        try (LeaseRenewal renewal =
+                LeaseRenewal.start(
+                        staleClient, 60_000, () -> new ClaimedItem("a", "lease-a", 1L, "p1"))) {
+            StaleLeaseException stale = new StaleLeaseException("ERR stale flow lease", null);
+            renewal.answered(null, stale);
+            assertFalse(renewal.isClosed());
+            renewal.answered(null, stale);
+            assertTrue(renewal.isClosed());
+        }
+    }
+
+    @Test
+    void aBlockingCustomExecutorDoesNotStarveOtherLeaseRenewals() throws Exception {
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        FerricStoreClient slowClient =
+                FerricStoreClient.fromExecutor(
+                        args -> {
+                            started.countDown();
+                            try {
+                                if (!release.await(5, TimeUnit.SECONDS)) {
+                                    return "TIMEOUT";
+                                }
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                            return "OK";
+                        },
+                        new JsonCodec());
+        Server fastServer = new Server(flow("b", "queued"));
+        FerricStoreClient fastClient = FerricStoreClient.fromExecutor(fastServer, new JsonCodec());
+        try (LeaseRenewal slow =
+                        LeaseRenewal.start(
+                                slowClient, 30, () -> new ClaimedItem("a", "lease-a", 1L, "p1"));
+                LeaseRenewal fast =
+                        LeaseRenewal.start(
+                                fastClient, 30, () -> new ClaimedItem("b", "lease-b", 1L, "p1"))) {
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            fastServer.awaitCount("FLOW.EXTEND_LEASE", 2);
+            assertTrue(fastServer.count("FLOW.EXTEND_LEASE") >= 2);
+            assertFalse(slow.isClosed());
+            assertFalse(fast.isClosed());
+        } finally {
+            release.countDown();
+        }
     }
 
     @Test
@@ -349,6 +679,20 @@ final class WorkerBehaviourTest {
         assertEquals("packed", handledIn.get());
         List<Object> waiting = server.calls("FLOW.CLAIM_DUE").get(2);
         assertTrue(waiting.contains("paid") && waiting.contains("packed"), waiting.toString());
+    }
+
+    @Test
+    void aWorkflowWorkerWithNoStatesDoesNotClaimWhenBlocking() {
+        Server server = new Server(flow("a", "paid"));
+        FerricStoreClient client = FerricStoreClient.fromExecutor(server, new JsonCodec());
+        Workflow empty = new Workflow(client, "order", "paid");
+
+        assertEquals(0, empty.worker("w", null).blockMs(5_000).runOnce());
+        assertEquals(0, server.count("FLOW.CLAIM_DUE"));
+
+        Workflow registered = workflow(server, ctx -> Outcomes.complete("done"), "paid");
+        assertEquals(0, registered.worker("w", List.of()).blockMs(5_000).runOnce());
+        assertEquals(0, server.count("FLOW.CLAIM_DUE"));
     }
 
     @Test
@@ -450,6 +794,7 @@ final class WorkerBehaviourTest {
         private boolean releasedComeBack;
         private boolean sleepsWhileWaiting;
         private Map<Object, Object> arrivesWhileWaiting;
+        private String rejectFlowOutcome;
         private Function<Integer, FerricStoreException> renewal = asked -> null;
 
         @SafeVarargs
@@ -490,6 +835,14 @@ final class WorkerBehaviourTest {
                 case "FLOW.STEP_CONTINUE" -> {
                     String id = Resp.string(args.get(1));
                     return List.of(id, "p1", "renewed-" + id, 2L);
+                }
+                case "FLOW.COMPLETE", "FLOW.TRANSITION" -> {
+                    if (rejectFlowOutcome != null
+                            && rejectFlowOutcome.equals(Resp.string(args.get(1)))) {
+                        throw NativeProtocolException.frameTooLarge(
+                                "native request frame exceeds the server max_frame_bytes limit");
+                    }
+                    return "OK";
                 }
                 default -> {
                     return "OK";

@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+- Fixed `WaitForChildrenOutcome` with per-child `values` being double-encoded (or throwing
+  `ClassCastException` with strict codecs) in `FLOW.SPAWN_CHILDREN` (`ITEMS_EXT`), and audited Flow
+  encoding paths so pre-encoded worker values are never encoded twice.
+- Pre-encode `WaitForChildrenOutcome` shared `values` alongside child payloads and per-child values
+  so an unstorable shared value fails the Flow cleanly instead of crashing the worker.
+- Background `LeaseRenewal` now tracks lease changes from `ctx.step`, `ctx.advance`
+  (`DurableStepOptions`), and manual `FerricStoreClient.extendLease` calls, updating both the
+  renewed `leaseMs` and timer cadence so longer leases are not shrunk and shorter leases are renewed
+  before expiry. Hardened `LeaseRenewal` against claim-supplier exceptions, null lease tokens, and
+  timer thread starvation from blocking custom `CommandExecutor` implementations.
+- Fixed `NativeExecutor.openPushSubscription` cancelling the shared replacement future when one
+  caller is interrupted and wrapping reconnect `IOException` as a generic `FerricStoreException`
+  instead of `NativeProtocolException` (`RequestDelivery.NOT_SENT`).
+- Fixed `WorkflowWorker` with empty `states` and `blockMs > 0` sending `FLOW.CLAIM_DUE` without a
+  `STATE` filter; it now returns `0` cleanly without claiming.
+- Hardened `NativeExecutor` reconnect and retry lifecycle: closing the root executor now cancels
+  pending retries scheduled on retired replacements (including `pipelineOnReplacementAsync`),
+  pre-write `GOAWAY`/disconnect retries are bounded with backoff (preventing tight spin even on
+  `BLOCK 0` commands), `completeAndClaimAsync`, `flowQueryAsync`, and `openPushSubscription` retry
+  pre-write disconnects on the replacement connection, and internal `GoAwaySignal` is never exposed
+  as `getCause()`.
+- `RawCodec` and `StringCodec` (`PlainText.encode`) now register Jackson modules present on the
+  classpath and explicitly serialize `java.time` (`TemporalAccessor`, `TemporalAmount`, `ZoneId`)
+  as ISO-8601 JSON strings and `Optional` / primitive optionals as unwrapped JSON values (or
+  `null`) when those modules are absent, while continuing to reject unserializable POJOs with
+  `FerricStoreException` instead of silently falling back to `Object.toString()`.
+- `NativeExecutor` now enforces the server-advertised `limits.max_frame_bytes` (including the
+  24-byte frame header) locally before writing single requests, refusing oversized frames with
+  `NativeProtocolException` (`RequestDelivery.NOT_SENT`) without closing the shared connection;
+  `QueueWorker` and `WorkflowWorker` catch locally refused oversized outcomes and fail only that
+  single Flow cleanly so sibling jobs continue unaffected.
+- Scoped duplicate map-key first-wins tolerance in `NativeValueCodec` to non-OK error frames so
+  normal `OK` responses and standalone maps keep strict duplicate-key rejection.
+- Treated `ReleaseOutcome` with `runAtMs == 0` as immediately ready in worker polling loops, stopped
+  counting bounced unhandled crashed Flows as applied in `WorkflowWorker`, and updated stale
+  `FerricStoreClient.extendLease` Javadoc.
+
 ## 0.10.0 - 2026-12-26
 
 - A workflow worker no longer runs the handler of the wrong state after a crash. A claim for one
