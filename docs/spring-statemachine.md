@@ -8,7 +8,7 @@ Use it when you have such a machine, or when the rules are the hard part. For a 
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-spring-statemachine</artifactId>
-  <version>0.9.0</version>
+  <version>0.10.0</version>
 </dependency>
 ```
 

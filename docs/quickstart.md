@@ -13,7 +13,7 @@ There are two, and this SDK talks to both. For this page either is fine.
 **ferricstore2** has Flows only (queues, workflows, schedules). It is one program, to download and start:
 
 ```bash
-VERSION=0.2.13 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
+VERSION=0.2.14 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
 curl -L https://github.com/ferricstore/ferricstore2/releases/download/v$VERSION/ferricstore2-v$VERSION-$PLATFORM.tar.gz | tar -xz
 ./ferricstore2-v$VERSION-$PLATFORM/ferricstore2 --data-dir ./flows
 ```
@@ -24,7 +24,7 @@ It is ready when it prints `READY port=6388`. From ferricstore2 0.2.14 on, `npx 
 
 ```bash
 docker run --rm -p 127.0.0.1:6388:6388 -e FERRICSTORE_PROTECTED_MODE=false \
-  quay.io/ferricstore/ferricstore:0.12.26
+  quay.io/ferricstore/ferricstore:0.12.27
 ```
 
 Both listen on port 6388. `FERRICSTORE_PROTECTED_MODE=false` lets clients in without a password: use it on your own machine only.
@@ -35,7 +35,7 @@ Both listen on port 6388. `FERRICSTORE_PROTECTED_MODE=false` lets clients in wit
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-java</artifactId>
-  <version>0.9.0</version>
+  <version>0.10.0</version>
 </dependency>
 ```
 

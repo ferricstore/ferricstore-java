@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-26
+
 - A workflow worker no longer runs the handler of the wrong state after a crash. A claim for one
   state also brings Flows whose lease ran out in another one, and the worker ran the handler of the
   state it had asked for: an order whose worker died in `charge` could be shipped without a charge.

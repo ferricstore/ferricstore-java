@@ -8,7 +8,7 @@ Use it in every Spring Boot 4 application. The rest of these guides holds unchan
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-spring-boot-starter</artifactId>
-  <version>0.9.0</version>
+  <version>0.10.0</version>
 </dependency>
 ```
 

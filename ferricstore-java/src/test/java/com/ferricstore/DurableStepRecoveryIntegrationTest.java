@@ -739,7 +739,6 @@ final class DurableStepRecoveryIntegrationTest {
                         .state("charge")
                         .partitionKey(partition)
                         .payload(Map.of("scenario", scenario))
-                        .nowMs(System.currentTimeMillis())
                         .build());
         return new FlowIdentity(id, type, partition);
     }
