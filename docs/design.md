@@ -18,8 +18,7 @@ Outcome never = Outcomes.fail(Map.of("reason", "bad input"));
 - Provides `FerricStoreClient` for direct command control.
 - Provides `QueueClient` for durable queue-shaped workloads.
 - Provides `WorkflowClient` for explicit state-machine workflows.
-- Provides store helpers for KV, hashes, lists, sets, sorted sets, streams, JSON, and probabilistic structures.
-- Runs ordinary commands and pipelines over either native TCP/TLS or HTTP/HTTPS without changing the command API.
+- Runs ordinary Flow commands and pipelines over either native TCP/TLS or HTTP/HTTPS without changing the command API.
 - Provides a Spring Boot starter with conditional beans for `Codec`, `FerricStoreClient`, `QueueClient`, and `WorkflowClient`.
 - Provides an optional Spring Statemachine adapter for validating state graphs while keeping FerricStore as the only workflow persistence layer.
 
@@ -54,7 +53,7 @@ The starter follows Spring Boot's auto-configuration model: it uses `@AutoConfig
 
 FerricStore remains the source of truth. The adapter restores the Spring machine from `WorkflowContext.state()` for each claimed job, sends one event, and converts the accepted target state into a FerricFlow outcome. Spring Statemachine persistence should not be configured as workflow persistence for this adapter.
 
-Spring actions and guards receive the `FerricStoreClient`, `WorkflowContext`, and `FlowRecord` in message headers, so they can still use KV, JSON, streams, value refs, or raw commands.
+Spring actions and guards receive the `FerricStoreClient`, `WorkflowContext`, and `FlowRecord` in message headers, so they can still use value refs, signals, queries, or raw Flow commands.
 
 When the Boot starter and statemachine adapter are both present, a single Spring `StateMachineFactory<String, String>` bean is enough for auto-configuration to expose a `FerricFlowStateMachine` bean.
 
@@ -79,7 +78,7 @@ The storage throughput story belongs mostly to FerricStore itself: FerricStore o
 
 ## Transport Boundaries
 
-HTTP/HTTPS uses persistent HTTP connections, asynchronous `HttpClient` I/O, and sends a complete pipeline in one request. Binary-safe JSON is the compatibility default; applications using a current FerricStore HTTP gateway can select the compact MessagePack envelope to avoid Base64 conversion and expansion. Ordinary data, administration, and FerricFlow commands have the same Java API on both transports. Blocking list operations and `XREAD`/`XREADGROUP` use long-lived HTTP requests. Commands whose correctness depends on a dedicated native server-side caller or connection are rejected locally over HTTP and remain available through native TCP/TLS. This includes transactions, subscriptions, session-control commands, and `FETCH_OR_COMPUTE*`; the latter binds its ownership token to the native caller that acquired it.
+HTTP/HTTPS uses persistent HTTP/1.1 connections, asynchronous `HttpClient` I/O, and sends a complete pipeline in one request. Binary-safe JSON is the compatibility default; applications talking to `ferricstore2` can select the compact MessagePack envelope to avoid Base64 conversion and expansion. Flow commands have the same Java API on both transports, and blocking claims (`FLOW.CLAIM_DUE ... BLOCK_MS`) use long-lived HTTP requests. Features whose correctness depends on a persistent native connection, such as push subscriptions, are rejected locally over HTTP and remain available through native TCP/TLS.
 
 The synchronous command methods are compatibility wrappers over the asynchronous transport path.
 Native requests share one socket and are correlated by request ID; lanes preserve route-local order

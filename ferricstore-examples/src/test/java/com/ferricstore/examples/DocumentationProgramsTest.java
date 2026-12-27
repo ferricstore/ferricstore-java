@@ -22,10 +22,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * Runs the complete programs of the guides, each as a process of its own, against a real server.
+ * Runs the complete programs of the guides, each as a process of its own, against a real
+ * ferricstore2 node.
  *
  * <p>With {@code FERRICSTORE_BINARY} it starts that ferricstore2 node. With {@code
- * FERRICSTORE_INTEGRATION=1} it uses the FerricStore server at {@code FERRICSTORE_URL}, which must
+ * FERRICSTORE_INTEGRATION=1} it uses the ferricstore2 server at {@code FERRICSTORE_URL}, which must
  * not have the Flows of an earlier run.
  */
 final class DocumentationProgramsTest {
@@ -55,7 +56,6 @@ final class DocumentationProgramsTest {
                     Map.entry("LookAtAFlow", "send-email in state completed"),
                     Map.entry("MailService", "WorkerDrainResult["),
                     Map.entry("EmbeddedFlows", "queued"),
-                    Map.entry("ShopPage", "visit number 1"),
                     Map.entry("MailApplication", "sending a mail: "),
                     Map.entry("OrderApplication", "order-6002 is failed"));
 
@@ -72,10 +72,9 @@ final class DocumentationProgramsTest {
                 binary != null || "1".equals(System.getenv("FERRICSTORE_INTEGRATION")),
                 "set FERRICSTORE_BINARY or FERRICSTORE_INTEGRATION=1 to run the documented programs");
         if (binary == null) {
-            // FerricStore has no push subscriptions, and ferricstore2 no key-value commands.
             runAll(
                     System.getenv().getOrDefault("FERRICSTORE_URL", DOCUMENTED_URL),
-                    List.of("EmbeddedFlows", "LiveThumbnails"));
+                    List.of("EmbeddedFlows"));
             return;
         }
         Process node =
@@ -94,7 +93,7 @@ final class DocumentationProgramsTest {
                 BufferedReader output = node.inputReader()) {
             input.flush();
             String port = output.readLine().replaceFirst("^READY port=(\\d+).*", "$1");
-            runAll("ferric://127.0.0.1:" + port, List.of("ShopPage"));
+            runAll("ferric://127.0.0.1:" + port, List.of());
         } finally {
             node.waitFor();
         }

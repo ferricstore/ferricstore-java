@@ -20,15 +20,13 @@ The Maven reactor builds:
 - `ferricstore-spring-boot-starter`
 - `ferricstore-examples`
 
-## Local FerricStore
+## Local ferricstore2
 
-For examples and integration testing:
+For examples and integration testing (downloads and SHA-256 verifies `ferricstore2 v0.2.15`, or uses `FERRICSTORE_BINARY` if set):
 
 ```bash
-docker compose up -d ferricstore
-scripts/wait-for-ferricstore.sh
-FERRICSTORE_INTEGRATION=1 mise exec -- mvn -pl ferricstore-java -am -Dtest=FerricStoreIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest test
-docker compose down -v
+scripts/run-native-integration.sh
+scripts/run-http-integration-matrix.sh
 ```
 
 ## Design Rules

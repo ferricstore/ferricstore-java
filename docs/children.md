@@ -100,4 +100,4 @@ WorkflowHandler ask = page -> WaitForChildrenOutcome.builder(
 - When one child names a partition, all of them must.
 - Each child knows its parent. `client.byParent` lists the children of a Flow, and `client.byRoot` a whole family.
 - A parent and a child cannot be [rewound](history.md#going-back-to-an-earlier-state).
-- It needs ferricstore2, or FerricStore 0.11.19 or newer. [FanoutExample](../ferricstore-examples/src/main/java/com/ferricstore/examples/FanoutExample.java) is another complete program.
+- [FanoutExample](../ferricstore-examples/src/main/java/com/ferricstore/examples/FanoutExample.java) is another complete program.

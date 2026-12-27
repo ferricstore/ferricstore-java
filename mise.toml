@@ -19,68 +19,38 @@ description = "Run tests, enforce coverage gates, and generate JaCoCo HTML repor
 run = "mvn -B verify"
 
 [tasks.integration]
-description = "Run native-protocol command and concurrency integration tests on Java 21"
-run = "FERRICSTORE_INTEGRATION=1 mvn -B -pl ferricstore-java -am -Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest test"
+description = "Run native-protocol command and concurrency integration tests on Java 21 against ferricstore2"
+run = "scripts/run-native-integration.sh"
 
 [tasks."integration:java17"]
-description = "Run native-protocol command and concurrency integration tests on Java 17"
-run = "FERRICSTORE_INTEGRATION=1 mise exec java@temurin-17 -- mvn -B -pl ferricstore-java -am -Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest test"
+description = "Run native-protocol command and concurrency integration tests on Java 17 against ferricstore2"
+run = "mise exec java@temurin-17 -- scripts/run-native-integration.sh"
 
 [tasks."integration:java21"]
-description = "Run native-protocol command and concurrency integration tests on Java 21"
-run = "FERRICSTORE_INTEGRATION=1 mise exec java@temurin-21 -- mvn -B -pl ferricstore-java -am -Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreCommandArgumentsIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest test"
+description = "Run native-protocol command and concurrency integration tests on Java 21 against ferricstore2"
+run = "mise exec java@temurin-21 -- scripts/run-native-integration.sh"
 
 [tasks."integration:http"]
-description = "Run authenticated TLS HTTP command and concurrency integration tests on Java 21"
+description = "Run authenticated TLS HTTP/1.1 command and concurrency integration tests on Java 21 against ferricstore2"
 run = "scripts/run-http-integration-matrix.sh"
 
 [tasks."integration:http:java17"]
-description = "Run authenticated TLS HTTP command and concurrency integration tests on Java 17"
+description = "Run authenticated TLS HTTP/1.1 command and concurrency integration tests on Java 17 against ferricstore2"
 run = "mise exec java@temurin-17 -- scripts/run-http-integration-matrix.sh"
 
 [tasks."integration:http:java21"]
-description = "Run authenticated TLS HTTP command and concurrency integration tests on Java 21"
+description = "Run authenticated TLS HTTP/1.1 command and concurrency integration tests on Java 21 against ferricstore2"
 run = "mise exec java@temurin-21 -- scripts/run-http-integration-matrix.sh"
 
 [tasks."integration:candidate"]
-description = "Run Java 17/21 native and HTTP integration against an explicit candidate OSS image"
+description = "Run Java 17/21 native and HTTP integration against an explicit candidate ferricstore2 binary"
 run = """
-export FERRICSTORE_IMAGE="${FERRICSTORE_CANDIDATE_IMAGE:?set FERRICSTORE_CANDIDATE_IMAGE}"
-export FERRICSTORE_WAIT_SECONDS="${FERRICSTORE_WAIT_SECONDS:-120}"
-trap 'docker compose down -v' EXIT
-docker compose up -d ferricstore
-scripts/wait-for-ferricstore.sh
+export FERRICSTORE_BINARY="${FERRICSTORE_CANDIDATE_BINARY:?set FERRICSTORE_CANDIDATE_BINARY}"
 mise run integration:java17
 mise run integration:java21
-docker compose down -v
-trap - EXIT
 mise run integration:http:java17
 mise run integration:http:java21
 """
-
-[tasks."benchmark:tcp"]
-description = "Run the Java KV benchmark against the local native endpoint"
-run = "scripts/run-kv-benchmark.sh --url ${FERRICSTORE_URL:-ferric://127.0.0.1:6388}"
-
-[tasks."benchmark:http"]
-description = "Run the Java KV benchmark against FERRICSTORE_HTTP_URL"
-run = "scripts/run-kv-benchmark.sh --url ${FERRICSTORE_HTTP_URL:?set FERRICSTORE_HTTP_URL}"
-
-[tasks."benchmark:tcp:java17"]
-description = "Run the native KV benchmark on Java 17"
-run = "mise exec java@temurin-17 -- scripts/run-kv-benchmark.sh --url ${FERRICSTORE_URL:-ferric://127.0.0.1:6388}"
-
-[tasks."benchmark:tcp:java21"]
-description = "Run the native KV benchmark on Java 21"
-run = "mise exec java@temurin-21 -- scripts/run-kv-benchmark.sh --url ${FERRICSTORE_URL:-ferric://127.0.0.1:6388}"
-
-[tasks."benchmark:http:java17"]
-description = "Run the HTTP KV benchmark on Java 17"
-run = "mise exec java@temurin-17 -- scripts/run-kv-benchmark.sh --url ${FERRICSTORE_HTTP_URL:?set FERRICSTORE_HTTP_URL}"
-
-[tasks."benchmark:http:java21"]
-description = "Run the HTTP KV benchmark on Java 21"
-run = "mise exec java@temurin-21 -- scripts/run-kv-benchmark.sh --url ${FERRICSTORE_HTTP_URL:?set FERRICSTORE_HTTP_URL}"
 
 [tasks."benchmark:workflow:tcp"]
 description = "Run the Python-shaped workflow benchmark against the local native endpoint"

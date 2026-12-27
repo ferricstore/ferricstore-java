@@ -9,7 +9,6 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -150,25 +149,9 @@ final class ClaimPreferenceIntegrationTest {
         }
     }
 
-    /** Servers older than ferricstore2 0.2.12 refuse the option; none may claim without it. */
     private static FerricStoreClient connect() {
         assumeIntegration();
-        FerricStoreClient client = connectJson();
-        try {
-            client.claimJobs(
-                    ClaimDueOptions.builder("java-none-" + suffix(), "w")
-                            .partitionKey("ANY")
-                            .preferPartitions(List.of("p"))
-                            .build());
-        } catch (FerricStoreException refusal) {
-            client.close();
-            String message = String.valueOf(refusal.getMessage());
-            if (!message.contains(isHttpIntegration() ? "syntax error" : "ferricstore2 0.2.12")) {
-                throw refusal;
-            }
-            assumeTrue(false, "server cannot prefer partitions: " + message);
-        }
-        return client;
+        return connectJson();
     }
 
     private ClaimDueOptions.Builder anywhere() {

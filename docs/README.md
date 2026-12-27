@@ -42,12 +42,6 @@ New here? Read the [quickstart](quickstart.md), then [Concepts](concepts.md).
 | inject a client that is set up in `application.yml` | [The Spring Boot starter](spring-boot.md) |
 | let a Spring state machine decide what comes next | [Spring Statemachine](spring-statemachine.md) |
 
-## Beside your Flows
-
-| You want to | Read |
-| --- | --- |
-| cache, count, lock, or keep lists and streams | [Key-value stores](key-value.md) |
-
 ## Reference
 
 - [API documentation](api/index.html), generated at each release. Your editor shows the same texts.

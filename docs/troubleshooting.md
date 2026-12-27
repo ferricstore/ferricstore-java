@@ -115,7 +115,7 @@ The Flow is in another state than the one you named. A Flow you have claimed is 
 
 ## `native connection is closed`
 
-The client was closed, for example at the end of its `try` block, and something still uses it. For a transaction or a Pub/Sub session it can also mean that its connection was lost: open a new one.
+The client was closed, for example at the end of its `try` block, and something still uses it.
 
 ## `failed to reconnect native connection`
 
@@ -126,15 +126,15 @@ The connection was lost and the server cannot be reached. Each command tries aga
 - Is something listening? `ferric://` uses port 6388, and HTTP has a port of its own.
 - `NOAUTH Authentication required.`: put a user into the address, or into `HttpTransportOptions`.
 - `WRONGPASS`: the name or the password is wrong. Characters such as `@` in a password must be percent-encoded in an address.
-- `NOPERM`: this user may not run this command, or not on this partition or key.
-- FerricStore in Docker answers nobody from outside while it has no password. Set one, or on your own machine start it with `FERRICSTORE_PROTECTED_MODE=false`.
+- `NOPERM`: this user may not run this command, or not on this partition.
+- By default `ferricstore2` binds to `127.0.0.1`; pass `--host` to listen on another interface and set a password before exposing it.
 - A certificate error with `ferrics://` or `https://`: the server's certificate comes from an authority that Java does not know. Give [your own `sslContext`](configuration.md#the-native-protocol).
 
 ## The server does not know a command
 
-- `... is not supported by this server`: a [key-value](key-value.md) command on ferricstore2, which has only Flows.
-- `native unsupported opcode`: the server is older than the command. `release` and `drain` need ferricstore2 0.2.11 or newer.
-- `ClaimPreferenceUnsupportedException`: `preferPartitions` needs ferricstore2 0.2.12 or newer.
+- `... is not supported by this server`: legacy key-value/Redis commands are not supported by `ferricstore2`, which serves Flows only.
+- `native unsupported opcode`: the server is older than the command. `release` and `drain` need `ferricstore2` 0.2.11 or newer.
+- `ClaimPreferenceUnsupportedException`: `preferPartitions` needs `ferricstore2` 0.2.12 or newer.
 - `FlowPushUnsupportedException`: push subscriptions do not work over HTTP.
 
 ## `OverloadedException`

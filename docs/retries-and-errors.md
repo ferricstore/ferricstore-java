@@ -109,7 +109,6 @@ Every one of them is a `FerricStoreException`, so one `catch` in the loop of a w
 | `OverloadedException` | the server is too busy, and nothing was done. A native client has tried twice more by then | wait `retryAfterMs()` and send it again |
 | `InvalidCommandException` | the command is not right | correct it; sending it again gives the same |
 | `FlowQueryException` | a query is wrong | its message says where, why and [what to write](queries.md#when-a-query-is-refused) |
-| `LockHeldException`, `LockNotOwnedException` | another owner has the lock | [Locks](key-value.md#locks) |
 
 `getCause()` is the answer as the server sent it: a `NativeServerException` over TCP, or an `HttpCommandException` over HTTP. A refusal of any other kind is thrown as that answer itself, with the server's text as the message.
 
@@ -138,7 +137,7 @@ When the connection breaks or a time limit ends, you do not know whether the com
 | `create` without it | throws `FlowAlreadyExistsException`: it is there |
 | `complete`, `fail`, `retry`, `release`, `transition` with the same tokens | answers `OK` and changes nothing |
 | `extendLease` | extends it again |
-| `signal` | counts twice, unless it has an `idempotencyKey`. FerricStore may throw a `FlowWrongStateException`: [the first one moved the Flow on](signals.md#what-a-signal-can-do) |
+| `signal` | counts twice, unless it has an `idempotencyKey` (then it answers `OK` and changes nothing) |
 | `cancel` | is refused, because the Flow has ended |
 | `claimDue`, `claimJobs` | gives other Flows; what the first one took comes back when its lease ends |
 | `startAndClaim`, `step`, `advance` | is refused, and your tokens are lost: let the lease end |

@@ -72,7 +72,7 @@ A [workflow worker](workflows.md#the-worker) runs in the same frame, with `openS
 - One client for the process, shared by all threads.
 - When the connection is lost, the commands that were on their way throw a `NativeProtocolException`. The next command opens a new connection, so keep the client. While the server is away each command throws, and the first one after it is back works.
 - Only the first `connect` has to succeed: it throws when the server is not there yet.
-- What belongs to one connection ends with it: a transaction, Pub/Sub and a push subscription. Open them again.
+- What belongs to one connection ends with it, such as a push subscription. Open it again.
 - After an error, wait before the next try, and longer when it fails again. `OverloadedException.retryAfterMs()` says how long the server wants you to wait.
 - Whether a command may be sent again when no answer came, is in [a table of its own](retries-and-errors.md#no-answer-is-it-safe-to-send-again).
 
@@ -81,7 +81,7 @@ A [workflow worker](workflows.md#the-worker) runs in the same frame, with `openS
 `drain` claims nothing more, lets running handlers finish, and hands back what is left when the time is up. Another worker can take those Flows at once, and no try is counted.
 
 - Give it less time than your platform gives the process. Kubernetes and Docker wait 30 and 10 seconds unless told otherwise, and then kill it.
-- Handing back needs ferricstore2 0.2.11 or newer. On FerricStore 0.12 `drain` waits in the same way, and what is left then comes back when its lease ends; it reports that with an exception.
+- Handing back uses `ferricstore2` (`0.2.11` or newer).
 - A handler that is interrupted should end quickly. What it returns is ignored.
 
 ## A second run must do no harm

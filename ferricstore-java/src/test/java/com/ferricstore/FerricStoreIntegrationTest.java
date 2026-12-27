@@ -3,7 +3,6 @@ package com.ferricstore;
 import static com.ferricstore.IntegrationTestEnvironment.assumeIntegration;
 import static com.ferricstore.IntegrationTestEnvironment.connectJson;
 import static com.ferricstore.IntegrationTestEnvironment.connectRaw;
-import static com.ferricstore.IntegrationTestEnvironment.isHttpIntegration;
 import static com.ferricstore.IntegrationTestEnvironment.suffix;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -13,10 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -26,15 +23,6 @@ import org.junit.jupiter.api.Test;
 
 final class FerricStoreIntegrationTest {
     private static final long QUERY_TIMEOUT_MS = 5_000;
-    // Commands of FerricStore 0.12.25 (forks) and ferricstore2 0.2.11 (release); the older images
-    // this suite runs against lack them.
-    private static final java.util.Set<FlowCommand> ADDED_IN_NEWER_SERVERS =
-            java.util.EnumSet.of(
-                    FlowCommand.FORK,
-                    FlowCommand.FORK_GET,
-                    FlowCommand.FORK_CANCEL,
-                    FlowCommand.RELEASE,
-                    FlowCommand.RELEASE_MANY);
 
     @Test
     void refusalsAreThrownAsTheirOwnTypes() {
@@ -96,28 +84,6 @@ final class FerricStoreIntegrationTest {
                                                     "next")
                                             .join());
             assertInstanceOf(StaleLeaseException.class, later.getCause());
-        }
-    }
-
-    @Test
-    void lockRefusalsAreThrownAsTheirOwnTypes() {
-        assumeIntegration();
-
-        try (FerricStoreClient client = connectJson()) {
-            String key = "java-sdk:errors:lock:" + suffix();
-            boolean lockAcquired = client.lock(key, "owner-a", 30_000);
-            if (!lockAcquired) {
-                throw new AssertionError("expected integration lock acquisition to succeed");
-            }
-            try {
-                assertThrows(LockHeldException.class, () -> client.lock(key, "owner-b", 30_000));
-                assertThrows(LockNotOwnedException.class, () -> client.unlock(key, "owner-b"));
-                assertThrows(
-                        LockNotOwnedException.class,
-                        () -> client.extendLock(key + ":missing", "owner-a", 30_000));
-            } finally {
-                client.unlock(key, "owner-a");
-            }
         }
     }
 
@@ -199,14 +165,11 @@ final class FerricStoreIntegrationTest {
     }
 
     @Test
-    void kvAndFlowRoundTripAgainstLocalServer() {
+    void flowRoundTripAgainstLocalServer() {
         assumeIntegration();
 
         try (FerricStoreClient client = connectJson()) {
             String suffix = suffix();
-
-            assertTrue(client.kv().set("it:kv:" + suffix, Map.of("ok", true)));
-            assertEquals(Map.of("ok", true), client.kv().get("it:kv:" + suffix));
 
             String id = "it-flow-" + suffix;
             String partition = "it-partition-" + suffix;
@@ -233,95 +196,12 @@ final class FerricStoreIntegrationTest {
     }
 
     @Test
-    void nativeHelpersAndDiagnosticsRoundTripAgainstLocalServer() {
+    void pingAndCapabilitiesRoundTripAgainstLocalServer() {
         assumeIntegration();
 
         try (FerricStoreClient client = connectJson()) {
-            String suffix = suffix();
-            String prefix = "java-sdk:native:" + suffix + ":";
-            String key = prefix + "cas";
-            String lockKey = prefix + "lock";
-            String rateKey = prefix + "rate";
-            String cacheKey = prefix + "cache";
-
-            try {
-                assertEquals("PONG", text(client.command("PING")));
-                assertEquals("hello", text(client.command("ECHO", "hello")));
-                assertTrue(ok(client.command("SET", key, client.codec().encode("old"))));
-                assertTrue(client.cas(key, "old", "new", null));
-                assertEquals("new", client.codec().decode((byte[]) client.command("GET", key)));
-
-                boolean lockAcquired = client.lock(lockKey, "owner-a", 30_000);
-                if (!lockAcquired) {
-                    throw new AssertionError("expected integration lock acquisition to succeed");
-                }
-                try {
-                    assertEquals(1, client.extendLock(lockKey, "owner-a", 30_000));
-                } finally {
-                    long unlockResult = client.unlock(lockKey, "owner-a");
-                    assertEquals(1, unlockResult);
-                }
-
-                RateLimitResult rate = client.ratelimitAdd(rateKey, 60_000, 5, 2);
-                assertTrue(rate.count() >= 1);
-                assertTrue(rate.remaining() >= 0);
-                assertFalse(client.keyInfo(key).isEmpty());
-
-                if (!isHttpIntegration()) {
-                    FetchOrComputeResult first =
-                            client.fetchOrCompute(cacheKey, 60_000, "integration");
-                    assertTrue(first.shouldCompute());
-                    assertTrue(
-                            client.fetchOrComputeResult(
-                                    cacheKey,
-                                    first.ownershipToken(),
-                                    Map.of("computed", true),
-                                    60_000));
-                    FetchOrComputeResult cached = client.fetchOrCompute(cacheKey, 60_000, null);
-                    assertTrue(cached.hit());
-                    assertEquals(Map.of("computed", true), cached.value());
-                    FetchOrComputeResult failed =
-                            client.fetchOrCompute(prefix + "cache-error", 60_000, "integration");
-                    assertTrue(
-                            client.fetchOrComputeError(
-                                    prefix + "cache-error", failed.ownershipToken(), "boom"));
-                }
-
-                assertTrue(client.serverInfo("server").contains("#"));
-                assertFalse(client.clusterHealth().isEmpty());
-                assertFalse(client.clusterStats().isEmpty());
-                assertTrue(client.clusterKeyslot(key) >= 0);
-                assertNotNull(client.clusterSlots());
-                assertFalse(client.clusterStatus().isEmpty());
-                assertNotNull(client.clusterRole());
-                assertNotNull(client.ferricstoreConfig("GET", "*"));
-                assertFalse(client.ferricstoreMetrics().isEmpty());
-                assertFalse(client.ferricstoreHotness().isEmpty());
-                assertNotNull(client.ferricstoreDoctor("CHECK", "SCOPE", "BITCASK"));
-            } finally {
-                deletePrefixedKeys(client, prefix);
-            }
-        }
-    }
-
-    @Test
-    void rawStoreCommandFamiliesRoundTripAgainstLocalServer() {
-        assumeIntegration();
-
-        try (FerricStoreClient client = connectRaw()) {
-            String suffix = suffix();
-            String prefix = "{java-sdk:store:" + suffix + "}:";
-
-            try {
-                assertStringCommands(client, prefix);
-                assertHashCommands(client, prefix);
-                assertListSetSortedSetCommands(client, prefix);
-                assertStreamBitmapHllGeoCommands(client, prefix, suffix);
-                assertProbabilisticCommands(client, prefix);
-                assertJsonDocuments(client, prefix);
-            } finally {
-                deletePrefixedKeys(client, prefix);
-            }
+            assertEquals("PONG", text(client.command("PING")));
+            assertNotNull(client.command("FERRICSTORE.CAPABILITIES"));
         }
     }
 
@@ -500,65 +380,6 @@ final class FerricStoreIntegrationTest {
     }
 
     @Test
-    void nativeTransactionsAndPubSubUseIsolatedPersistentConnections() {
-        assumeIntegration();
-        assumeTrue(!isHttpIntegration(), "transactions and subscriptions require native TCP/TLS");
-
-        try (FerricStoreClient client = connectRaw()) {
-            String suffix = suffix();
-            String key = "{java-sdk:session:" + suffix + "}:transaction";
-            try (FerricStoreTransaction transaction = client.transaction(List.of(key))) {
-                transaction.command("SET", key, bytes("value"));
-                transaction.command("GET", key);
-                List<Object> results = transaction.execute();
-                assertEquals(2, results.size());
-                assertTrue(ok(results.get(0)));
-                assertEquals("value", text(results.get(1)));
-            }
-
-            String channel = "java-sdk:session:" + suffix + ":events";
-            try (FerricStorePubSub pubsub = client.pubsubSession()) {
-                pubsub.subscribe(channel);
-                assertEquals(1, client.publish(channel, "payload"));
-                PubSubMessage message = pubsub.getMessage(Duration.ofSeconds(5));
-                assertNotNull(message);
-                assertEquals("message", message.kind());
-                assertEquals(channel, message.channel());
-                assertEquals("payload", text(message.message()));
-            }
-        }
-    }
-
-    @Test
-    void shardChannelsAreANamespaceApartFromOrdinaryChannels() {
-        assumeIntegration();
-        assumeTrue(!isHttpIntegration(), "subscriptions require native TCP/TLS");
-
-        try (FerricStoreClient client = connectRaw()) {
-            String channel = "java-sdk:shard:" + suffix();
-            try (FerricStorePubSub pubsub = client.pubsubSession()) {
-                try {
-                    pubsub.ssubscribe(channel);
-                } catch (FerricStoreException error) {
-                    String message = String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT);
-                    assumeTrue(!message.contains("unknown command"), "server has no SSUBSCRIBE");
-                    throw error;
-                }
-                // PUBLISH never reaches a shard subscriber, so the first message is SPUBLISH's.
-                client.publish(channel, "plain");
-                assertEquals(1, client.spublish(channel, "shard"));
-                PubSubMessage message = pubsub.getMessage(Duration.ofSeconds(5));
-                assertNotNull(message);
-                assertEquals("smessage", message.kind());
-                assertEquals(channel, message.channel());
-                assertEquals("shard", text(message.message()));
-                pubsub.sunsubscribe(channel);
-                assertEquals(0, client.spublish(channel, "gone"));
-            }
-        }
-    }
-
-    @Test
     void everyCataloguedFlowCommandIsRecognizedByTheSelectedTransport() {
         assumeIntegration();
 
@@ -569,11 +390,7 @@ final class FerricStoreIntegrationTest {
                     client.command(command);
                 } catch (FerricStoreException error) {
                     String message = String.valueOf(error.getMessage()).toLowerCase(Locale.ROOT);
-                    boolean unknown = message.contains("unknown command");
-                    if (unknown && ADDED_IN_NEWER_SERVERS.contains(command)) {
-                        continue;
-                    }
-                    if (unknown
+                    if (message.contains("unknown command")
                             || message.contains("unsupported over stateless http")
                             || message.contains("unsupported_command")) {
                         rejected.add(command.wireName() + ": " + error.getMessage());
@@ -582,72 +399,6 @@ final class FerricStoreIntegrationTest {
             }
             assertTrue(rejected.isEmpty(), () -> "transport rejected Flow commands: " + rejected);
         }
-    }
-
-    private static void assertStringCommands(FerricStoreClient client, String prefix) {
-        String key = prefix + "string";
-        assertEquals(
-                true,
-                client.kv().set(key, "abc", SetOptions.builder().pxMilliseconds(60_000L).build()));
-        assertEquals("abc", client.kv().get(key, String.class));
-        assertEquals(1, client.kv().exists(key));
-        assertEquals("abc", text(client.kv().mget(List.of(key, prefix + "missing")).get(0)));
-        assertTrue(ok(client.command("MSET", prefix + "string2", "2", prefix + "string3", "3")));
-        assertEquals(1, number(client.command("MSETNX", prefix + "nx1", "1", prefix + "nx2", "2")));
-        assertEquals(1, client.kv().incr(prefix + "counter"));
-        assertEquals(5, client.kv().incrBy(prefix + "counter", 4));
-        assertEquals(4, client.kv().decr(prefix + "counter"));
-        assertEquals(2, client.kv().decrBy(prefix + "counter", 2));
-        assertTrue(Resp.decimal(client.command("INCRBYFLOAT", prefix + "float", "1.5")) >= 1.5);
-        assertEquals(3, number(client.command("APPEND", prefix + "append", "abc")));
-        assertEquals(3, number(client.command("STRLEN", prefix + "append")));
-        assertEquals("abc", text(client.command("GETSET", prefix + "append", "xyz")));
-        assertEquals("xy", text(client.command("GETRANGE", prefix + "append", 0, 1)));
-        assertEquals(3, number(client.command("SETRANGE", prefix + "append", 1, "Q")));
-        assertEquals("xQz", text(client.command("GETEX", prefix + "append", "PX", 60_000)));
-        assertTrue(client.kv().ttl(prefix + "append") >= 0);
-        assertTrue(number(client.command("PTTL", prefix + "append")) >= 0);
-        assertEquals(1, number(client.command("PERSIST", prefix + "append")));
-        assertTrue(client.kv().expire(prefix + "append", 60));
-        assertEquals(1, number(client.command("PEXPIRE", prefix + "append", 60_000)));
-        assertEquals(
-                1,
-                number(
-                        client.command(
-                                "EXPIREAT",
-                                prefix + "append",
-                                System.currentTimeMillis() / 1000 + 60)));
-        assertEquals(
-                1,
-                number(
-                        client.command(
-                                "PEXPIREAT",
-                                prefix + "append",
-                                System.currentTimeMillis() + 60_000)));
-        assertTrue(number(client.command("EXPIRETIME", prefix + "append")) >= 0);
-        assertTrue(number(client.command("PEXPIRETIME", prefix + "append")) >= 0);
-        assertEquals("string", client.kv().type(prefix + "append"));
-        assertEquals(1, number(client.command("SETNX", prefix + "setnx", "1")));
-        assertTrue(ok(client.command("SETEX", prefix + "setex", 60, "1")));
-        assertTrue(ok(client.command("PSETEX", prefix + "psetex", 60_000, "1")));
-        assertEquals(1, number(client.command("COPY", key, prefix + "copy", "REPLACE")));
-        assertTrue(ok(client.command("RENAME", prefix + "copy", prefix + "renamed")));
-        assertEquals(
-                1, number(client.command("RENAMENX", prefix + "renamed", prefix + "renamed-nx")));
-        assertNotNull(client.command("RANDOMKEY"));
-        assertFalse(client.kv().keys(prefix + "*").isEmpty());
-        assertNotNull(client.kv().scan("0", prefix + "*", 10L));
-        assertTrue(number(client.command("DBSIZE")) >= 1);
-        assertNotNull(client.command("OBJECT", "ENCODING", key));
-        assertFalse(list(client.command("OBJECT", "HELP")).isEmpty());
-        assertTrue(number(client.command("OBJECT", "FREQ", key)) >= 0);
-        assertTrue(number(client.command("OBJECT", "IDLETIME", key)) >= 0);
-        assertEquals(1, number(client.command("OBJECT", "REFCOUNT", key)));
-        assertEquals(0, number(client.command("WAIT", 0, 1)));
-        assertNotNull(client.command("WAITAOF", 0, 0, 1));
-        assertTrue(number(client.command("MEMORY", "USAGE", key)) >= 0);
-        assertEquals("1", text(client.command("GETDEL", prefix + "setnx")));
-        assertTrue(number(client.command("UNLINK", prefix + "nx1")) >= 0);
     }
 
     private static List<Object> flowCreateCommand(
@@ -664,253 +415,6 @@ final class FerricStoreIntegrationTest {
         command.add("PRIORITY");
         command.add(0);
         return command;
-    }
-
-    private static void assertHashCommands(FerricStoreClient client, String prefix) {
-        String key = prefix + "hash";
-        assertTrue(client.hash().hset(key, Map.of("field", "value", "count", "1")) >= 1);
-        assertEquals("value", text(client.hash().hget(key, "field")));
-        assertEquals("value", text(list(client.command("HMGET", key, "field", "none")).get(0)));
-        assertNotNull(client.hash().hgetall(key));
-        assertTrue(client.hash().hexists(key, "field"));
-        assertFalse(client.hash().hkeys(key).isEmpty());
-        assertFalse(list(client.command("HVALS", key)).isEmpty());
-        assertTrue(client.hash().hlen(key) >= 2);
-        assertEquals(3, client.hash().hincrBy(key, "count", 2));
-        assertTrue(Resp.decimal(client.command("HINCRBYFLOAT", key, "float", "1.25")) >= 1.25);
-        assertEquals(1, number(client.command("HSETNX", key, "new", "item")));
-        assertEquals(5, number(client.command("HSTRLEN", key, "field")));
-        assertNotNull(client.command("HRANDFIELD", key, 1, "WITHVALUES"));
-        assertNotNull(client.command("HSCAN", key, 0, "COUNT", 10));
-        assertNotNull(client.command("HEXPIRE", key, 60, "FIELDS", 1, "field"));
-        assertNotNull(client.command("HTTL", key, "FIELDS", 1, "field"));
-        assertNotNull(client.command("HPERSIST", key, "FIELDS", 1, "field"));
-        assertNotNull(client.command("HPEXPIRE", key, 60_000, "FIELDS", 1, "field"));
-        assertNotNull(client.command("HPTTL", key, "FIELDS", 1, "field"));
-        assertNotNull(client.command("HEXPIRETIME", key, "FIELDS", 1, "field"));
-        assertEquals(
-                "value",
-                text(
-                        list(client.command("HGETEX", key, "PX", 60_000, "FIELDS", 1, "field"))
-                                .get(0)));
-        assertTrue(number(client.command("HSETEX", key, 60, "temp", "1")) >= 0);
-        assertEquals("1", text(list(client.command("HGETDEL", key, "FIELDS", 1, "temp")).get(0)));
-        assertEquals(1, client.hash().hdel(key, "new"));
-    }
-
-    private static void assertListSetSortedSetCommands(FerricStoreClient client, String prefix) {
-        assertListCommands(client, prefix);
-        assertSetAndSortedSetCommands(client, prefix);
-    }
-
-    private static void assertListCommands(FerricStoreClient client, String prefix) {
-        String listKey = prefix + "list";
-        String listDst = prefix + "list-dst";
-        assertEquals(2, client.lists().lpush(listKey, "b", "a"));
-        assertEquals(3, client.lists().rpush(listKey, "c"));
-        assertFalse(client.lists().lrange(listKey, 0, -1).isEmpty());
-        assertEquals(3, client.lists().llen(listKey));
-        assertEquals("a", text(client.command("LINDEX", listKey, 0)));
-        assertTrue(ok(client.command("LSET", listKey, 1, "bb")));
-        assertEquals(1, number(client.command("LREM", listKey, 0, "bb")));
-        assertTrue(ok(client.command("LTRIM", listKey, 0, 1)));
-        assertEquals(0, number(client.command("LPOS", listKey, "a")));
-        assertTrue(number(client.command("LINSERT", listKey, "AFTER", "a", "aa")) >= 0);
-        assertNotNull(client.command("LMOVE", listKey, listDst, "LEFT", "RIGHT"));
-        assertNotNull(client.command("RPOPLPUSH", listDst, listKey));
-        assertTrue(number(client.command("LPUSHX", listKey, "left")) >= 1);
-        assertTrue(number(client.command("RPUSHX", listKey, "right")) >= 1);
-        assertNotNull(client.lists().blpop(List.of(listKey), 1));
-        assertTrue(client.lists().rpush(listKey, "block") >= 1);
-        assertNotNull(client.lists().brpop(List.of(listKey), 1));
-        assertTrue(client.lists().rpush(listKey, "move") >= 1);
-        assertNotNull(client.lists().blmove(listKey, listDst, "LEFT", "RIGHT", 1));
-        assertTrue(client.lists().rpush(listKey, "mpop") >= 1);
-        assertNotNull(client.lists().blmpop(1, List.of(listKey), "LEFT", 1));
-    }
-
-    private static void assertSetAndSortedSetCommands(FerricStoreClient client, String prefix) {
-        String setA = prefix + "set-a";
-        String setB = prefix + "set-b";
-        assertEquals(2, client.sets().sadd(setA, "a", "b"));
-        assertEquals(2, client.sets().sadd(setB, "b", "c"));
-        assertTrue(client.sets().sismember(setA, "a"));
-        assertFalse(client.sets().smembers(setA).isEmpty());
-        assertNotNull(client.command("SMISMEMBER", setA, "a", "z"));
-        assertEquals(2, number(client.command("SCARD", setA)));
-        assertNotNull(client.command("SRANDMEMBER", setA, 1));
-        assertNotNull(client.command("SDIFF", setA, setB));
-        assertNotNull(client.command("SINTER", setA, setB));
-        assertNotNull(client.command("SUNION", setA, setB));
-        assertTrue(number(client.command("SDIFFSTORE", prefix + "sdiff", setA, setB)) >= 0);
-        assertTrue(number(client.command("SINTERSTORE", prefix + "sinter", setA, setB)) >= 0);
-        assertTrue(number(client.command("SUNIONSTORE", prefix + "sunion", setA, setB)) >= 0);
-        assertTrue(number(client.command("SINTERCARD", 2, setA, setB, "LIMIT", 10)) >= 0);
-        assertTrue(number(client.command("SMOVE", setA, setB, "a")) >= 0);
-        assertNotNull(client.command("SSCAN", setB, 0, "COUNT", 10));
-        assertNotNull(client.command("SPOP", setB, 1));
-        assertTrue(client.sets().srem(setA, "b") >= 0);
-
-        String zset = prefix + "zset";
-        assertEquals(
-                3,
-                client.zset()
-                        .zadd(
-                                zset,
-                                List.of(
-                                        new ZAddMember(1, "a"),
-                                        new ZAddMember(2, "b"),
-                                        new ZAddMember(3, "c"))));
-        assertNotNull(client.zset().zscore(zset, "a"));
-        assertEquals(0, number(client.command("ZRANK", zset, "a")));
-        assertEquals(0, number(client.command("ZREVRANK", zset, "c")));
-        assertFalse(client.zset().zrange(zset, 0, -1).isEmpty());
-        assertNotNull(client.command("ZREVRANGE", zset, 0, -1));
-        assertEquals(3, number(client.command("ZCARD", zset)));
-        assertNotNull(client.command("ZINCRBY", zset, 1, "a"));
-        assertTrue(number(client.command("ZCOUNT", zset, "-inf", "+inf")) >= 3);
-        assertNotNull(client.command("ZRANDMEMBER", zset, 1, "WITHSCORES"));
-        assertNotNull(client.command("ZMSCORE", zset, "a", "none"));
-        assertNotNull(client.command("ZRANGEBYSCORE", zset, "-inf", "+inf"));
-        assertNotNull(client.command("ZREVRANGEBYSCORE", zset, "+inf", "-inf"));
-        assertNotNull(client.command("ZSCAN", zset, 0, "COUNT", 10));
-        assertEquals(1, client.zset().zrem(zset, "b"));
-        assertNotNull(client.command("ZPOPMIN", zset, 1));
-        assertNotNull(client.command("ZPOPMAX", zset, 1));
-    }
-
-    private static void assertStreamBitmapHllGeoCommands(
-            FerricStoreClient client, String prefix, String suffix) {
-        String stream = prefix + "stream";
-        String streamId = text(client.stream().xadd(stream, "*", Map.of("field", "value")));
-        assertTrue(client.stream().xlen(stream) >= 1);
-        assertFalse(client.stream().xrange(stream, "-", "+").isEmpty());
-        assertNotNull(client.command("XREVRANGE", stream, "+", "-"));
-        assertNotNull(client.stream().xread(Map.of(stream, "0-0"), 1, null));
-        assertNotNull(client.command("XINFO", "STREAM", stream));
-        String group = "group-" + suffix;
-        assertTrue(ok(client.command("XGROUP", "CREATE", stream, group, "0")));
-        assertNotNull(
-                client.stream().xreadgroup(group, "consumer", Map.of(stream, ">"), 1, null, false));
-        assertTrue(client.stream().xack(stream, group, streamId) >= 0);
-        assertTrue(number(client.command("XTRIM", stream, "MAXLEN", "~", 10)) >= 0);
-        assertTrue(number(client.command("XDEL", stream, streamId)) >= 0);
-
-        String bitmap = prefix + "bitmap";
-        assertEquals(0, client.bitmap().setbit(bitmap, 7, 1));
-        assertEquals(1, client.bitmap().getbit(bitmap, 7));
-        assertTrue(client.bitmap().bitcount(bitmap) >= 1);
-        assertTrue(number(client.command("BITPOS", bitmap, 1)) >= 0);
-        assertTrue(number(client.command("BITOP", "OR", prefix + "bitmap-out", bitmap)) >= 1);
-
-        String hll = prefix + "hll";
-        assertTrue(client.hyperloglog().pfadd(hll, "a", "b") >= 0);
-        assertTrue(client.hyperloglog().pfcount(hll) >= 1);
-        assertTrue(ok(client.command("PFMERGE", prefix + "hll-dst", hll)));
-
-        String geo = prefix + "geo";
-        assertEquals(
-                1,
-                client.geo().geoadd(geo, List.of(new GeoMember(13.361389, 38.115556, "palermo"))));
-        assertEquals(
-                1,
-                client.geo().geoadd(geo, List.of(new GeoMember(15.087269, 37.502669, "catania"))));
-        assertNotNull(client.geo().geopos(geo, "palermo"));
-        assertNotNull(client.command("GEODIST", geo, "palermo", "catania", "km"));
-        assertNotNull(client.command("GEOHASH", geo, "palermo"));
-        assertNotNull(
-                client.command("GEOSEARCH", geo, "FROMMEMBER", "palermo", "BYRADIUS", 200, "km"));
-        assertTrue(
-                number(
-                                client.command(
-                                        "GEOSEARCHSTORE",
-                                        prefix + "geo-dst",
-                                        geo,
-                                        "FROMMEMBER",
-                                        "palermo",
-                                        "BYRADIUS",
-                                        200,
-                                        "km"))
-                        >= 0);
-    }
-
-    private static void assertProbabilisticCommands(FerricStoreClient client, String prefix) {
-        String bloom = prefix + "bf";
-        assertTrue(client.bloom().reserve(bloom, 0.01, 100));
-        assertInstanceOf(Boolean.class, client.bloom().add(bloom, "a"));
-        assertEquals(2, client.bloom().madd(bloom, "b", "c").size());
-        assertInstanceOf(Boolean.class, client.bloom().exists(bloom, "a"));
-        assertNotNull(client.command("BF.MEXISTS", bloom, "a", "z"));
-        assertTrue(client.bloom().card(bloom) >= 1);
-        assertNotNull(client.bloom().info(bloom));
-
-        String cuckoo = prefix + "cf";
-        assertTrue(client.cuckoo().reserve(cuckoo, 100));
-        assertInstanceOf(Boolean.class, client.cuckoo().add(cuckoo, "a"));
-        assertInstanceOf(Boolean.class, client.cuckoo().addnx(cuckoo, "b"));
-        assertInstanceOf(Boolean.class, client.cuckoo().exists(cuckoo, "a"));
-        assertNotNull(client.command("CF.MEXISTS", cuckoo, "a", "z"));
-        assertTrue(client.cuckoo().count(cuckoo, "a") >= 0);
-        assertInstanceOf(Boolean.class, client.cuckoo().del(cuckoo, "a"));
-        assertNotNull(client.cuckoo().info(cuckoo));
-
-        String cmsA = prefix + "cms-a";
-        String cmsB = prefix + "cms-b";
-        String cmsProb = prefix + "cms-prob";
-        assertTrue(client.cms().initByDim(cmsA, 20, 4));
-        assertTrue(client.cms().initByDim(cmsB, 20, 4));
-        assertTrue(client.cms().initByProb(cmsProb, 0.01, 0.01));
-        assertFalse(client.cms().incrBy(cmsA, "a", 2).isEmpty());
-        assertFalse(client.cms().incrBy(cmsB, "a", 1).isEmpty());
-        assertEquals(2, client.cms().query(cmsA, "a", "b").size());
-        assertTrue(ok(client.command("CMS.MERGE", prefix + "cms-dst", 2, cmsA, cmsB)));
-        assertNotNull(client.cms().info(prefix + "cms-dst"));
-
-        String topk = prefix + "topk";
-        assertTrue(client.topk().reserve(topk, 3));
-        assertEquals(3, client.topk().add(topk, "a", "b", "a").size());
-        assertNotNull(client.command("TOPK.INCRBY", topk, "c", 2));
-        assertEquals(2, client.topk().query(topk, "a", "z").size());
-        assertNotNull(client.command("TOPK.LIST", topk, "WITHCOUNT"));
-        assertNotNull(client.command("TOPK.COUNT", topk, "a", "z"));
-        assertNotNull(client.topk().info(topk));
-
-        String tdigest = prefix + "tdigest";
-        String tdigestSrc = prefix + "tdigest-src";
-        assertTrue(client.tdigest().create(tdigest));
-        assertTrue(client.tdigest().add(tdigest, 1, 2, 3, 4));
-        assertEquals(1, client.tdigest().quantile(tdigest, 0.5).size());
-        assertNotNull(client.command("TDIGEST.CDF", tdigest, 2));
-        assertNotNull(client.command("TDIGEST.RANK", tdigest, 2));
-        assertNotNull(client.command("TDIGEST.REVRANK", tdigest, 2));
-        assertNotNull(client.command("TDIGEST.BYRANK", tdigest, 1));
-        assertNotNull(client.command("TDIGEST.BYREVRANK", tdigest, 1));
-        assertNotNull(client.command("TDIGEST.TRIMMED_MEAN", tdigest, "0.1", "0.9"));
-        assertNotNull(client.command("TDIGEST.MIN", tdigest));
-        assertNotNull(client.command("TDIGEST.MAX", tdigest));
-        assertNotNull(client.tdigest().info(tdigest));
-        assertTrue(client.tdigest().create(tdigestSrc));
-        assertTrue(client.tdigest().add(tdigestSrc, 5, 6));
-        assertTrue(
-                ok(
-                        client.command(
-                                "TDIGEST.MERGE",
-                                prefix + "tdigest-dst",
-                                2,
-                                tdigest,
-                                tdigestSrc,
-                                "OVERRIDE")));
-        assertTrue(ok(client.command("TDIGEST.RESET", tdigest)));
-    }
-
-    private static void assertJsonDocuments(FerricStoreClient client, String prefix) {
-        String first = prefix + "json-one";
-        String second = prefix + "json-two";
-        assertTrue(client.json().set(first, "$", Map.of("name", "Ada", "active", true)));
-        assertTrue(client.json().set(second, "$", Map.of("name", "Grace", "active", false)));
-        assertEquals("Ada", client.json().get(first, Map.class).get("name"));
-        assertEquals(2, client.json().mget(List.of(first, second), "$").size());
-        assertEquals(1, client.json().del(second, "$"));
     }
 
     private static void assertBatchFlowCommands(
@@ -1773,21 +1277,6 @@ final class FerricStoreIntegrationTest {
 
     private static byte[] bytes(String value) {
         return value.getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static void deletePrefixedKeys(FerricStoreClient client, String prefix) {
-        List<Object> keys = client.kv().keys(prefix + "*");
-        for (int start = 0; start < keys.size(); start += 64) {
-            deleteKeyRange(client, keys, start, Math.min(start + 64, keys.size()));
-        }
-    }
-
-    private static void deleteKeyRange(
-            FerricStoreClient client, List<Object> keys, int start, int end) {
-        List<Object> command = new ArrayList<>();
-        command.add("DEL");
-        command.addAll(keys.subList(start, end));
-        client.command(command);
     }
 
     private record ClaimedFlow(String id, String partitionKey, ClaimedItem job) {}

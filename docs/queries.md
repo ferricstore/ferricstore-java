@@ -11,7 +11,7 @@ import java.util.List;
 import java.util.Map;
 
 public class OrderSearch {
-    public static void main(String[] args) throws InterruptedException {
+    public static void main(String[] args) {
         try (FerricStoreClient client =
                 FerricStoreClient.connect("ferric://127.0.0.1:6388", new JsonCodec())) {
             for (int number = 1; number <= 3; number++) {
@@ -23,7 +23,6 @@ public class OrderSearch {
                         .build());
             }
 
-            Thread.sleep(1_500); // FerricStore finds new Flows a second later, ferricstore2 at once
             Map<String, Object> page = client.flowQuery(
                     "FROM runs WHERE partition_key = @customer AND type = 'shop-order' "
                             + "AND attribute.region = @region "
@@ -44,7 +43,7 @@ public class OrderSearch {
 }
 ```
 
-**FerricStore finds a change up to a second later**, in every query, list and count. ferricstore2 finds it at once. `client.get` shows the newest state on both, so decide about one Flow with that.
+`ferricstore2` reflects changes immediately in every query, list, count, and `client.get`.
 
 ## Ready-made ones
 

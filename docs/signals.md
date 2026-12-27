@@ -56,7 +56,7 @@ public class Payments {
 - **It is written down** in the Flow's [history](history.md), with its name and time.
 - **It can move the Flow**, with `transitionTo`. That needs `ifState`: the signal then counts only in that state, or in one of several. In any other state it throws a `FlowWrongStateException` and changes nothing.
 - **It can leave [named values](payloads-and-values.md#named-values)** for the next step, such as the receipt or the answer of a person.
-- **It can come once.** Give the event's own id as `idempotencyKey`, and the same signal a second time changes nothing. ferricstore2 answers it with `OK`. FerricStore looks at `ifState` first, so there it throws a `FlowWrongStateException` when the first one moved the Flow on. The same key with other content is refused.
+- **It can come once.** Give the event's own id as `idempotencyKey`, and the same signal a second time changes nothing and answers `OK`. The same key with other content is refused.
 
 The sender needs no lease and need not know which worker had the Flow. It does need the Flow's id and its partition, so put them in what you give to the other system, such as the metadata of the payment.
 
