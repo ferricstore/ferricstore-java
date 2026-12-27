@@ -51,7 +51,7 @@ Return `Outcomes.waitForChildren(children, waitState, success, failure)`, or bui
 
 | Setting | What it says | Unless you set it |
 | --- | --- | --- |
-| `children` | one `ChildSpec` for each: id, type, payload, and if you like a state, a start time, a partition | |
+| `children` | one `ChildSpec` for each: id, type, payload, and if you like a partition, named values and a time limit. A child starts in the state `queued` | |
 | `waitState` | the state the parent waits in; no worker should claim it | |
 | `success` | where the parent goes when the wait is over | |
 | `failure` | where it goes when a child failed and that counts | |

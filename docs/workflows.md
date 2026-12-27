@@ -68,7 +68,7 @@ A handler gets a `WorkflowContext` with the Flow, and returns one of these:
 | `Outcomes.release(reason)` | goes back to the queue with no try used up |
 | `Outcomes.waitForChildren(...)` | [starts children](children.md) and waits for them |
 
-An exception means `retry`. `null` writes nothing, and the Flow stays held until its lease ends, so always return an outcome.
+An exception means `retry`. `null` says nothing about what comes next, so the Flow ends as `failed`: this is a mistake, which [the checker](check.md) finds.
 
 To continue later, use the constructor, which takes a time:
 

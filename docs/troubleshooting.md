@@ -111,7 +111,7 @@ The Flow is in another state than the one you named. A Flow you have claimed is 
 ## A Flow is tried over and over
 
 - `Outcomes.release(reason)` without a time makes it ready at once, and the next round takes it again. Give a time.
-- A Flow went on after a durable step and has no handler for the step's target state: `no workflow handler for state ...`.
+- A Flow went on after a durable step and has no handler for the step's target state: `no workflow handler for state ...`. [The checker](check.md) finds such states.
 
 ## `native connection is closed`
 

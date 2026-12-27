@@ -170,7 +170,7 @@ The other way round you can lock yourself out: the server asks everybody to sign
 
 1. The worker connects again after the server was restarted.
 2. A deploy drains, and the platform waits long enough.
-3. Every handler may run twice.
+3. Every handler may run twice. [The checker](check.md) runs in your CI, and you looked at what it recommends.
 4. Every call to another system has a time limit.
 5. The retry policy is what you want, and somebody hears about failed Flows.
 6. `JsonCodec` everywhere, or the same other codec.

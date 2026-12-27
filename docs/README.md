@@ -24,6 +24,7 @@ New here? Read the [quickstart](quickstart.md), then [Concepts](concepts.md).
 | --- | --- |
 | find and count Flows | [Queries](queries.md) |
 | see what happened to one, and run it again | [History](history.md) |
+| find mistakes in a workflow before you run it | [Check a workflow](check.md) |
 | find out why something does not work | [Troubleshooting](troubleshooting.md) |
 
 ## Run it
