@@ -9,6 +9,12 @@ import java.nio.charset.StandardCharsets;
  * back as text ({@code "42"}), and a map as its JSON text. Use {@link JsonCodec} for structured
  * data.
  *
+ * <p>Maps, lists, arrays and records are written as JSON text with sorted map keys. Any Jackson
+ * modules on the classpath are registered automatically, and {@code java.time} values (as ISO-8601
+ * JSON strings) and {@link java.util.Optional} / primitive optionals (unwrapped, or {@code null}
+ * when empty) work even without extra modules. An object that Jackson cannot serialize fails with a
+ * {@link FerricStoreException} rather than falling back to {@code toString()}.
+ *
  * <p>Session tokens:
  *
  * <pre>{@code
@@ -31,9 +37,13 @@ public final class StringCodec implements Codec {
      * byte[] sent = new StringCodec().encode(42); // the text "42"
      * }</pre>
      *
-     * @param value the value to store. A {@code byte[]} is stored as it is, a map, a list, an array
-     *     or a record as JSON text, and anything else as {@code String.valueOf} writes it
+     * @param value the value to store. A {@code byte[]} or {@link java.nio.ByteBuffer} is stored as
+     *     it is; a map, a list, an array or a record as JSON text (supporting {@code java.time}
+     *     ISO-8601 values and {@link java.util.Optional} / primitive optionals); and anything else
+     *     as {@code String.valueOf} writes it
      * @return the bytes to store, or {@code null} for {@code null}
+     * @throws FerricStoreException if a map, list, array or record contains an object that Jackson
+     *     cannot serialize as JSON (rather than falling back to {@code toString()})
      */
     @Override
     public byte[] encode(Object value) {

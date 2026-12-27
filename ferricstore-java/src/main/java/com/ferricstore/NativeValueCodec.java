@@ -47,8 +47,8 @@ final class NativeValueCodec {
 
     /**
      * Decodes a response error payload, keeping the first occurrence of repeated map keys.
-     * FerricStore 0.12.26 repeats keys in its governance refusals: first the real code, then a
-     * general one.
+     * FerricStore up to 0.12.26 repeats keys in its governance refusals: first the real code, then
+     * a general one.
      */
     static Object decodeAllowingDuplicateMapKeys(byte[] encoded, int offset) {
         return decode(encoded, offset, true);

@@ -113,6 +113,8 @@ Every one of them is a `FerricStoreException`, so one `catch` in the loop of a w
 
 `getCause()` is the answer as the server sent it: a `NativeServerException` over TCP, or an `HttpCommandException` over HTTP. A refusal of any other kind is thrown as that answer itself, with the server's text as the message.
 
+Over the native protocol, `NativeProtocolException` reports a lost connection or a local refusal before anything is sent. In particular, the client enforces the server-advertised `limits.max_frame_bytes` (16 MiB by default, including the 24-byte frame header) locally before writing a request: an oversized request throws a `NativeProtocolException` with `delivery() == RequestDelivery.NOT_SENT` and leaves the shared connection open. When a `QueueWorker` or `WorkflowWorker` handler returns an oversized outcome, the worker catches that refusal and fails only the affected Flow instead of dropping the native connection.
+
 ```java
 Map<String, String> order = Map.of("item", "lamp");
 try {
@@ -144,6 +146,6 @@ When the connection breaks or a time limit ends, you do not know whether the com
 | `effectReserve`, `effectConfirm`, `budgetReserve` with the same key | answers the same |
 | everything that reads | reads |
 
-`HttpTransportException.delivery()` tells for HTTP whether the request was never sent, or may have arrived.
+`NativeProtocolException.delivery()` and `HttpTransportException.delivery()` tell whether the request was never sent (`RequestDelivery.NOT_SENT`), or may have arrived (`RequestDelivery.UNKNOWN`).
 
 What cannot be taken back is the work itself, such as a mail that was sent before the worker lost its connection. See [A step can run twice](concepts.md#a-step-can-run-twice).
