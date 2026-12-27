@@ -43,10 +43,7 @@ final class Movers {
             case "FerricStoreClient.startAndClaim" -> start(first, "initialState");
             case "Workflow.start" ->
                     finder.workflowsOf(Value.of(Syntax.receiver(call), null))
-                            .forEach(
-                                    each ->
-                                            flows.starts()
-                                                    .add(new Start(each, null, false, false)));
+                            .forEach(each -> flows.addStart(new Start(each, null, false, false)));
             case "FerricStoreClient.claimDue",
                     "FerricStoreClient.claimJobs",
                     "FerricStoreClient.reclaim",
