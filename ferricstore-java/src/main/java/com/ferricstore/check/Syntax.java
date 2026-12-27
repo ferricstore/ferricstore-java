@@ -84,8 +84,11 @@ final class Syntax {
                                 || select.getIdentifier().contentEquals("super"));
     }
 
+    /** {@code super}, and {@code Shop.super} for a method of an interface. */
     static boolean isSuper(Tree node) {
-        return node instanceof IdentifierTree name && name.getName().contentEquals("super");
+        return node instanceof IdentifierTree name && name.getName().contentEquals("super")
+                || node instanceof MemberSelectTree select
+                        && select.getIdentifier().contentEquals("super");
     }
 
     static List<? extends VariableTree> parametersOf(Tree function) {

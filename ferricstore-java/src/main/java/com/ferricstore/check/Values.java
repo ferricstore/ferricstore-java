@@ -37,11 +37,15 @@ final class Values {
     }
 
     Possible follow(Value given, int depth) {
+        return project.ask(() -> followed(given, depth));
+    }
+
+    private Possible followed(Value given, int depth) {
         if (given.entry() != null) {
             return Possible.only(given);
         }
         Tree node = Syntax.bare(given.tree());
-        if (node == null || depth > Project.MAX_DEPTH) {
+        if (node == null || project.isTooFar(depth)) {
             return Possible.UNKNOWN;
         }
         Value itself = given.with(node);

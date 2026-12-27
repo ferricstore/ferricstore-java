@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -56,6 +57,9 @@ import javax.lang.model.type.TypeMirror;
 final class Reader {
     /** How many functions that call each other are followed. */
     private static final int MAX_CALLS = 25;
+
+    /** How many functions are followed for one handler. */
+    private static final int MAX_FUNCTIONS = 10_000;
 
     /**
      * Methods of the context that move the Flow at once: where the state is among what they get.
@@ -138,6 +142,14 @@ final class Reader {
     private final Reading reading = new Reading();
     private final Map<Key, Followed> known = new HashMap<>();
     private final Deque<Key> active = new ArrayDeque<>();
+    private int followed;
+
+    /** The active functions that something in them comes back to. */
+    private final Set<Key> comesBack = new HashSet<>();
+
+    /** The functions without an end that wait for one of those. */
+    private final List<Key> open = new ArrayList<>();
+
     private final Map<Value, Object> summaries = new HashMap<>();
 
     private Reader(Project project, Guards guards) {
@@ -274,8 +286,17 @@ final class Reader {
         if (found != null) {
             return found;
         }
-        if (active.contains(key) || active.size() > MAX_CALLS) {
+        boolean isDeep = active.size() > MAX_CALLS;
+        Key begin = active.contains(key) ? key : isDeep ? around() : null;
+        if (begin != null) {
+            comesBack.add(begin);
             return new Followed(List.of(), null); // It calls itself: that adds nothing new.
+        }
+        followed = active.isEmpty() ? 1 : followed + 1;
+        if (isDeep || followed > MAX_FUNCTIONS) {
+            // One place for all that is too deep, so that it is no new way each time.
+            return new Followed(
+                    List.of(new Result(start, unread(run, active.getLast().node()))), null);
         }
         active.push(key);
         Frame frame = new Frame(run, root, way);
@@ -291,12 +312,48 @@ final class Reader {
             }
         }
         active.pop();
+        boolean isAround = comesBack.remove(key);
+        if (!comesBack.isEmpty() && frame.returns.isEmpty()) {
+            // It comes back to a function around it, and only that one can tell. Until then it is
+            // known to have no end, so that it is followed once.
+            open.add(key);
+        } else if (comesBack.isEmpty()) {
+            open.forEach(known::remove);
+            open.clear();
+            if (frame.returns.isEmpty() && isAround) {
+                // No code runs in a circle for ever: there is another one, which is not in the
+                // project.
+                frame.returns.add(new Result(start, unread(run, run.node())));
+            }
+        }
         found =
                 new Followed(
                         frame.returns.stream().distinct().toList(),
                         Point.join(failures.stream().distinct().toList()));
         known.put(key, found);
         return found;
+    }
+
+    /** The first call of a function that calls itself with something else each time, or null. */
+    private Key around() {
+        Map<Tree, Integer> times = new HashMap<>();
+        for (Key each : active) {
+            times.merge(each.node(), 1, Integer::sum);
+        }
+        Key first = null;
+        for (Key each : active) {
+            first = times.get(each.node()) > 2 ? each : first;
+        }
+        return first;
+    }
+
+    /** What is known of the answer of a function that is not followed, and where that is told. */
+    private List<Decision> unread(Function run, Tree place) {
+        TypeMirror answer =
+                program.element(run.node()) instanceof ExecutableElement method
+                        ? method.getReturnType()
+                        : program.type(run.node());
+        return Sdk.isOutcome(answer) ? List.of(Decision.of(Decision.Kind.UNREAD, place)) : PLAIN;
     }
 
     /** What the parameters around a function stand for, as far as that can change where it goes. */
@@ -369,6 +426,9 @@ final class Reader {
     }
 
     private Point statement(StatementTree node, Point here, Frame frame, String label) {
+        if (here == null) {
+            return null; // The condition before it only throws.
+        }
         frame.mayFail(here);
         return switch (node.getKind()) {
             case BLOCK -> block(((BlockTree) node).getStatements(), here, frame);

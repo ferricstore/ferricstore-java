@@ -575,6 +575,81 @@ final class CheckWaysTest {
     }
 
     @Test
+    void aMethodOfAnInterfaceThatAClassReplaces() {
+        String shop =
+                """
+                interface Shop {
+                    default Outcome pay(WorkflowContext ctx) { return Outcomes.transition("ship"); }
+                }
+                static class Till implements Shop {
+                    @Override
+                    public Outcome pay(WorkflowContext ctx) { return Shop.super.pay(ctx); }
+                }
+                """;
+        code(shop + agent("return new Till().pay(ctx);", state("ship", DONE)))
+                .finds()
+                .goes("think", "ship");
+    }
+
+    @Test
+    void anObjectThatHandsItsWorkToAnotherIsNoLoop() {
+        // The class of the other one is not in the project, so the only one there is it itself.
+        String shop =
+                """
+                interface Shop {
+                    Outcome pay(WorkflowContext ctx);
+                    int total(WorkflowContext ctx);
+                }
+                record Logged(Shop shop) implements Shop {
+                    @Override
+                    public Outcome pay(WorkflowContext ctx) { return shop.pay(ctx); }
+                    @Override
+                    public int total(WorkflowContext ctx) { return shop.total(ctx); }
+                }
+                static Shop shop = ServiceLoader.load(Shop.class).findFirst().orElseThrow();
+                """;
+        code(shop + agent("return shop.pay(ctx);")).finds().notChecked(1);
+        code(shop + agent("int total = shop.total(ctx);" + DONE))
+                .finds()
+                .goes("think", "completed")
+                .notChecked(0);
+    }
+
+    @Test
+    void methodsThatCallEachOtherLeaveNothingUnread() {
+        String methods =
+                """
+                static Outcome first(WorkflowContext ctx) {
+                    if (ctx.payload() == null) return Outcomes.complete(null);
+                    return second(ctx);
+                }
+                static Outcome second(WorkflowContext ctx) { return first(ctx); }
+                static Outcome longer(WorkflowContext ctx, String text) {
+                    if (ctx.payload() == null) return Outcomes.complete(text);
+                    return longer(ctx, text + "x");
+                }
+                """;
+        code(methods + agent("return first(ctx);")).goes("think", "completed").notChecked(0);
+        code(methods + agent("return longer(ctx, \"a\");"))
+                .goes("think", "completed")
+                .notChecked(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "while (stop()) System.gc();",
+                "for (; stop(); ) System.gc();",
+                "if (stop()) System.gc(); else System.gc();",
+                "do System.gc(); while (stop());",
+                "for (int i = 0; stop(); i++) System.gc();"
+            })
+    void aConditionThatOnlyThrows(String line) {
+        String stop = "static boolean stop() { throw new IllegalStateException(\"no\"); }\n";
+        code(stop + agent(line + DONE)).finds().goes("think", "");
+    }
+
+    @Test
     void aSwitchWithADefaultLeavesNothingOver() {
         String code =
                 agent(

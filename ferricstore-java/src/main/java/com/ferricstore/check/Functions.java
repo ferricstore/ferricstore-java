@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -27,6 +28,14 @@ import javax.lang.model.type.TypeMirror;
 final class Functions {
     private final Project project;
     private final Map<ExecutableElement, List<Tree>> callers = new HashMap<>();
+
+    /** The compiler is slow to answer these, and they are asked again and again. */
+    private final Map<Member, Optional<ExecutableElement>> implementations = new HashMap<>();
+
+    private final Map<Member, List<ExecutableElement>> choices = new HashMap<>();
+
+    /** A method, as it is called on something of a type. */
+    private record Member(TypeElement type, ExecutableElement method) {}
 
     Functions(Project project) {
         this.project = project;
@@ -131,23 +140,39 @@ final class Functions {
                 || project.index().hasLambdaFor(type)) {
             return null;
         }
+        List<ExecutableElement> found =
+                choices.computeIfAbsent(new Member(type, method), this::allOf);
+        return found.size() == 1 ? declared(found.get(0), owner) : null;
+    }
+
+    /** The code of a method in each class that something of this type may be of. */
+    private List<ExecutableElement> allOf(Member called) {
+        TypeElement type = called.type();
         List<ExecutableElement> found = new ArrayList<>();
         for (Map.Entry<TypeElement, ClassTree> each : program().classes().entrySet()) {
             TypeElement one = each.getKey();
             if (!one.getModifiers().contains(Modifier.ABSTRACT)
                     && one.getKind() != ElementKind.INTERFACE
                     && program().isSubclass(one, type)) {
-                ExecutableElement code = implementation(one, method);
+                ExecutableElement code = implementation(one, called.method());
                 if (code != null && !found.contains(code)) {
                     found.add(code);
                 }
             }
         }
-        return found.size() == 1 ? declared(found.get(0), owner) : null;
+        return found;
     }
 
     /** The method that runs when {@code method} is called on something of this class. */
     private ExecutableElement implementation(TypeElement type, ExecutableElement method) {
+        return implementations
+                .computeIfAbsent(
+                        new Member(type, method),
+                        each -> Optional.ofNullable(implementationOf(type, method)))
+                .orElse(null);
+    }
+
+    private ExecutableElement implementationOf(TypeElement type, ExecutableElement method) {
         for (Element each : program().elements().getAllMembers(type)) {
             if (each instanceof ExecutableElement one
                     && one.getSimpleName().equals(method.getSimpleName())

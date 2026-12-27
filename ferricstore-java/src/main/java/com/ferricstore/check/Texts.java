@@ -59,7 +59,11 @@ final class Texts {
     }
 
     private Names of(Value given, int depth) {
-        if (given.isUnknown() || depth > Project.MAX_DEPTH) {
+        return project.ask(() -> read(given, depth));
+    }
+
+    private Names read(Value given, int depth) {
+        if (given.isUnknown() || project.isTooFar(depth)) {
             return null;
         }
         Possible found = project.values().of(given);

@@ -99,6 +99,10 @@ final class Keys {
     }
 
     private Look look(Tree call, Scope around) {
+        return project.ask(() -> lookAt(call, around));
+    }
+
+    private Look lookAt(Tree call, Scope around) {
         Look look = new Look();
         look.gives(call, around);
         look.readArguments(call, around, 0);
@@ -123,7 +127,7 @@ final class Keys {
 
         void read(Value given, int depth) {
             Tree node = Syntax.bare(given.tree());
-            if (node == null || depth > Project.MAX_DEPTH) {
+            if (node == null || project.isTooFar(depth)) {
                 isOpen = true;
                 return;
             }
