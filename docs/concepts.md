@@ -144,14 +144,6 @@ What the server does promise is that a Flow *moves* once: one transition, one re
 
 How your objects become the bytes the server stores. `JsonCodec` turns maps, lists and records into JSON and is right for most programs. `RawCodec`, the default of `connect(url)`, takes bytes as they are. Every program that works on the same Flows needs the same codec. More in [Configuration](configuration.md#codecs).
 
-## Two servers
+## Server
 
-| | [FerricStore](https://github.com/ferricstore/ferricstore) | ferricstore2 |
-| --- | --- | --- |
-| Flows: queues, workflows, schedules, governance | yes | yes |
-| key-value, lists, streams, Pub/Sub, transactions, locks | yes | no |
-| handing a claimed Flow back (`release`, `drain`) | not in 0.12 | 0.2.11 or newer |
-| preferring partitions | not in 0.12 | 0.2.12 or newer |
-| runs [next to your program](embedded-node.md) as a child process | no | yes |
-
-A program that uses only Flows runs on either one. To move, it changes the address.
+This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.15`), a single-binary Rust server for Flows (queues, workflows, schedules, governance, push subscriptions, claim release/drain, and partition preferences). Run it as a standalone service or [next to your program](embedded-node.md) as a child process; switching between the two changes only the address.

@@ -6,8 +6,9 @@ import static com.ferricstore.IntegrationTestEnvironment.isHttpIntegration;
 import static com.ferricstore.IntegrationTestEnvironment.suffix;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import java.time.Duration;
@@ -54,8 +55,7 @@ final class FlowPushAndCompactCodecsIntegrationTest {
                             : client.valueMGet(List.of(loaded.payloadRef())).get(0);
             assertEquals(Map.of("seq", 0), loadedPayload);
 
-            // FLOW.QUERY exercises flow_query_result_v1 (0xA0) with polling for Elixir projection
-            // lag.
+            // FLOW.QUERY exercises flow_query_result_v1 (0xA0).
             List<FlowRecord> queried =
                     FlowQueryAwait.until(
                             () -> client.list(type, "queued", partition, 10),
@@ -72,7 +72,7 @@ final class FlowPushAndCompactCodecsIntegrationTest {
             List<Object> values = client.valueMGet(List.of(ref), 65_536L);
             assertEquals(List.of(Map.of("tag", tag)), values);
 
-            // COMPLETE_AND_CLAIM works both fused (ferricstore2) and via fallback (Elixir).
+            // Fused COMPLETE_AND_CLAIM on ferricstore2.
             List<ClaimedItem> firstBatch =
                     client.claimJobs(
                             ClaimDueOptions.builder(type, "cc-worker")
@@ -82,7 +82,7 @@ final class FlowPushAndCompactCodecsIntegrationTest {
                                     .build());
             assertEquals(2, firstBatch.size());
 
-            CompleteAndClaimResult fusedOrFallback =
+            CompleteAndClaimResult fused =
                     client.completeAndClaim(
                             CompleteAndClaimOptions.builder(
                                             ClaimDueOptions.builder(type, "cc-worker")
@@ -96,21 +96,21 @@ final class FlowPushAndCompactCodecsIntegrationTest {
                                                     .independent(true)
                                                     .returnOkOnSuccess(true)
                                                     .build())
+                                    .noFallback(true)
                                     .build());
-            assertFalse(fusedOrFallback.hasError());
-            assertEquals(2, fusedOrFallback.completed());
-            assertEquals(2, fusedOrFallback.claimed().size());
+            assertFalse(fused.hasError());
+            assertEquals(2, fused.completed());
+            assertEquals(2, fused.claimed().size());
 
             // Finish remaining 2 jobs.
             client.completeMany(
-                    CompleteManyOptions.builder(fusedOrFallback.claimed())
+                    CompleteManyOptions.builder(fused.claimed())
                             .partitionKey(partition)
                             .independent(true)
                             .returnOkOnSuccess(true)
                             .build());
 
-            // Push delivery: runs live when advertised (ferricstore2), or refuses locally on
-            // Elixir.
+            // Push delivery on ferricstore2.
             String pushType = "java-push-" + tag;
             PushSubscriptionOptions pushOptions =
                     PushSubscriptionOptions.builder(
@@ -121,50 +121,48 @@ final class FlowPushAndCompactCodecsIntegrationTest {
                             .initialCredits(2)
                             .maxBatch(2)
                             .build();
-            if (client.commandExecutor() instanceof NativeExecutor nativeExecutor
-                    && nativeExecutor.supportsPushDelivery()) {
-                try (FlowPushSubscription sub = client.openPushSubscription(pushOptions)) {
-                    List<CreateItem> pushItems =
-                            List.of(
-                                    new CreateItem("p-" + tag + "-1", Map.of("n", 1), partition),
-                                    new CreateItem("p-" + tag + "-2", Map.of("n", 2), partition),
-                                    new CreateItem("p-" + tag + "-3", Map.of("n", 3), partition));
-                    client.createMany(
-                            CreateManyOptions.builder(pushType, pushItems)
-                                    .partitionKey(partition)
-                                    .state("queued")
-                                    .build());
+            NativeExecutor nativeExecutor =
+                    assertInstanceOf(NativeExecutor.class, client.commandExecutor());
+            assertTrue(
+                    nativeExecutor.supportsPushDelivery(),
+                    "ferricstore2 must advertise push delivery");
+            try (FlowPushSubscription sub = client.openPushSubscription(pushOptions)) {
+                List<CreateItem> pushItems =
+                        List.of(
+                                new CreateItem("p-" + tag + "-1", Map.of("n", 1), partition),
+                                new CreateItem("p-" + tag + "-2", Map.of("n", 2), partition),
+                                new CreateItem("p-" + tag + "-3", Map.of("n", 3), partition));
+                client.createMany(
+                        CreateManyOptions.builder(pushType, pushItems)
+                                .partitionKey(partition)
+                                .state("queued")
+                                .build());
 
-                    Set<String> seen = new HashSet<>();
-                    while (seen.size() < 2) {
-                        List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(5));
-                        assertNotNull(batch);
-                        batch.forEach(item -> seen.add(item.id()));
-                        client.completeMany(
-                                CompleteManyOptions.builder(batch)
-                                        .partitionKey(partition)
-                                        .independent(true)
-                                        .returnOkOnSuccess(true)
-                                        .build());
-                    }
-                    sub.grantCredits(2);
-                    while (seen.size() < 3) {
-                        List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(5));
-                        assertNotNull(batch);
-                        batch.forEach(item -> seen.add(item.id()));
-                        client.completeMany(
-                                CompleteManyOptions.builder(batch)
-                                        .partitionKey(partition)
-                                        .independent(true)
-                                        .returnOkOnSuccess(true)
-                                        .build());
-                    }
-                    assertEquals(3, seen.size());
+                Set<String> seen = new HashSet<>();
+                while (seen.size() < 2) {
+                    List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(5));
+                    assertNotNull(batch);
+                    batch.forEach(item -> seen.add(item.id()));
+                    client.completeMany(
+                            CompleteManyOptions.builder(batch)
+                                    .partitionKey(partition)
+                                    .independent(true)
+                                    .returnOkOnSuccess(true)
+                                    .build());
                 }
-            } else {
-                assertThrows(
-                        FlowPushUnsupportedException.class,
-                        () -> client.openPushSubscription(pushOptions));
+                sub.grantCredits(2);
+                while (seen.size() < 3) {
+                    List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(5));
+                    assertNotNull(batch);
+                    batch.forEach(item -> seen.add(item.id()));
+                    client.completeMany(
+                            CompleteManyOptions.builder(batch)
+                                    .partitionKey(partition)
+                                    .independent(true)
+                                    .returnOkOnSuccess(true)
+                                    .build());
+                }
+                assertEquals(3, seen.size());
             }
         }
     }

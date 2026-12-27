@@ -4,26 +4,33 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_dir"
 
-image="${FERRICSTORE_IMAGE:-quay.io/ferricstore/ferricstore:0.12.19@sha256:91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d}"
+binary="$("$repo_dir/scripts/ensure-ferricstore2.sh")"
 scenario_list="${FERRICSTORE_BENCHMARK_SCENARIOS:-java21-native,java17-native,java21-http,java17-http,java21-http-msgpack,java17-http-msgpack}"
 output_dir="${FERRICSTORE_BENCHMARK_OUTPUT_DIR:-$repo_dir/target/workflow-benchmark-$(date -u +%Y%m%dT%H%M%SZ)}"
 samples="${FERRICSTORE_BENCHMARK_SAMPLES:-5}"
 username="sdk-http"
 password="sdk-http-secret"
-active_container=""
+active_pid=""
+active_work_dir=""
 
 cleanup() {
   status=$?
-  if [ -n "$active_container" ]; then
-    if [ "$status" -ne 0 ]; then
-      docker logs "$active_container" 2>/dev/null || true
+  if [ -n "$active_pid" ]; then
+    if [ "$status" -ne 0 ] && [ -n "$active_work_dir" ] && [ -f "$active_work_dir/stderr.log" ]; then
+      cat "$active_work_dir/stderr.log" >&2 || true
     fi
-    docker stop "$active_container" >/dev/null 2>&1 || true
+    kill "$active_pid" >/dev/null 2>&1 || true
+    wait "$active_pid" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$active_work_dir" ]; then
+    case "$active_work_dir" in
+      /tmp/ferricstore-java-workflow-benchmark.*) rm -rf "$active_work_dir" ;;
+    esac
   fi
 }
 trap cleanup EXIT
 
-for command in curl docker jq mise mvn; do
+for command in curl grep jq mise mvn sed; do
   command -v "$command" >/dev/null || {
     echo "$command is required" >&2
     exit 1
@@ -45,44 +52,66 @@ benchmark_classpath="$sdk_dependency_classpath:$example_dependency_classpath"
 
 start_server() {
   local server_label=$1
-  active_container="ferricstore-java-workflow-benchmark-${server_label}-$$"
-  docker run --detach --rm --name "$active_container" \
-    -p 127.0.0.1::6388 \
-    -p 127.0.0.1::8080 \
-    -e FERRICSTORE_PROTECTED_MODE=false \
-    -e FERRICSTORE_SHARD_COUNT=16 \
-    -e FERRICSTORE_FLOW_SCHEDULER_ENABLED=false \
-    -e FERRICSTORE_AUTH_RATE_LIMIT_MAX_ATTEMPTS=100000 \
-    -e FERRICSTORE_HTTP_ENABLED=true \
-    -e FERRICSTORE_HTTP_BIND=0.0.0.0 \
-    -e FERRICSTORE_HTTP_PORT=8080 \
-    -e FERRICSTORE_HTTP2_ENABLED=false \
-    -e FERRICSTORE_HTTP_TLS_ENABLED=false \
-    -e FERRICSTORE_HTTP_AUTH_CACHE_ENABLED=true \
-    -e FERRICSTORE_HTTP_AUTH_CACHE_TTL_MS=300000 \
-    -e FERRICSTORE_HTTP_AUTH_CACHE_MAX_ENTRIES=10000 \
-    "$image" >/dev/null
+  active_work_dir="$(mktemp -d /tmp/ferricstore-java-workflow-benchmark.XXXXXX)"
+  "$binary" \
+    --data-dir "$active_work_dir/data" \
+    --host 127.0.0.1 \
+    --port 0 \
+    --shards 16 \
+    --http-enabled true \
+    --http-bind 127.0.0.1 \
+    --http-port 0 \
+    --http-tls-enabled false \
+    --http-auth-cache-enabled true \
+    --http-auth-cache-ttl-ms 300000 \
+    --http-auth-cache-max-entries 10000 \
+    >"$active_work_dir/stdout.log" 2>"$active_work_dir/stderr.log" &
+  active_pid=$!
 
-  native_port="$(docker port "$active_container" 6388/tcp | awk -F: 'NR == 1 {print $NF}')"
-  http_port="$(docker port "$active_container" 8080/tcp | awk -F: 'NR == 1 {print $NF}')"
+  native_port=""
+  http_port=""
+  for _ in {1..120}; do
+    if ! kill -0 "$active_pid" >/dev/null 2>&1; then
+      echo "ferricstore2 exited before becoming ready for $server_label" >&2
+      exit 1
+    fi
+    if grep -q '^READY ' "$active_work_dir/stdout.log" 2>/dev/null; then
+      native_port="$(sed -n 's/^READY port=\([0-9]*\).*/\1/p' "$active_work_dir/stdout.log" | head -n 1)"
+      http_port="$(sed -n 's/^READY .*http_port=\([0-9]*\).*/\1/p' "$active_work_dir/stdout.log" | head -n 1)"
+      break
+    fi
+    sleep 0.1
+  done
+  if [ -z "$native_port" ] || [ -z "$http_port" ]; then
+    echo "ferricstore2 failed readiness for $server_label" >&2
+    exit 1
+  fi
   ready=false
-  for _ in {1..240}; do
-    shard_count="$(docker logs "$active_container" 2>&1 | grep -c 'is live after heartbeat quorum' || true)"
-    if [ "$shard_count" -ge 16 ] && curl --silent --fail "http://127.0.0.1:$http_port/health" >/dev/null 2>&1; then
+  for _ in {1..120}; do
+    if curl --silent --fail "http://127.0.0.1:$http_port/health" >/dev/null 2>&1; then
       ready=true
       break
     fi
-    sleep 0.25
+    sleep 0.1
   done
   if [ "$ready" != true ]; then
-    echo "FerricStore failed readiness for $server_label (ready shards: ${shard_count:-0})" >&2
+    echo "ferricstore2 HTTP endpoint failed readiness for $server_label" >&2
     exit 1
   fi
 }
 
 stop_server() {
-  docker stop "$active_container" >/dev/null
-  active_container=""
+  if [ -n "$active_pid" ]; then
+    kill "$active_pid" >/dev/null 2>&1 || true
+    wait "$active_pid" >/dev/null 2>&1 || true
+    active_pid=""
+  fi
+  if [ -n "$active_work_dir" ]; then
+    case "$active_work_dir" in
+      /tmp/ferricstore-java-workflow-benchmark.*) rm -rf "$active_work_dir" ;;
+    esac
+    active_work_dir=""
+  fi
 }
 
 verify_result() {
@@ -162,8 +191,11 @@ for ((sample = 1; sample <= samples; sample++)); do
     start_server "$scenario-$sample"
     sample_file="$output_dir/$scenario-sample-$sample.json"
     if [ "$transport" = "http" ]; then
-      docker exec "$active_container" bin/ferricstore rpc \
-        'case FerricstoreServer.Acl.set_user("sdk-http", ["on", "resetpass", ">sdk-http-secret", "resetkeys", "+@all", "~*", "&*"]) do :ok -> :ok; other -> raise "ACL bootstrap failed: #{inspect(other)}" end' >/dev/null
+      curl --silent --show-error --fail -u default: \
+        "http://127.0.0.1:$http_port/v1/commands" \
+        -H 'content-type: application/json' \
+        -d '{"commands":[["ACL","SETUSER","sdk-http","on",">sdk-http-secret","+@all","~*"]]}' \
+        >/dev/null
       env \
         FERRICSTORE_BENCHMARK_SKIP_BUILD=true \
         FERRICSTORE_BENCHMARK_CLASSPATH="$benchmark_classpath" \

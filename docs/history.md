@@ -70,7 +70,7 @@ A history holds up to 100,000 events unless the type's policy says otherwise, an
 
 ## Going back to an earlier state
 
-A Flow that failed is not lost. When the bug is fixed, `rewind` puts it back to an event of its history, and it runs again from there with the state and the payload it had then. Give the state you expect it to be in, such as `failed`, so you do not rewind one that somebody else has rewound already. The reason you give is kept in the history; FerricStore before 0.11.19 leaves it out.
+A Flow that failed is not lost. When the bug is fixed, `rewind` puts it back to an event of its history, and it runs again from there with the state and the payload it had then. Give the state you expect it to be in, such as `failed`, so you do not rewind one that somebody else has rewound already. The reason you give is kept in the history.
 
 - A Flow that a worker holds cannot be rewound.
 - A Flow that has a parent or [children](children.md) cannot either.
@@ -102,5 +102,3 @@ if (!events.isEmpty()) {
 ```
 
 `prompt-test` is the experiment, and `friendly` is one arm of it. Only a claim that names both gets the copies, so your ordinary workers never see them. `client.flowForks().get("prompt-test")` shows how each arm does, and `cancel` ends the copies that are still open.
-
-It needs ferricstore2, or FerricStore 0.12.25 or newer.

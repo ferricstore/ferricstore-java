@@ -2,8 +2,6 @@
 
 For work that must not get lost when a process dies: mails, orders, payments, video encoding, a pipeline of documents, an agent that waits for a person. Your Java code does the work. The server remembers every piece of it, hands it to one worker at a time, tries again when it fails, and gives it to the next worker when one goes away.
 
-The same client also reaches FerricStore's key-value commands: caches, locks, counters, streams.
-
 ```java
 import com.ferricstore.FerricStoreClient;
 import com.ferricstore.JsonCodec;
@@ -50,14 +48,9 @@ Java 17 or newer. Virtual threads for workers need Java 21.
 | `ferricstore-spring-boot-starter` | [Spring Boot](docs/spring-boot.md): inject the client, set it up in `application.yml` |
 | `ferricstore-spring-statemachine` | [Spring Statemachine](docs/spring-statemachine.md): let your state machine decide what comes next |
 
-## Two servers
+## Server
 
-| | Flows: queues, workflows, schedules | Key-value commands |
-| --- | --- | --- |
-| [ferricstore2](https://github.com/ferricstore/ferricstore2) | yes; also [inside your program](docs/embedded-node.md) | no |
-| [FerricStore](https://github.com/ferricstore/ferricstore) | yes | yes |
-
-The SDK talks to both, over TCP, TLS or [HTTP](docs/configuration.md#http).
+This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.15`), a single-binary Rust server for durable Flows (queues, workflows, schedules, governance, and push subscriptions). Run it standalone or [inside your program](docs/embedded-node.md), and connect over TCP, TLS, or [HTTP/1.1](docs/configuration.md#http).
 
 ## What is in the guides
 
@@ -67,7 +60,6 @@ The SDK talks to both, over TCP, TLS or [HTTP](docs/configuration.md#http).
 - **Find mistakes** in a workflow before it runs: [Check a workflow](docs/check.md)
 - **Look into it**: [Queries](docs/queries.md), [History](docs/history.md)
 - **Costs and permissions**: [Limits, budgets, circuits, approvals and effects](docs/governance.md)
-- **Data beside your Flows**: [Key-value stores](docs/key-value.md)
 - **Going live**: [Configuration](docs/configuration.md), [Production](docs/production.md)
 
 [All guides](docs/README.md). Every class and method has a comment with an example, which your editor shows; the [API documentation](docs/api/index.html) has the same.
@@ -85,7 +77,6 @@ In [ferricstore-examples](ferricstore-examples/src/main/java/com/ferricstore/exa
 | `ValueRefsExample` | values that several Flows share |
 | `LargePayloadsExample` | documents of several hundred kilobytes |
 | `SpringStateMachineWorkflowExample` | the rules of a Spring state machine |
-| `StoreUsageExample` | the key-value stores |
 
 ## Take part
 

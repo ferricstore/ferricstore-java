@@ -1,5 +1,6 @@
 package com.ferricstore;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -9,67 +10,102 @@ import org.junit.jupiter.api.Test;
 
 final class HttpIntegrationReleaseContractTest {
     private static final Path REPOSITORY = Path.of("..").toAbsolutePath().normalize();
-    private static final String RELEASE_IMAGE =
-            "quay.io/ferricstore/ferricstore:0.12.19@sha256:"
-                    + "91364b8a9f1e20fc530154068c9a0dedbf11b2d134b92692b258feeb784eff7d";
-    private static final String INTEGRATION_TESTS =
-            "-Dtest=FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,"
-                    + "FerricStoreCommandArgumentsIntegrationTest,"
-                    + "FerricStoreFlowArgumentsIntegrationTest,"
-                    + "FerricStoreConcurrencyIntegrationTest,"
-                    + "DurableStepRecoveryIntegrationTest";
+    private static final String FERRICSTORE2_VERSION = "0.2.15";
+    private static final String[] FERRICSTORE2_CHECKSUMS = {
+        "37864f9cf8dec43e931d04624c9edc54a7e101d4903fa6eb7cfab01432f4b28d",
+        "73c6ad5743bb9d234676bb400e32ca4fb057ee30ae1a4fdafb022389b0da961e",
+        "7caf21a2be2e09e9835d9aafe0f8ec8573987328b1c97f9ad93987b098742f6f",
+        "2576d1b453067dd47c78660c6e69a24f8ba109789d875fabe064433bf86aa061"
+    };
 
     @Test
-    void ciReleaseAndDocumentationRequireAuthenticatedTlsHttpIntegration() throws IOException {
-        String runner = repositoryFile("scripts/run-http-integration.sh");
-        String matrixRunner = repositoryFile("scripts/run-http-integration-matrix.sh");
-        assertImmutableFerricStoreImages(runner);
-        assertTrue(runner.contains(RELEASE_IMAGE));
+    void ciReleaseAndDocumentationRequirePinnedRustFerricStore2AndAuthenticatedTlsHttpIntegration()
+            throws IOException {
+        String ensureScript = repositoryFile("scripts/ensure-ferricstore2.sh");
+        assertTrue(ensureScript.contains(FERRICSTORE2_VERSION));
+        assertTrue(ensureScript.contains("FERRICSTORE_BINARY"));
+        for (String checksum : FERRICSTORE2_CHECKSUMS) {
+            assertTrue(
+                    ensureScript.contains(checksum),
+                    () -> "ensure-ferricstore2.sh is missing pinned SHA-256 " + checksum);
+        }
+
+        String nativeRunner = repositoryFile("scripts/run-native-integration.sh");
+        assertNoLegacyContainerImages(nativeRunner);
         for (String required :
                 new String[] {
-                    "FERRICSTORE_HTTP_TLS_ENABLED=true",
-                    "FERRICSTORE_HTTP_AUTH_CACHE_ENABLED=true",
-                    "FERRICSTORE_AUTH_RATE_LIMIT_MAX_ATTEMPTS=100000",
+                    "scripts/ensure-ferricstore2.sh",
+                    "FerricStoreIntegrationTest",
+                    "FerricStoreRewindReasonIntegrationTest",
+                    "FerricStoreFlowArgumentsIntegrationTest",
+                    "FerricStoreConcurrencyIntegrationTest",
+                    "DurableStepRecoveryIntegrationTest",
+                    "BigPayloadIntegrationTest",
+                    "ClaimPreferenceIntegrationTest",
+                    "FlowPushAndCompactCodecsIntegrationTest",
+                    "FlowReleaseIntegrationTest",
+                    "WorkerIntegrationTest",
+                    "FanoutExampleIntegrationTest",
+                    "LargePayloadsExampleIntegrationTest",
+                    "DocumentationProgramsTest"
+                }) {
+            assertTrue(
+                    nativeRunner.contains(required), () -> "native runner is missing " + required);
+        }
+
+        String runner = repositoryFile("scripts/run-http-integration.sh");
+        String matrixRunner = repositoryFile("scripts/run-http-integration-matrix.sh");
+        assertNoLegacyContainerImages(runner);
+        for (String required :
+                new String[] {
+                    "scripts/ensure-ferricstore2.sh",
+                    "--http-tls-enabled true",
+                    "--http-auth-cache-enabled true",
                     "FERRICSTORE_USERNAME",
                     "FERRICSTORE_PASSWORD",
                     "FERRICSTORE_CA_FILE",
-                    "@sha256:",
                     "chmod 700",
                     "chmod 600",
                     "rm -f \"$tls_dir/ca.key\"",
-                    "source=$tls_dir/server.key,target=/tls/server.key,readonly",
                     "sdk-http-denied",
-                    "ACL authorization probe unexpectedly allowed SET",
+                    "FLOW.CREATE",
+                    "noperm",
                     "unauthenticated HTTP request returned",
                     "FerricStoreIntegrationTest",
                     "FerricStoreRewindReasonIntegrationTest",
                     "FerricStoreFlowArgumentsIntegrationTest",
                     "FerricStoreConcurrencyIntegrationTest",
-                    "DurableStepRecoveryIntegrationTest"
+                    "DurableStepRecoveryIntegrationTest",
+                    "BigPayloadIntegrationTest",
+                    "ClaimPreferenceIntegrationTest",
+                    "FlowReleaseIntegrationTest",
+                    "WorkerIntegrationTest"
                 }) {
-            assertTrue(runner.contains(required), () -> "runner is missing " + required);
+            assertTrue(runner.contains(required), () -> "http runner is missing " + required);
         }
-        assertTrue(matrixRunner.contains("for version in h1 h2"));
         assertTrue(matrixRunner.contains("for format in json msgpack"));
-        assertTrue(matrixRunner.contains("FERRICSTORE_HTTP_VERSION=\"$version\""));
+        assertTrue(matrixRunner.contains("FERRICSTORE_HTTP_VERSION=\"h1\""));
+        assertFalse(matrixRunner.contains("h2"));
 
         for (String workflow :
                 new String[] {".github/workflows/test.yml", ".github/workflows/release.yml"}) {
             String contents = repositoryFile(workflow);
+            assertTrue(contents.contains("scripts/run-native-integration.sh"));
             assertTrue(contents.contains("scripts/run-http-integration-matrix.sh"));
-            assertTrue(contents.contains("@sha256:"));
-            assertTrue(contents.contains(RELEASE_IMAGE));
-            assertImmutableFerricStoreImages(contents);
+            assertNoLegacyContainerImages(contents);
+            assertFalse(contents.contains("docker compose"));
         }
 
-        String compose = repositoryFile("docker-compose.yml");
-        assertTrue(compose.contains(RELEASE_IMAGE));
-        assertImmutableFerricStoreImages(compose);
+        assertFalse(
+                Files.exists(REPOSITORY.resolve("docker-compose.yml")),
+                "legacy Elixir docker-compose.yml must be removed");
 
         String development = repositoryFile("docs/development.md");
+        assertTrue(development.contains("run-native-integration.sh"));
         assertTrue(development.contains("run-http-integration.sh"));
         assertTrue(development.contains("FERRICSTORE_CA_FILE"));
-        assertTrue(development.contains(RELEASE_IMAGE));
+        assertTrue(development.contains("ferricstore2"));
+        assertNoLegacyContainerImages(development);
     }
 
     @Test
@@ -107,10 +143,8 @@ final class HttpIntegrationReleaseContractTest {
                 }) {
             assertTrue(mise.contains(task), () -> "mise is missing " + task);
         }
-        assertTrue(
-                mise.contains(
-                        "export FERRICSTORE_WAIT_SECONDS=\"${FERRICSTORE_WAIT_SECONDS:-120}\""),
-                "candidate integration must tolerate a cold multi-shard OSS startup");
+        assertTrue(mise.contains("FERRICSTORE_CANDIDATE_BINARY"));
+        assertFalse(mise.contains("docker compose"));
 
         String releaseWorkflow = repositoryFile(".github/workflows/release.yml");
         String releaseValidation = job(releaseWorkflow, "  validate:\n", "  maven-central:\n");
@@ -122,7 +156,7 @@ final class HttpIntegrationReleaseContractTest {
         assertTrue(
                 releaseValidation.contains(
                         "if: matrix.java-version == 21\n        run: mvn -B -Pquality verify"));
-        assertTrue(releaseValidation.contains(INTEGRATION_TESTS));
+        assertTrue(releaseValidation.contains("scripts/run-native-integration.sh"));
         assertTrue(releaseValidation.contains("scripts/run-http-integration-matrix.sh"));
     }
 
@@ -157,10 +191,9 @@ final class HttpIntegrationReleaseContractTest {
                         REPOSITORY.resolve("docs/api/com/ferricstore/AsyncWorkflowHandler.html")));
     }
 
-    private static void assertImmutableFerricStoreImages(String contents) {
-        contents.lines()
-                .filter(line -> line.contains("quay.io/ferricstore/ferricstore:"))
-                .forEach(line -> assertTrue(line.contains("@sha256:"), line));
+    private static void assertNoLegacyContainerImages(String contents) {
+        assertFalse(contents.contains("quay.io/ferricstore/ferricstore"));
+        assertFalse(contents.contains("ghcr.io/ferricstore/ferricstore"));
     }
 
     private static String job(String workflow, String startMarker, String endMarker) {

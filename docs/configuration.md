@@ -22,7 +22,7 @@ public class Connect {
 
 | Address | It means |
 | --- | --- |
-| `ferric://host:6388` | the native protocol: the quickest, and the only one with push subscriptions, transactions and Pub/Sub |
+| `ferric://host:6388` | the native protocol: the quickest, and the one with push subscriptions |
 | `ferrics://host:6388` | the same over TLS |
 | `ferric://alice:secret@host:6388` | signed in as the user `alice` |
 | `https://host` | ordinary web requests, for a network where nothing else gets through, or for functions that live for one request |
@@ -33,7 +33,7 @@ The port without one in the address is 6388 for `ferric://` and `ferrics://`.
 
 ## Codecs
 
-A codec turns your objects into the bytes the server stores, and back. It is used for payloads, results, errors and named values, and for the values of the [key-value stores](key-value.md).
+A codec turns your objects into the bytes the server stores, and back. It is used for payloads, results, errors and named values.
 
 | Codec | It stores | You get back |
 | --- | --- | --- |
@@ -106,7 +106,7 @@ FerricStoreClient orders =
 | `maxConcurrentRequests` | 100 | how many requests at the same time; more of them wait |
 | `maxPendingRequests` | 1,000 | how many may wait. One more fails at once |
 | `redirects` | `ALWAYS` | whether to follow them |
-| `preferredVersion` | HTTP/1.1 | HTTP/2 helps when many requests run at the same time and your gateway speaks it |
+| `preferredVersion` | HTTP/1.1 | `ferricstore2` serves HTTP/1.1; set HTTP/2 only behind a gateway that speaks it |
 | `sslContext` | the certificates of the Java runtime | which certificates to trust |
 | `httpClient` | none | a `java.net.http.HttpClient` of yours, for example with a proxy. Its own settings count then |
 | `compact` | `false` | `true` sends MessagePack in place of JSON, which is smaller for bytes and large payloads |
@@ -116,7 +116,7 @@ FerricStoreClient orders =
 
 **Your credentials follow a redirect, also to another host.** Set `NEVER` when you do not trust every place the address can send you to. A gateway that redirects should answer 307 or 308: with 301, 302 or 303 the request may turn into a `GET` and lose its body.
 
-What HTTP cannot do is refused before anything is sent: push subscriptions, transactions, listening with Pub/Sub, `fetchOrCompute`, and commands about the connection itself. Claims that wait (`blockMs`) work.
+What HTTP cannot do is refused before anything is sent: push subscriptions and commands about the connection itself. Claims that wait (`blockMs`) work.
 
 ## Without waiting: the `Async` methods
 
@@ -132,11 +132,10 @@ A program can have many commands on the way at the same time without a thread fo
 | `runOnceAsync(...)` of a workflow worker | one [round of work](workflows.md#without-blocking-threads) |
 
 ```java
-CompletableFuture<Object> pens = client.commandAsync("GET", "stock:pen");
-CompletableFuture<Object> inks = client.commandAsync("GET", "stock:ink");
-CompletableFuture.allOf(pens, inks).join();
-byte[] left = (byte[]) pens.join(); // null when nothing is stored under this name
-System.out.println(left == null ? "unknown" : new String(left, StandardCharsets.UTF_8));
+CompletableFuture<Object> first = client.commandAsync("FLOW.GET", "order-1001");
+CompletableFuture<Object> second = client.commandAsync("FLOW.GET", "order-1002");
+CompletableFuture.allOf(first, second).join();
+System.out.println(first.join() == null ? "missing" : "found");
 ```
 
 Over the native protocol they share one connection, and a slow answer does not hold up the others. Over HTTP each is a request of its own, and more than `maxConcurrentRequests` wait their turn.
@@ -149,8 +148,8 @@ A failure arrives as a `CompletionException` with the real one as its cause. For
 
 ```java
 List<Object> answers = client.pipeline(List.of(
-        List.of("SET", "stock:pen", "12"),
-        List.of("SET", "stock:ink", "3")));
+        List.of("FLOW.GET", "order-1001"),
+        List.of("FLOW.GET", "order-1002")));
 ```
 
 The commands run in their order, and the answers come in the same order, not decoded. A refused command does not stop the ones after it, and the pipeline then throws the first refusal. Over the native protocol a request holds up to 1,024 commands, and no more than the server takes in one frame; a longer pipeline is divided. A command that waits on the server, such as a claim with `blockMs`, is sent by itself.

@@ -5,7 +5,6 @@ import static com.ferricstore.IntegrationTestEnvironment.connectJson;
 import static com.ferricstore.IntegrationTestEnvironment.suffix;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.time.Duration;
 import java.util.List;
@@ -127,17 +126,7 @@ final class FlowReleaseIntegrationTest {
 
     private static FerricStoreClient connect() {
         assumeIntegration();
-        FerricStoreClient client = connectJson();
-        try {
-            client.release(ReleaseOptions.builder("java-release-probe", "none", 0).build());
-        } catch (FerricStoreException answer) {
-            boolean unknown = String.valueOf(answer.getMessage()).contains("unknown command");
-            if (unknown) {
-                client.close();
-            }
-            assumeTrue(!unknown, "server has no FLOW.RELEASE");
-        }
-        return client;
+        return connectJson();
     }
 
     private static String create(FerricStoreClient client, String type, String name) {

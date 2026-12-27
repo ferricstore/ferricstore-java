@@ -2,7 +2,7 @@
 
 `ferricstore2` can run as a child process of your program: one binary, one data directory, no server to install or look after. It is used for desktop and command-line programs, for tests, and for services that are small today. Your program talks to it with this same SDK, so moving to a server of its own later changes the address and nothing else.
 
-It serves the Flow commands only, not the [key-value ones](key-value.md).
+It serves the full Flow command set (queues, workflows, schedules, governance, and push subscriptions).
 
 The SDK has no launcher of its own. Start the binary and read its port:
 

@@ -1,21 +1,22 @@
 package com.ferricstore;
 
 import static com.ferricstore.IntegrationTestEnvironment.assumeIntegration;
+import static com.ferricstore.IntegrationTestEnvironment.connectJson;
 import static com.ferricstore.IntegrationTestEnvironment.connectRaw;
 import static com.ferricstore.IntegrationTestEnvironment.isHttpIntegration;
 import static com.ferricstore.IntegrationTestEnvironment.suffix;
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -24,8 +25,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
 
 final class FerricStoreConcurrencyIntegrationTest {
@@ -33,57 +32,80 @@ final class FerricStoreConcurrencyIntegrationTest {
     private static final int HTTP_BLOCKERS = 16;
     private static final int ASYNC_OPERATIONS = 256;
     private static final int OPERATIONS = 1_024;
-    private static final Pattern BLOCKED_CLIENTS =
-            Pattern.compile("(?m)^blocked_clients:(\\d+)\\s*$");
 
     @Test
     void asyncSharedClientNeedsNoWaitingThreadPerRequest() throws Exception {
         assumeIntegration();
 
         String testId = suffix();
-        String counterKey = "java-sdk:async:{" + testId + "}:counter";
+        String type = "java-sdk-async-" + testId;
+        String partition = "java-sdk:async:" + testId;
         try (FerricStoreClient client = connectRaw()) {
-            client.command("DEL", counterKey);
-            List<CompletableFuture<Object>> echoes = new ArrayList<>(ASYNC_OPERATIONS);
+            List<CompletableFuture<Object>> creates = new ArrayList<>(ASYNC_OPERATIONS);
             for (int operation = 0; operation < ASYNC_OPERATIONS; operation++) {
-                echoes.add(client.commandAsync("ECHO", bytes("async-" + testId + '-' + operation)));
+                String flowId = "async-" + testId + '-' + operation;
+                creates.add(
+                        client.commandAsync(
+                                "FLOW.CREATE",
+                                flowId,
+                                "TYPE",
+                                type,
+                                "STATE",
+                                "queued",
+                                "PARTITION",
+                                partition,
+                                "PAYLOAD",
+                                bytes("payload-" + testId + '-' + operation)));
             }
-            CompletableFuture.allOf(echoes.toArray(CompletableFuture[]::new))
+            CompletableFuture.allOf(creates.toArray(CompletableFuture[]::new))
                     .get(30, TimeUnit.SECONDS);
-            for (int operation = 0; operation < ASYNC_OPERATIONS; operation++) {
-                assertBytesEqual(
-                        bytes("async-" + testId + '-' + operation), echoes.get(operation).join());
-            }
 
-            List<CompletableFuture<Object>> increments = new ArrayList<>(ASYNC_OPERATIONS);
+            List<CompletableFuture<Object>> reads = new ArrayList<>(ASYNC_OPERATIONS);
             for (int operation = 0; operation < ASYNC_OPERATIONS; operation++) {
-                increments.add(client.commandAsync("INCR", counterKey));
+                String flowId = "async-" + testId + '-' + operation;
+                reads.add(client.commandAsync("FLOW.GET", flowId, "PARTITION", partition));
             }
-            CompletableFuture.allOf(increments.toArray(CompletableFuture[]::new))
+            CompletableFuture.allOf(reads.toArray(CompletableFuture[]::new))
                     .get(30, TimeUnit.SECONDS);
-            Set<Long> values = new HashSet<>();
-            increments.forEach(result -> values.add(Resp.number(result.join())));
-            assertEquals(ASYNC_OPERATIONS, values.size());
-            assertEquals(ASYNC_OPERATIONS, Resp.number(client.command("GET", counterKey)));
-            client.command("DEL", counterKey);
+            for (int operation = 0; operation < ASYNC_OPERATIONS; operation++) {
+                FlowRecord record =
+                        Resp.optionalRecord(reads.get(operation).join(), client.codec());
+                assertNotNull(record);
+                assertEquals("async-" + testId + '-' + operation, record.id());
+                assertEquals("queued", record.state());
+            }
         }
     }
 
     @Test
-    void oneSharedClientCorrelatesConcurrentResponsesAndPreservesAtomicUpdates() throws Exception {
+    void oneSharedClientCorrelatesConcurrentResponsesAndPreservesAtomicClaims() throws Exception {
         assumeIntegration();
 
         String testId = suffix();
-        String counterKey = "java-sdk:concurrency:{" + testId + "}:counter";
+        String type = "java-sdk-concurrency-" + testId;
+        String partition = "java-sdk:concurrency:" + testId;
         ExecutorService callers = Executors.newFixedThreadPool(CONCURRENCY);
         CountDownLatch ready = new CountDownLatch(CONCURRENCY);
         CountDownLatch start = new CountDownLatch(1);
         AtomicInteger active = new AtomicInteger();
         AtomicInteger maximumActive = new AtomicInteger();
 
-        try (FerricStoreClient client = connectRaw()) {
-            client.command("DEL", counterKey);
-            List<Future<Long>> results = new ArrayList<>(OPERATIONS);
+        try (FerricStoreClient client = connectJson()) {
+            List<CreateItem> batch = new ArrayList<>(256);
+            for (int operation = 0; operation < OPERATIONS; operation++) {
+                batch.add(
+                        new CreateItem("flow-" + testId + '-' + operation, Map.of("n", operation)));
+                if (batch.size() == 256 || operation == OPERATIONS - 1) {
+                    client.createMany(
+                            CreateManyOptions.builder(type, batch)
+                                    .partitionKey(partition)
+                                    .state("queued")
+                                    .build());
+                    batch.clear();
+                }
+            }
+
+            List<Future<String>> results = new ArrayList<>(OPERATIONS);
             for (int operation = 0; operation < OPERATIONS; operation++) {
                 int id = operation;
                 results.add(
@@ -96,10 +118,23 @@ final class FerricStoreConcurrencyIntegrationTest {
                                     int current = active.incrementAndGet();
                                     maximumActive.accumulateAndGet(current, Math::max);
                                     try {
-                                        byte[] expected = bytes("echo-" + testId + "-" + id);
-                                        assertBytesEqual(
-                                                expected, client.command("ECHO", expected));
-                                        return Resp.number(client.command("INCR", counterKey));
+                                        String expectedId = "flow-" + testId + '-' + id;
+                                        FlowRecord fetched = client.get(expectedId, partition);
+                                        assertNotNull(fetched);
+                                        assertEquals(expectedId, fetched.id());
+                                        List<ClaimedItem> claimed =
+                                                client.claimJobs(
+                                                        ClaimDueOptions.builder(
+                                                                        type,
+                                                                        "worker-" + testId + '-'
+                                                                                + id)
+                                                                .state("queued")
+                                                                .partitionKey(partition)
+                                                                .limit(1)
+                                                                .leaseMs(60_000)
+                                                                .build());
+                                        assertEquals(1, claimed.size());
+                                        return claimed.get(0).id();
                                     } finally {
                                         active.decrementAndGet();
                                     }
@@ -110,18 +145,13 @@ final class FerricStoreConcurrencyIntegrationTest {
                     ready.await(10, TimeUnit.SECONDS), "concurrent callers did not become ready");
             start.countDown();
 
-            Set<Long> increments = new HashSet<>();
-            for (Future<Long> result : results) {
-                increments.add(result.get(30, TimeUnit.SECONDS));
+            Set<String> claimedIds = new HashSet<>(OPERATIONS);
+            for (Future<String> result : results) {
+                claimedIds.add(result.get(60, TimeUnit.SECONDS));
             }
 
             assertTrue(maximumActive.get() > 1, "requests never overlapped at the shared client");
-            assertEquals(OPERATIONS, increments.size());
-            assertEquals(1L, increments.stream().mapToLong(Long::longValue).min().orElseThrow());
-            assertEquals(
-                    OPERATIONS, increments.stream().mapToLong(Long::longValue).max().orElseThrow());
-            assertEquals(OPERATIONS, Resp.number(client.command("GET", counterKey)));
-            client.command("DEL", counterKey);
+            assertEquals(OPERATIONS, claimedIds.size());
         } finally {
             callers.shutdownNow();
             assertTrue(callers.awaitTermination(10, TimeUnit.SECONDS));
@@ -134,20 +164,20 @@ final class FerricStoreConcurrencyIntegrationTest {
         assumeTrue(isHttpIntegration(), "server-side HTTP concurrency test");
 
         String testId = suffix();
-        List<String> keys = new ArrayList<>(HTTP_BLOCKERS);
+        List<String> types = new ArrayList<>(HTTP_BLOCKERS);
         for (int index = 0; index < HTTP_BLOCKERS; index++) {
-            keys.add("java-sdk:concurrency:http:block:" + testId + ':' + index);
+            types.add("java-sdk-http-block-" + testId + '-' + index);
         }
         ExecutorService callers = Executors.newFixedThreadPool(HTTP_BLOCKERS);
         CountDownLatch ready = new CountDownLatch(HTTP_BLOCKERS);
         CountDownLatch start = new CountDownLatch(1);
 
-        try (FerricStoreClient shared = connectRaw();
-                FerricStoreClient observer = connectRaw()) {
-            observer.command(commandWithKeys("DEL", keys));
-            long initialBlocked = blockedClientCount(observer);
-            List<Future<Object>> blocked = new ArrayList<>(HTTP_BLOCKERS);
-            for (String key : keys) {
+        try (FerricStoreClient shared = connectJson();
+                FerricStoreClient observer = connectJson()) {
+            List<Future<List<ClaimedItem>>> blocked = new ArrayList<>(HTTP_BLOCKERS);
+            for (int index = 0; index < HTTP_BLOCKERS; index++) {
+                String flowType = types.get(index);
+                String worker = "http-blocker-" + testId + '-' + index;
                 blocked.add(
                         callers.submit(
                                 () -> {
@@ -155,28 +185,39 @@ final class FerricStoreConcurrencyIntegrationTest {
                                     if (!start.await(10, TimeUnit.SECONDS)) {
                                         throw new AssertionError("concurrent start gate timed out");
                                     }
-                                    return shared.command("BLPOP", key, 10);
+                                    return shared.claimJobs(
+                                            ClaimDueOptions.builder(flowType, worker)
+                                                    .state("queued")
+                                                    .limit(1)
+                                                    .blockMs(10_000)
+                                                    .build());
                                 }));
             }
 
             assertTrue(ready.await(10, TimeUnit.SECONDS), "HTTP callers did not become ready");
             start.countDown();
-            awaitBlockedClientCount(
-                    observer, initialBlocked + HTTP_BLOCKERS, Duration.ofSeconds(5));
+            Thread.sleep(300);
+            for (Future<List<ClaimedItem>> waiter : blocked) {
+                assertFalse(waiter.isDone(), "blocking HTTP claim completed before work existed");
+            }
 
-            for (int index = 0; index < HTTP_BLOCKERS; index++) {
-                assertEquals(
-                        1L,
-                        Resp.number(
-                                observer.command(
-                                        "RPUSH", keys.get(index), bytes("release-" + index))));
+            // Release in reverse order so a serialized client stalls behind blocker 0's 10s wait.
+            for (int index = HTTP_BLOCKERS - 1; index >= 1; index--) {
+                String flowId = "release-" + testId + '-' + index;
+                observer.create(
+                        CreateOptions.builder(flowId, types.get(index)).state("queued").build());
+                List<ClaimedItem> claimed = blocked.get(index).get(4, TimeUnit.SECONDS);
+                assertEquals(1, claimed.size());
+                assertEquals(flowId, claimed.get(0).id());
             }
-            for (int index = 0; index < HTTP_BLOCKERS; index++) {
-                List<Object> response = Resp.list(blocked.get(index).get(5, TimeUnit.SECONDS));
-                assertBytesEqual(bytes(keys.get(index)), response.get(0));
-                assertBytesEqual(bytes("release-" + index), response.get(1));
-            }
-            observer.command(commandWithKeys("DEL", keys));
+            assertFalse(blocked.get(0).isDone(), "first blocker completed before its Flow existed");
+
+            String firstFlowId = "release-" + testId + "-0";
+            observer.create(
+                    CreateOptions.builder(firstFlowId, types.get(0)).state("queued").build());
+            List<ClaimedItem> firstClaimed = blocked.get(0).get(4, TimeUnit.SECONDS);
+            assertEquals(1, firstClaimed.size());
+            assertEquals(firstFlowId, firstClaimed.get(0).id());
         } finally {
             callers.shutdownNow();
             assertTrue(callers.awaitTermination(10, TimeUnit.SECONDS));
@@ -189,80 +230,65 @@ final class FerricStoreConcurrencyIntegrationTest {
         assumeFalse(isHttpIntegration(), "native lane behavior does not apply to HTTP");
 
         String testId = suffix();
-        String blockedKey = "java-sdk:concurrency:block:" + testId;
-        String independentKey = keyOnDifferentLane(blockedKey, testId);
+        String blockedType = "java-sdk-native-block-" + testId;
+        String blockedWorker = "worker-block-" + testId;
+        String independentFlowId = flowIdOnDifferentLane(blockedWorker, testId);
         ExecutorService callers = Executors.newFixedThreadPool(2);
 
-        try (FerricStoreClient shared = connectRaw();
-                FerricStoreClient observer = connectRaw()) {
-            observer.command("DEL", blockedKey, independentKey);
-            long initialBlocked = blockedClientCount(observer);
-            Future<Object> blocked =
-                    callers.submit(() -> shared.lists().blpop(List.of(blockedKey), 10));
+        try (FerricStoreClient shared = connectJson();
+                FerricStoreClient observer = connectJson()) {
+            Future<List<ClaimedItem>> blocked =
+                    callers.submit(
+                            () ->
+                                    shared.claimJobs(
+                                            ClaimDueOptions.builder(blockedType, blockedWorker)
+                                                    .state("queued")
+                                                    .limit(1)
+                                                    .blockMs(10_000)
+                                                    .build()));
 
-            awaitBlockedClientCount(observer, initialBlocked + 1, Duration.ofSeconds(5));
-            Future<Object> independent =
-                    callers.submit(() -> shared.command("SET", independentKey, bytes("ready")));
+            Thread.sleep(200);
+            Future<FlowRecord> independent =
+                    callers.submit(
+                            () -> {
+                                shared.create(
+                                        CreateOptions.builder(
+                                                        independentFlowId,
+                                                        "java-sdk-independent-" + testId)
+                                                .state("queued")
+                                                .build());
+                                return shared.get(independentFlowId, null);
+                            });
 
-            assertTrue(CommandArgs.ok(independent.get(2, TimeUnit.SECONDS)));
+            FlowRecord record = independent.get(2, TimeUnit.SECONDS);
+            assertNotNull(record);
+            assertEquals(independentFlowId, record.id());
             assertFalse(blocked.isDone(), "blocking lane completed before it was released");
-            assertEquals(1L, Resp.number(observer.command("LPUSH", blockedKey, bytes("release"))));
 
-            List<Object> response = Resp.list(blocked.get(5, TimeUnit.SECONDS));
-            assertBytesEqual(bytes(blockedKey), response.get(0));
-            assertBytesEqual(bytes("release"), response.get(1));
-            observer.command("DEL", blockedKey, independentKey);
+            String releaseId = "release-" + testId;
+            observer.create(CreateOptions.builder(releaseId, blockedType).state("queued").build());
+            List<ClaimedItem> response = blocked.get(5, TimeUnit.SECONDS);
+            assertEquals(1, response.size());
+            assertEquals(releaseId, response.get(0).id());
         } finally {
             callers.shutdownNow();
             assertTrue(callers.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 
-    private static String keyOnDifferentLane(String blockedKey, String testId) {
-        int blockedLane = lane(blockedKey);
+    private static String flowIdOnDifferentLane(String blockedRoute, String testId) {
+        int blockedLane = lane(blockedRoute);
         for (int candidate = 0; candidate < 1_000; candidate++) {
-            String key = "java-sdk:concurrency:independent:" + testId + ':' + candidate;
-            if (lane(key) != blockedLane) {
-                return key;
+            String flowId = "java-sdk:concurrency:independent:" + testId + ':' + candidate;
+            if (lane(flowId) != blockedLane) {
+                return flowId;
             }
         }
-        throw new AssertionError("could not construct a key on a different native lane");
+        throw new AssertionError("could not construct a Flow ID on a different native lane");
     }
 
-    private static int lane(String key) {
-        return 1 + Math.floorMod(key.hashCode(), 32);
-    }
-
-    private static List<Object> commandWithKeys(String command, List<String> keys) {
-        List<Object> args = new ArrayList<>(keys.size() + 1);
-        args.add(command);
-        args.addAll(keys);
-        return args;
-    }
-
-    private static void awaitBlockedClientCount(
-            FerricStoreClient observer, long expected, Duration timeout) throws Exception {
-        long deadline = System.nanoTime() + timeout.toNanos();
-        while (System.nanoTime() < deadline) {
-            if (blockedClientCount(observer) >= expected) {
-                return;
-            }
-            Thread.sleep(10);
-        }
-        assertTrue(
-                blockedClientCount(observer) >= expected,
-                "native blocking request did not reach FerricStore");
-    }
-
-    private static long blockedClientCount(FerricStoreClient client) {
-        Matcher matcher = BLOCKED_CLIENTS.matcher(client.serverInfo("clients"));
-        assertTrue(matcher.find(), "INFO clients did not contain blocked_clients");
-        return Long.parseLong(matcher.group(1));
-    }
-
-    private static void assertBytesEqual(byte[] expected, Object actual) {
-        assertTrue(actual instanceof byte[], "expected a binary response");
-        assertArrayEquals(expected, (byte[]) actual);
+    private static int lane(String routeKey) {
+        return 1 + Math.floorMod(routeKey.hashCode(), 32);
     }
 
     private static byte[] bytes(String value) {

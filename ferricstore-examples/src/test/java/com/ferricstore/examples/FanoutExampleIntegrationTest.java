@@ -13,7 +13,7 @@ import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
-/** Runs the documented fan-out example against a live server (fan-in needs 0.11.19+). */
+/** Runs the documented fan-out example against a live ferricstore2 server. */
 final class FanoutExampleIntegrationTest {
     @Test
     void imageWaitsForBothResizesAndReadsTheirResults() {

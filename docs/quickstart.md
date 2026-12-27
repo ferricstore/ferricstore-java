@@ -8,9 +8,7 @@ You need Java 17 or newer.
 
 ## 1. Start a server
 
-There are two, and this SDK talks to both. For this page either is fine.
-
-**ferricstore2** has Flows only (queues, workflows, schedules). It is one program, to download and start:
+[ferricstore2](https://github.com/ferricstore/ferricstore2) is a single-binary Rust server for durable Flows (queues, workflows, schedules, and governance). Download and start `v0.2.15`:
 
 ```bash
 VERSION=0.2.15 PLATFORM=darwin-arm64  # or darwin-x64, linux-x64, linux-arm64
@@ -18,16 +16,7 @@ curl -L https://github.com/ferricstore/ferricstore2/releases/download/v$VERSION/
 ./ferricstore2-v$VERSION-$PLATFORM/ferricstore2 --data-dir ./flows
 ```
 
-It is ready when it prints `READY port=6388`. From ferricstore2 0.2.14 on, `npx @ferricstore/ferricstore2 --data-dir ./flows` does the same.
-
-**FerricStore** has Flows, and key-value commands too. With Docker:
-
-```bash
-docker run --rm -p 127.0.0.1:6388:6388 -e FERRICSTORE_PROTECTED_MODE=false \
-  quay.io/ferricstore/ferricstore:0.12.27
-```
-
-Both listen on port 6388. `FERRICSTORE_PROTECTED_MODE=false` lets clients in without a password: use it on your own machine only.
+It is ready when it prints `READY port=6388` (listening on `127.0.0.1:6388`). You can also start it with `npx @ferricstore/ferricstore2 --data-dir ./flows`, or run it [embedded inside your program](embedded-node.md).
 
 ## 2. Add the SDK
 
