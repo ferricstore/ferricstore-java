@@ -37,6 +37,7 @@ import com.sun.source.tree.YieldTree;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -909,7 +910,10 @@ final class Reader {
         if (MOVES.containsKey(name)) {
             return move(node, MOVES.get(name), here, frame);
         }
-        boolean isDone = !name.isEmpty() && !method.getModifiers().contains(Modifier.ABSTRACT);
+        boolean isDone =
+                method != null
+                        && !name.isEmpty()
+                        && !method.getModifiers().contains(Modifier.ABSTRACT);
         Function run = isDone ? null : project.functions().callee(node, frame.scope(), 0);
         if (run != null) {
             return own(run, node, here, given, frame);
@@ -997,9 +1001,8 @@ final class Reader {
             }
             for (Function each : functionsGiven(method, place, Value.of(argument, frame.scope()))) {
                 List<List<Decision>> passed =
-                        Syntax.parametersOf(each.node()).stream()
-                                .map(name -> owner.decisions())
-                                .toList();
+                        Collections.nCopies(
+                                Syntax.parametersOf(each.node()).size(), owner.decisions());
                 for (Result end : own(each, node, here, passed, frame)) {
                     ends.add(end.point());
                     made.addAll(end.decisions());
@@ -1031,7 +1034,10 @@ final class Reader {
 
     /** Whether it gives an empty {@code Optional} or list, or a stage that failed. */
     private static boolean holdsNothing(MethodInvocationTree node, ExecutableElement method) {
-        String name = method == null ? "" : Program.nameOf(method);
+        if (method == null) {
+            return false;
+        }
+        String name = Program.nameOf(method);
         return name.startsWith("java.util.")
                 && (method.getModifiers().contains(Modifier.STATIC) && node.getArguments().isEmpty()
                         || name.endsWith(".failedFuture")

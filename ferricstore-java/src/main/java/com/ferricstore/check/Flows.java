@@ -69,6 +69,10 @@ final class Flows {
         return signals;
     }
 
+    void addSignal(Signal signal) {
+        signals.add(signal);
+    }
+
     /** The states that other code takes Flows from. */
     List<Mention> claimed() {
         return claimed;
@@ -83,12 +87,24 @@ final class Flows {
         return starts;
     }
 
+    void addStart(Start start) {
+        starts.add(start);
+    }
+
     List<RetryRule> rules() {
         return rules;
+    }
+
+    void addRule(RetryRule rule) {
+        rules.add(rule);
     }
 
     /** The types of the Flows that parents start. */
     Set<String> childTypes() {
         return childTypes;
+    }
+
+    void addChildType(String type) {
+        childTypes.add(type);
     }
 }

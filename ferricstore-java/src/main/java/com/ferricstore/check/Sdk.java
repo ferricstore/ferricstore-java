@@ -98,7 +98,10 @@ final class Sdk {
 
     /** {@code Outcomes.transition} for a method of this library, and {@code ""} for any other. */
     static String nameOf(ExecutableElement method) {
-        String owner = method == null ? "" : typeName(Program.ownerOf(method));
+        if (method == null) {
+            return "";
+        }
+        String owner = typeName(Program.ownerOf(method));
         if (owner.isEmpty()) {
             return "";
         }

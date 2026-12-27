@@ -117,14 +117,13 @@ final class Finder {
         Function one = found.size() == 1 ? found.get(0) : null;
         Place place = one == null ? program.place(call) : program.placeOfHandler(call, one.node());
         List<Workflow> owners = workflowsOf(Value.of(owner, around));
-        // The last handler of a state is the one that counts.
         Handler made = new Handler(one, place, isAsync);
         Workflow.Unread unread = new Workflow.Unread(place, "the name of the state");
         for (Workflow flow : owners.isEmpty() ? List.of(partOfAWorkflow(owner)) : owners) {
             if (states == null || !states.sure()) {
-                flow.unread().add(unread);
+                flow.addUnread(unread);
             } else {
-                states.texts().forEach(each -> flow.handlers().put(each, made));
+                states.texts().forEach(each -> flow.addHandler(each, made));
             }
         }
     }
@@ -165,7 +164,7 @@ final class Finder {
         }
         Place place = program.place(owner);
         Workflow made = new Workflow(program.code(owner), null, place, null, false);
-        made.unread().add(new Workflow.Unread(place, "which workflow this is"));
+        made.addUnread(new Workflow.Unread(place, "which workflow this is"));
         workflows.put(owner, made);
         return made;
     }

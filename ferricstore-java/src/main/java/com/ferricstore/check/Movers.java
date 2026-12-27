@@ -125,19 +125,18 @@ final class Movers {
         } else if (isGiven(argument(call, IF_STATES))) {
             parts.add(project.texts().list(argument(call, IF_STATES)));
         }
-        flows.signals()
-                .add(
-                        new Signal(
-                                Names.either(parts, true),
-                                project.texts().of(enters),
-                                project.program().place(call)));
+        flows.addSignal(
+                new Signal(
+                        Names.either(parts, true),
+                        project.texts().of(enters),
+                        project.program().place(call)));
     }
 
     private void start(Value options, String stateName) {
         String type = text(setting(options, TYPE));
         Setting state = setting(options, stateName);
         boolean namesAPartition = isNamed(setting(options, "partitionKey"));
-        flows.starts().add(new Start(null, type, isNamed(state), namesAPartition));
+        flows.addStart(new Start(null, type, isNamed(state), namesAPartition));
         if (isNamed(state)) {
             mention(flows.entered(), options.tree(), type, project.texts().of(state));
         } else if (type != null) {
@@ -208,7 +207,7 @@ final class Movers {
         String type = text(setting(Value.of(made, null), TYPE));
         mention(flows.entered(), made, type, FIRST);
         if (type != null) {
-            flows.childTypes().add(type);
+            flows.addChildType(type);
         }
     }
 
@@ -250,7 +249,7 @@ final class Movers {
     private void rule(String type, String state, Value policy) {
         String target = text(setting(policy, "exhaustedTo"));
         if (target != null && !Sdk.RESERVED.containsKey(target)) {
-            flows.rules().add(new RetryRule(type, state, target));
+            flows.addRule(new RetryRule(type, state, target));
         }
     }
 }

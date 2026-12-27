@@ -56,9 +56,18 @@ final class Workflow {
         return handlers;
     }
 
+    /** The last handler of a state is the one that counts. */
+    void addHandler(String state, Handler handler) {
+        handlers.put(state, handler);
+    }
+
     /** What cannot be read. There may be more handlers then. */
     List<Unread> unread() {
         return unread;
+    }
+
+    void addUnread(Unread part) {
+        unread.add(part);
     }
 
     /** The states, as their handlers are in the code. */
