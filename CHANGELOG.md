@@ -8,7 +8,7 @@
 - The checker reads a `return` in `finally` as the one that counts, and no longer loses an outcome that
   a lambda keeps in an array: that is a way it lists under `not checked`.
 - Added a guide to [testing](docs/testing.md) a queue or a workflow with JUnit, on a node that the test
-  starts by itself. The build runs its tests.
+  starts by itself. The integration tests run its examples.
 - Comments say which commands `ferricstore2` does not support, in place of describing two servers.
   [Troubleshooting](docs/troubleshooting.md) has the exact texts of "is not supported by this server".
 
