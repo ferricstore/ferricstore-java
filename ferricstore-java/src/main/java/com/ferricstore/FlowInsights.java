@@ -180,8 +180,7 @@ public final class FlowInsights {
      * @param state only Flows in this state; {@code any} for all; {@code null} means {@code queued}
      * @param partitionKey only Flows of this partition; {@code null} for those created without one
      * @param count how many attributes or values at most, up to 1,000; {@code null} means 100
-     * @param consistentProjection whether FerricStore (Elixir) first waits until every change so
-     *     far is counted; {@code null} means no
+     * @param consistentProjection kept for compatibility; ferricstore2 ignores it
      */
     public record ReadOptions(
             String state, String partitionKey, Integer count, Boolean consistentProjection) {
@@ -266,10 +265,9 @@ public final class FlowInsights {
         }
 
         /**
-         * Whether FerricStore (Elixir) first waits until every change so far is counted. It makes
-         * no difference on ferricstore2.
+         * Kept for compatibility: ferricstore2 always counts the newest changes, and ignores it.
          *
-         * @param value {@code true} to wait
+         * @param value any value; ferricstore2 ignores it
          * @return this builder
          */
         public ReadOptionsBuilder consistentProjection(boolean value) {
@@ -375,10 +373,9 @@ public final class FlowInsights {
         }
 
         /**
-         * Whether FerricStore (Elixir) first waits until every change so far is counted. It makes
-         * no difference on ferricstore2.
+         * Kept for compatibility: ferricstore2 always counts the newest changes, and ignores it.
          *
-         * @param value {@code true} to wait
+         * @param value any value; ferricstore2 ignores it
          * @return this builder
          */
         public StatsOptionsBuilder consistentProjection(boolean value) {

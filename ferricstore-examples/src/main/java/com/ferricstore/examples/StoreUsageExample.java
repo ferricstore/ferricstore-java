@@ -10,7 +10,7 @@ import java.util.Map;
 /**
  * Writes one value of each key-value kind and reads some of them back.
  *
- * <p>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+ * <p>Legacy, kept for compatibility: ferricstore2 does not support these commands.
  */
 public final class StoreUsageExample {
     private static final System.Logger LOG = System.getLogger(StoreUsageExample.class.getName());

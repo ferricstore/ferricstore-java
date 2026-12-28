@@ -6,8 +6,8 @@ import java.util.Objects;
 /**
  * Runs several key-value commands as one: other clients see all of the changes or none of them.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong> It also
- * needs the native protocol ({@code ferric://}), because the server keeps the transaction on one
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support it.</strong> It needs
+ * the native protocol ({@code ferric://}), because the server keeps the transaction on one
  * connection. Every transaction opens a connection of its own and can be executed once.
  *
  * <p>Commands are not carried out when you add them: they wait in a queue until {@link #execute()}.

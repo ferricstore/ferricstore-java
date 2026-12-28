@@ -6,7 +6,7 @@ import java.util.List;
  * Keeps the most frequent values of a long stream, such as the most searched words, in a fixed
  * amount of memory.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>The counts are estimates. Use {@link SortedSetStore} when there are few enough values to count
  * each one exactly.

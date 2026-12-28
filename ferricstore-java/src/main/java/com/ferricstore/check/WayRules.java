@@ -9,6 +9,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** FLOW003 and FLOW004: every way comes to an end, and a Flow comes to every state. */
 final class WayRules {
@@ -139,7 +140,7 @@ final class WayRules {
             warn(
                     state,
                     "no Flow comes to \"" + state + "\"",
-                    "nothing leads there from \"" + flow.first().first() + "\"",
+                    "nothing leads there from \"" + graph.begin() + "\"",
                     "go to it from another state, or remove it when no Flow is in it any more");
         }
     }
@@ -183,7 +184,17 @@ final class WayRules {
         if (flow.first() == null || !flow.unread().isEmpty() || isFirstMissing) {
             return null;
         }
-        Set<String> entries = new HashSet<>(flow.first().texts());
+        Set<String> entries = new HashSet<>();
+        for (Workflow each : Stream.concat(Stream.of(flow), graph.starters().stream()).toList()) {
+            if (each.first() == null) {
+                return null;
+            }
+            // A worker may leave out where Flows start: another program starts them.
+            boolean isUsed = graph.usesFirst(each);
+            each.first().texts().stream()
+                    .filter(state -> isUsed || !graph.needsHandler(state))
+                    .forEach(entries::add);
+        }
         Set<String> known = new HashSet<>(entries);
         known.addAll(graph.handled());
         graph.edges().forEach(each -> known.add(each.target()));

@@ -29,7 +29,7 @@ import java.util.concurrent.Executor;
 import java.util.function.Supplier;
 
 /**
- * The connection to a FerricStore server, and the starting point for everything this SDK does.
+ * The connection to a ferricstore2 server, and the starting point for everything this SDK does.
  *
  * <p>Make one client when your program starts, share it between all threads, and close it at the
  * end. It is thread-safe, and commands from many threads travel over the same connection.
@@ -44,12 +44,12 @@ import java.util.function.Supplier;
  *   <li>Find Flows: {@link #get(String, String)}, {@link #flowQuery(String, Map)}, {@link
  *       #history(String, String, int)}
  *   <li>Start work at a time or again and again: {@link #flowSchedules()}
- *   <li>Store other data, on FerricStore (Elixir) only: {@link #kv()}, {@link #hash()}, {@link
- *       #lists()} and the other stores
+ *   <li>{@link #kv()}, {@link #hash()}, {@link #lists()} and the other stores are legacy, kept for
+ *       compatibility: ferricstore2 does not support them
  * </ul>
  *
- * <p>There are two servers. FerricStore (Elixir) has Flows and key-value commands. ferricstore2
- * (Rust) has only Flows, and answers any other command with an error.
+ * <p>ferricstore2 has Flows and nothing else. It answers a key-value command with an error that
+ * ends in "is not supported by this server".
  *
  * <p>Give a job to whoever is free, and look at it later:
  *
@@ -490,8 +490,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * needs {@code ORDER BY} with a direction and a {@code LIMIT} of 1 to 100. Give what comes from
      * a user as a parameter, so it can never change the query.
      *
-     * <p>FerricStore finds a change up to a second later, and ferricstore2 at once. This holds for
-     * all methods that list or count. {@link #get(String, String)} always shows the newest state.
+     * <p>A change is found at once, also by the methods that list or count.
      *
      * <p>The latest failed orders of a customer:
      *
@@ -564,8 +563,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Single values under a key: caches, sessions, counters. Needs the FerricStore (Elixir) server;
-     * ferricstore2 has only Flows.
+     * Single values under a key: caches, sessions, counters. Legacy store, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.kv().set("cart:42", Map.of("items", 3));
@@ -579,7 +578,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Objects with named fields that you read and change one by one, such as a customer's profile.
-     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.hash().hset("customer:7", Map.of("name", "Ada", "city", "Rome"));
@@ -593,7 +592,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Ordered lists that you add to and take from at both ends, such as the last ten pages a
-     * visitor saw. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * visitor saw. Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.lists().rpush("visited:42", "/pens");
@@ -606,8 +605,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Collections without duplicates and without order, such as the tags of an article. Needs the
-     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Collections without duplicates and without order, such as the tags of an article. Legacy
+     * store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.sets().sadd("tags:pen", "office", "blue");
@@ -620,8 +619,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Members kept in the order of a number, such as a high-score list. Needs the FerricStore
-     * (Elixir) server; ferricstore2 has only Flows.
+     * Members kept in the order of a number, such as a high-score list. Legacy store, kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.zset().zadd("highscore", List.of(new ZAddMember(4200, "ada")));
@@ -634,8 +633,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Logs of events that several programs read at their own speed. Needs the FerricStore (Elixir)
-     * server; ferricstore2 has only Flows.
+     * Logs of events that several programs read at their own speed. Legacy store, kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.stream().xadd("events:orders", "*", Map.of("order_id", "order-1001"));
@@ -648,8 +647,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * One yes or no per number in very little memory, such as "was customer 1234 here today". Needs
-     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * One yes or no per number in very little memory, such as "was customer 1234 here today".
+     * Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.bitmap().setbit("visited:2030-04-01", 1234, 1);
@@ -662,8 +661,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Counts different things approximately in little memory, such as the visitors of a page. Needs
-     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Counts different things approximately in little memory, such as the visitors of a page.
+     * Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.hyperloglog().pfadd("visitors:2030-04-01", "customer-7");
@@ -676,8 +675,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Places on a map, and what is near a point. Needs the FerricStore (Elixir) server;
-     * ferricstore2 has only Flows.
+     * Places on a map, and what is near a point. Legacy store, kept for compatibility: ferricstore2
+     * does not support it.
      *
      * <pre>{@code
      * client.geo().geoadd("shops", List.of(new GeoMember(12.4964, 41.9028, "Rome")));
@@ -690,8 +689,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * JSON documents that you read and change in parts. Needs the FerricStore (Elixir) server;
-     * ferricstore2 has only Flows.
+     * JSON documents that you read and change in parts. Legacy store, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.json().set("order:1001", "$", "{\"status\":\"paid\"}");
@@ -704,8 +703,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Answers "have I seen this before?" in little memory, with now and then a wrong yes. Needs the
-     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Answers "have I seen this before?" in little memory, with now and then a wrong yes. Legacy
+     * store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * boolean first = client.bloom().add("seen:urls", "https://example.com/pens");
@@ -718,8 +717,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Like a Bloom filter, but members can be removed again. Needs the FerricStore (Elixir) server;
-     * ferricstore2 has only Flows.
+     * Like a Bloom filter, but members can be removed again. Legacy store, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.cuckoo().add("coupons:used", "SPRING-10");
@@ -733,7 +732,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Counts how often things happen in a fixed amount of memory; a count may be a little too high.
-     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<Object> times = client.cms().query("searches", "blue pen");
@@ -746,8 +745,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Keeps the most frequent items of a long flow of data, such as today's top searches. Needs the
-     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Keeps the most frequent items of a long flow of data, such as today's top searches. Legacy
+     * store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<Object> top = client.topk().list("searches:today", false);
@@ -761,7 +760,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Percentiles of many measurements in little memory, such as "95 of 100 requests took less than
-     * …". Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * …". Legacy store, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<Object> p95 = client.tdigest().quantile("latency:checkout", 0.95);
@@ -1596,8 +1595,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Starts a transaction: key-value commands that take effect together. Needs the FerricStore
-     * (Elixir) server and a {@code ferric://} address; ferricstore2 has only Flows.
+     * Starts a transaction: key-value commands that take effect together. It needs a {@code
+     * ferric://} address. Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * try (FerricStoreTransaction sale = client.transaction()) {
@@ -1618,8 +1617,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * meantime.
      *
      * <p>Use it for "read, think, write": read the value after this call, add your commands, and
-     * execute. If the result is empty, someone was faster and nothing was done, so start again.
-     * Needs the FerricStore (Elixir) server and a {@code ferric://} address.
+     * execute. If the result is empty, someone was faster and nothing was done, so start again. It
+     * needs a {@code ferric://} address. Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * try (FerricStoreTransaction sale = client.transaction(List.of("{pen}:stock"))) {
@@ -1641,8 +1640,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Opens a session that listens to messages of other programs. Needs the FerricStore (Elixir)
-     * server and a {@code ferric://} address; ferricstore2 has only Flows.
+     * Opens a session that listens to messages of other programs. It needs a {@code ferric://}
+     * address. Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * try (FerricStorePubSub session = client.pubsubSession()) {
@@ -1693,8 +1692,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Sends a text to the server and gets it back, to test a connection by hand. Needs the
-     * FerricStore (Elixir) server; ferricstore2 knows {@link #ping(Object)}.
+     * Sends a text to the server and gets it back, to test a connection by hand. Legacy command,
+     * kept for compatibility: ferricstore2 does not support it. Use {@link #ping(Object)}.
      *
      * <pre>{@code
      * byte[] same = (byte[]) client.echo("hello");
@@ -1708,8 +1707,7 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Counts all keys of the server. Needs the FerricStore (Elixir) server; ferricstore2 has only
-     * Flows.
+     * Counts all keys of the server. Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * System.out.println(client.dbsize() + " keys");
@@ -1723,7 +1721,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * <strong>Removes every key of the server.</strong> There is no way back; use it between tests
-     * only. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * only. Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.flushdb();
@@ -1753,7 +1751,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Describes the commands the server knows. Use it to see whether a server is new enough for a
-     * command. Needs the FerricStore (Elixir) server.
+     * command. Legacy command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<?> known = (List<?>) client.commandInfo("CAS");
@@ -1774,8 +1772,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Looks at the commands that took the server unusually long. Needs the FerricStore (Elixir)
-     * server.
+     * Looks at the commands that took the server unusually long. Legacy command, kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<?> slowest = (List<?>) client.slowlog("GET", 10);
@@ -1794,8 +1792,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Tells how much memory a key needs, to find the ones that are too large. Needs the FerricStore
-     * (Elixir) server.
+     * Tells how much memory a key needs, to find the ones that are too large. Legacy command, kept
+     * for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * Long bytes = (Long) client.memory("USAGE", "cart:42");
@@ -1812,8 +1810,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads or changes settings of the running server. Needs the FerricStore (Elixir) server and a
-     * user who may do this.
+     * Reads or changes settings of the running server. Legacy command, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<?> namesAndValues = (List<?>) client.config("GET", "slowlog*");
@@ -1831,8 +1829,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Sends a message to everyone who listens on a channel at this moment. It is not stored. Needs
-     * the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Sends a message to everyone who listens on a channel at this moment. It is not stored. Kept
+     * for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.publish("prices:changed", "pen");
@@ -1852,8 +1850,8 @@ public final class FerricStoreClient implements AutoCloseable {
     /**
      * Sends a message on a shard channel. Only listeners of {@link
      * FerricStorePubSub#ssubscribe(String...)} get it, not those of {@link
-     * FerricStorePubSub#subscribe(String...)}. Needs the FerricStore (Elixir) server; ferricstore2
-     * has only Flows.
+     * FerricStorePubSub#subscribe(String...)}. Kept for compatibility: ferricstore2 does not
+     * support it.
      *
      * <pre>{@code
      * client.spublish("cache:prices", "pen");
@@ -1871,7 +1869,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Tells who listens to which channel, for example to skip work that nobody would hear about.
-     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * List<?> channelAndListeners = (List<?>) client.pubsub("NUMSUB", "prices:changed");
@@ -2343,8 +2341,8 @@ public final class FerricStoreClient implements AutoCloseable {
      * parcel was scanned. No worker needs to hold the Flow for this.
      *
      * <p>Give the event's own id as {@link SignalOptions.Builder#idempotencyKey(String)}, and an
-     * event that arrives twice counts once. When the first one moved the Flow on, FerricStore
-     * answers the second with a {@link FlowWrongStateException}; ferricstore2 answers {@code OK}.
+     * event that arrives twice counts once. The server answers the second like the first, also when
+     * the first one moved the Flow on.
      *
      * <pre>{@code
      * client.signal("order-1001", SignalOptions.builder("paid")
@@ -2778,7 +2776,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * <p><strong>Give a time</strong> with {@link ReleaseOptions.Builder#runAtMs(long)} when the
      * reason lasts. Without one the Flow is ready at once, and you may get the same one again.
      *
-     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12 does not know the command.
+     * <p>Needs ferricstore2 0.2.11 or newer.
      *
      * <pre>{@code
      * for (FlowRecord job : client.claimDue(ClaimDueOptions.builder("sync-contacts", "w1").build())) {
@@ -3095,7 +3093,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * Hands many claimed Flows back without counting a failed try, for example when your program
      * stops. Without {@code independent} the server takes all of them or none.
      *
-     * <p>Needs ferricstore2 0.2.11 or newer. FerricStore (Elixir) 0.12 does not know the command.
+     * <p>Needs ferricstore2 0.2.11 or newer.
      *
      * <pre>{@code
      * List<ClaimedItem> notStarted = client.claimJobs(
@@ -3230,7 +3228,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * with {@link #valueMGet(List)}.
      *
      * <p>For other filters, an order of your own and more than 100, use {@link #flowQuery(String,
-     * Map)}. FerricStore lists a change up to a second later.
+     * Map)}.
      *
      * <p>Which orders of this customer wait to be packed?
      *
@@ -4070,8 +4068,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Changes a value only if it is still the one you read ("compare and swap"), so two programs
-     * cannot overwrite each other's change. Needs the FerricStore (Elixir) server; ferricstore2 has
-     * only Flows.
+     * cannot overwrite each other's change. Kept for compatibility: ferricstore2 does not support
+     * it.
      *
      * <p>Only one of many callers may close the order:
      *
@@ -4098,8 +4096,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Takes a lock that all programs can see, so that only one does a piece of work at a time.
-     * Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Takes a lock that all programs can see, so that only one does a piece of work at a time. Kept
+     * for compatibility: ferricstore2 does not support it.
      *
      * <p>The lock ends by itself after {@code ttlMs}, so a crashed program does not block the
      * others for ever. For the same reason, work that takes longer must {@link #extendLock(String,
@@ -4133,8 +4131,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Gives a lock back before its time is up. Needs the FerricStore (Elixir) server; ferricstore2
-     * has only Flows.
+     * Gives a lock back before its time is up. Kept for compatibility: ferricstore2 does not
+     * support it.
      *
      * <pre>{@code
      * client.unlock("import:prices", "server-3");
@@ -4150,8 +4148,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Holds a lock for longer. Call it from time to time while long work runs. Needs the
-     * FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * Holds a lock for longer. Call it from time to time while long work runs. Kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.extendLock("import:prices", "server-3", 60_000);
@@ -4169,7 +4167,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Counts a request and says whether it is still within the limit, for example five sign-ups per
-     * minute for one address. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * minute for one address. Kept for compatibility: ferricstore2 does not support it.
      *
      * <p>A refused request is not counted. To let only so many Flows run at once, use {@link
      * #flowGovernance()} instead.
@@ -4203,7 +4201,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Tells how the server keeps one key: its type, size, remaining time, and whether it is in
-     * memory. Use it to find out why a key is slow or large. Needs the FerricStore (Elixir) server.
+     * memory. Use it to find out why a key is slow or large. Legacy command, kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * Object size = client.keyInfo("cart:42").get("value_size");
@@ -4223,7 +4222,7 @@ public final class FerricStoreClient implements AutoCloseable {
      * result.
      *
      * <p>It protects a slow source: when a popular entry expires, one program does the work and not
-     * all of them at once. Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.
+     * all of them at once. Kept for compatibility: ferricstore2 does not support it.
      *
      * <p>When {@link FetchOrComputeResult#shouldCompute()} is {@code true} it is your task: finish
      * with {@link #fetchOrComputeResult(String, Object, Object, long)}, or with {@link
@@ -4334,7 +4333,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Shows for every shard of the server whether it is healthy, its role, and its keys and memory.
-     * For an operator to read. Needs the FerricStore (Elixir) server.
+     * For an operator to read. Legacy command, kept for compatibility: ferricstore2 does not
+     * support it.
      *
      * <pre>{@code
      * byte[] text = (byte[]) client.clusterHealth().get("value");
@@ -4349,8 +4349,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Shows keys and memory for every shard, and the totals. For an operator to read. Needs the
-     * FerricStore (Elixir) server.
+     * Shows keys and memory for every shard, and the totals. For an operator to read. Legacy
+     * command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * byte[] text = (byte[]) client.clusterStats().get("value");
@@ -4365,7 +4365,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Tells in which hash slot a key lives. Keys that you change in one transaction must share a
-     * slot. Needs the FerricStore (Elixir) server.
+     * slot. Legacy command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * boolean together = client.clusterKeyslot("{pen}:stock") == client.clusterKeyslot("{pen}:sold");
@@ -4379,7 +4379,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Tells which shard has which hash slots. Needs the FerricStore (Elixir) server.
+     * Tells which shard has which hash slots. Legacy command, kept for compatibility: ferricstore2
+     * does not support it.
      *
      * <pre>{@code
      * List<?> ranges = (List<?>) client.clusterSlots();
@@ -4393,7 +4394,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Shows the members of the cluster, and which one leads each shard. For an operator to read.
-     * Needs the FerricStore (Elixir) server.
+     * Legacy command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * byte[] text = (byte[]) client.clusterStatus().get("value");
@@ -4407,7 +4408,7 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Tells what this server does in its cluster. Both servers know this command.
+     * Tells what this server does in its cluster.
      *
      * <pre>{@code
      * String role = new String((byte[]) client.clusterRole(), StandardCharsets.UTF_8);
@@ -4421,7 +4422,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Adds a node to the cluster. A task for an operator. Needs the FerricStore (Elixir) server.
+     * Adds a node to the cluster. A task for an operator. Legacy command, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.clusterJoin("ferricstore@node-3", false);
@@ -4440,7 +4442,7 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Takes the server you are connected to out of its cluster in an orderly way. A task for an
-     * operator. Needs the FerricStore (Elixir) server.
+     * operator. Legacy command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.clusterLeave();
@@ -4454,8 +4456,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Makes another node the leader of one shard, for example before you take a machine down. Needs
-     * the FerricStore (Elixir) server.
+     * Makes another node the leader of one shard, for example before you take a machine down.
+     * Legacy command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * client.clusterFailover(0, "ferricstore@node-2");
@@ -4472,7 +4474,6 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Makes a member that only copies one that takes part in decisions. A task for an operator.
-     * Both servers know this command.
      *
      * <pre>{@code
      * client.clusterPromote("ferricstore@node-3");
@@ -4487,8 +4488,7 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Makes a member only copy, without a say in decisions. A task for an operator. Both servers
-     * know this command.
+     * Makes a member only copy, without a say in decisions. A task for an operator.
      *
      * <pre>{@code
      * client.clusterDemote("ferricstore@node-3");
@@ -4505,7 +4505,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Reads or sets how writes with a certain key prefix are grouped. A longer window means more
-     * writes per second and a longer wait for each. Needs the FerricStore (Elixir) server.
+     * writes per second and a longer wait for each. Legacy command, kept for compatibility:
+     * ferricstore2 does not support it.
      *
      * <p>Sessions shall be stored quickly, statistics may wait a little:
      *
@@ -4523,8 +4524,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads the server's metrics in the text form of Prometheus. Needs the FerricStore (Elixir)
-     * server.
+     * Reads the server's metrics in the text form of Prometheus. Legacy command, kept for
+     * compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * byte[] text = (byte[]) client.ferricstoreMetrics().get("value");
@@ -4540,8 +4541,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Tells how many reads were answered from memory and how many had to go to disk, in total and
-     * for each key prefix. Use it to see whether the server has enough memory. Needs the
-     * FerricStore (Elixir) server.
+     * for each key prefix. Use it to see whether the server has enough memory. Legacy command, kept
+     * for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * Object fromMemory = client.ferricstoreHotness("TOP", 5).get("hot_read_pct");
@@ -4569,7 +4570,8 @@ public final class FerricStoreClient implements AutoCloseable {
 
     /**
      * Removes the files of large values that no key uses any more. The server does this by itself;
-     * call it to free disk space now. Needs the FerricStore (Elixir) server.
+     * call it to free disk space now. Legacy command, kept for compatibility: ferricstore2 does not
+     * support it.
      *
      * <pre>{@code
      * List<?> freed = (List<?>) client.ferricstoreBlobgc();
@@ -4583,8 +4585,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Checks the server's stored data for damage. Needs the FerricStore (Elixir) server. It reads a
-     * lot, so run it when there is little to do.
+     * Checks the server's stored data for damage. Legacy command, kept for compatibility:
+     * ferricstore2 does not support it. It reads a lot, so run it when there is little to do.
      *
      * <pre>{@code
      * Map<?, ?> report = (Map<?, ?>) client.ferricstoreDoctor("CHECK");
@@ -4600,8 +4602,8 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
-     * Reads facts about the running server: version, uptime, memory, number of clients. Needs the
-     * FerricStore (Elixir) server.
+     * Reads facts about the running server: version, uptime, memory, number of clients. Legacy
+     * command, kept for compatibility: ferricstore2 does not support it.
      *
      * <pre>{@code
      * System.out.println(client.serverInfo("server"));

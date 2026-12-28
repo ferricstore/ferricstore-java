@@ -319,6 +319,23 @@ final class CheckWaysTest {
                 .goes("think", "ship | lost");
     }
 
+    @Test
+    void aReturnInFinallyCountsAndNotTheOneBeforeIt() {
+        String body =
+                "try { return Outcomes.transition(\"nowhere\"); } finally { " + to("ship") + " }";
+        code(agent(body, state("ship", DONE))).finds().goes("think", "ship");
+    }
+
+    @Test
+    void whatALambdaKeepsIsNotLost() {
+        String line =
+                "Outcome[] out = new Outcome[1]; Runnable work = () -> out[0] ="
+                        + " Outcomes.transition(\"ship\"); work.run(); return out[0];";
+        code(agent(line, state("ship", DONE))).finds().goes("think", "?").notChecked(1);
+        code(agent(line.replace("out[0] = ", ""), state("ship", DONE)))
+                .finds("FLOW006 warning think");
+    }
+
     // FLOW006: an outcome that is not returned
 
     @Test

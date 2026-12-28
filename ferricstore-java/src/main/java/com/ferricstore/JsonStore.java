@@ -6,7 +6,7 @@ import java.util.List;
 /**
  * Stores whole JSON documents by key, whatever codec the client uses.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>It is a small helper for a client whose codec is not {@link JsonCodec}: a document is written
  * and read as a whole, as a normal value. <strong>Only the path {@code "$"}, the whole document, is

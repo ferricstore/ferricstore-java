@@ -59,7 +59,7 @@ The [releases page](https://github.com/ferricstore/ferricstore2/releases) has it
 
 ## In tests
 
-Start one node for the whole test run, in a temporary directory, and use another partition or another id for each test. Starting takes a fraction of a second, and there is nothing to clean up but the directory.
+Start one node for a test class or for the whole test run, in a temporary directory, and use another partition or another id for each test. [Testing](testing.md) has the code for it, and shows how to test tomorrow's reminder without waiting a day.
 
 ## Settings worth knowing
 

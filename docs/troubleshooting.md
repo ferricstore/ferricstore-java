@@ -132,7 +132,7 @@ The connection was lost and the server cannot be reached. Each command tries aga
 
 ## The server does not know a command
 
-- `... is not supported by this server`: legacy key-value/Redis commands are not supported by `ferricstore2`, which serves Flows only.
+- `ERR FSNP opcode 0x0102 is not supported by this server`, or `ERR command INCR is not supported by this server` for a command without a compact form: you called a legacy key-value command. `ferricstore2` has Flows only.
 - `native unsupported opcode`: the server is older than the command. `release` and `drain` need `ferricstore2` 0.2.11 or newer.
 - `ClaimPreferenceUnsupportedException`: `preferPartitions` needs `ferricstore2` 0.2.12 or newer.
 - `FlowPushUnsupportedException`: push subscriptions do not work over HTTP.

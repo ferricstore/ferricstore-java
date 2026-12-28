@@ -5,12 +5,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.*;
 import java.util.*;
+import java.util.function.Consumer;
 import org.springframework.statemachine.config.StateMachineFactory;
 
 /** The names that short documentation examples use without declaring them. */
 @SuppressWarnings("all")
 public final class ExampleNames {
     public record Order(String order_id, int total) {}
+
+    /** The workflow that docs/testing.md tests. */
+    public static final class Orders {
+        public static Workflow workflow(FerricStoreClient client, Consumer<String> charge) { return null; }
+    }
 
     public static FerricStoreClient client;
     public static StateMachineFactory<String, String> machines;

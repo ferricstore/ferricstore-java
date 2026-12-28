@@ -1,8 +1,10 @@
 package com.ferricstore.check;
 
+import com.ferricstore.check.Flows.Begin;
 import com.ferricstore.check.Flows.Mention;
 import com.ferricstore.check.Flows.RetryRule;
 import com.ferricstore.check.Flows.Signal;
+import com.ferricstore.check.Flows.Start;
 import com.ferricstore.check.Reading.By;
 import com.ferricstore.check.Reading.Edge;
 import com.sun.source.tree.LiteralTree;
@@ -32,6 +34,10 @@ final class Graph {
      */
     private final List<Workflow> family = new ArrayList<>();
 
+    /** The workflows of this type without handlers, and the calls that start its Flows. */
+    private final List<Workflow> starters;
+
+    private final List<Begin> begins;
     private final List<Reading> readings = new ArrayList<>();
     private final Set<String> handled = new HashSet<>();
     private final Set<String> external = new HashSet<>();
@@ -50,6 +56,8 @@ final class Graph {
         flows.workflows().stream()
                 .filter(each -> !each.equals(flow) && flow.hasTypeOf(each))
                 .forEach(family::add);
+        starters = flows.starters().stream().filter(flow::hasTypeOf).toList();
+        begins = flows.begins().stream().filter(each -> each.type().equals(flow.type())).toList();
         for (Workflow each : family) {
             this.readings.add(readings.get(each));
             handled.addAll(each.handlers().keySet());
@@ -61,8 +69,15 @@ final class Graph {
                 this.external.add(each.target());
             }
         }
-        if (flow.first() != null && Results.isMarkedExternal(flow.place())) {
-            this.external.addAll(flow.first().texts());
+        for (Workflow each : Stream.concat(Stream.of(flow), starters.stream()).toList()) {
+            if (each.first() != null && Results.isMarkedExternal(each.place())) {
+                this.external.addAll(each.first().texts());
+            }
+        }
+        for (Begin each : begins) {
+            if (Results.isMarkedExternal(each.place())) {
+                this.external.addAll(each.states().texts());
+            }
         }
     }
 
@@ -79,6 +94,18 @@ final class Graph {
 
     Workflow flow() {
         return flow;
+    }
+
+    List<Workflow> family() {
+        return family;
+    }
+
+    List<Workflow> starters() {
+        return starters;
+    }
+
+    List<Begin> begins() {
+        return begins;
     }
 
     Reading own() {
@@ -218,6 +245,68 @@ final class Graph {
         return states.stream().sorted(order.thenComparing(Comparator.naturalOrder())).toList();
     }
 
+    // Where Flows start
+
+    /** The calls that start Flows of this type. */
+    List<Start> starts() {
+        return flows.starts().stream()
+                .filter(
+                        each ->
+                                each.flow() == null
+                                        ? each.type() != null && each.type().equals(flow.type())
+                                        : each.flow().equals(flow)
+                                                || starters.contains(each.flow()))
+                .toList();
+    }
+
+    /**
+     * Whether a Flow may start in the first state of a workflow. It does not when each start names
+     * a state itself, as {@code client.create(...)} does.
+     */
+    boolean usesFirst(Workflow one) {
+        List<Start> starts = starts();
+        if (starters.contains(one)) {
+            // start() of a workflow never names a state.
+            return isFirstGiven(one) || starts.stream().anyMatch(each -> one.equals(each.flow()));
+        }
+        List<Start> own =
+                starts.stream()
+                        .filter(each -> each.flow() == null || one.equals(each.flow()))
+                        .toList();
+        // Without one of its own, another program starts them.
+        return own.isEmpty()
+                ? starts.isEmpty()
+                : own.stream().anyMatch(each -> !each.namesAState());
+    }
+
+    static boolean isFirstGiven(Workflow one) {
+        return !Syntax.isNull(Syntax.bare(Syntax.argument(one.place().node(), 1)));
+    }
+
+    /** The state without a handler that Flows of a workflow start in, or {@code null}. */
+    String missingFirst(Workflow one) {
+        return one.first() == null || !one.isMadeHere() || !usesFirst(one)
+                ? null
+                : one.first().texts().stream().filter(this::needsHandler).findFirst().orElse(null);
+    }
+
+    /** The state with a handler that Flows start in, as far as anybody can tell. */
+    String begin() {
+        return Stream.concat(starters.stream(), Stream.of(flow))
+                .filter(each -> each.first() != null)
+                .flatMap(each -> each.first().texts().stream())
+                .filter(handled::contains)
+                .findFirst()
+                .orElseGet(this::firstHandler);
+    }
+
+    String firstHandler() {
+        return family.stream()
+                .flatMap(each -> each.order().stream())
+                .findFirst()
+                .orElse(Sdk.FIRST_STATE);
+    }
+
     // What other code says about a state
 
     /** Whether nothing in the files handles a state, or moves Flows out of it. */
@@ -257,7 +346,7 @@ final class Graph {
     }
 
     /** Whether a handler or a signal for a state that is not found is really not there. */
-    boolean isAllRead(String state, List<Edge> leading) {
+    boolean isAllRead(String state, List<Place> leading) {
         if (family.stream().anyMatch(each -> !each.unread().isEmpty())) {
             return false;
         }
@@ -281,10 +370,10 @@ final class Graph {
                 && (doubts.isEmpty() || !isNamedElsewhere(state, leading));
     }
 
-    private boolean isNamedElsewhere(String state, List<Edge> leading) {
+    private boolean isNamedElsewhere(String state, List<Place> leading) {
         Program program = flows.project().program();
         Set<Tree> here = new HashSet<>(Set.of(flow.place().node()));
-        leading.forEach(each -> here.add(each.place().node()));
+        leading.forEach(each -> here.add(each.node()));
         boolean[] found = {false};
         for (SourceFile file : program.files()) {
             Syntax.walk(

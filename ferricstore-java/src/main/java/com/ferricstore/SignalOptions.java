@@ -117,8 +117,8 @@ public record SignalOptions(
 
         /**
          * The event's own id. If the same event arrives twice, the second signal changes nothing
-         * and answers like the first. FerricStore looks at {@link #ifState(String)} first: when the
-         * first signal moved the Flow on, the second throws a {@link FlowWrongStateException}.
+         * and answers like the first. It does so too when the first signal moved the Flow on and
+         * {@link #ifState(String)} does not fit any more.
          *
          * @param value an id that is different for every event. The same id with other content is
          *     refused

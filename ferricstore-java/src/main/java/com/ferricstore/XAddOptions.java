@@ -19,8 +19,7 @@ package com.ferricstore;
  * @param maxlen keep at most this many entries; {@code null} for no limit
  * @param minid remove entries with a lower ID, which means older ones; {@code null} for no limit
  * @param noMkStream add nothing when the stream does not exist
- * @param approximate allow the server to keep a few more entries than asked. FerricStore 0.12
- *     accepts it but trims exactly
+ * @param approximate allow the server to keep a few more entries than asked
  */
 public record XAddOptions(
         String id, Long maxlen, String minid, boolean noMkStream, boolean approximate) {

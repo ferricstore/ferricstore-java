@@ -6,7 +6,7 @@ import java.util.List;
  * Reads and writes sorted sets: different values, each with a number that decides its place, such
  * as a leaderboard.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Values go through the client's {@link Codec}. Positions count from 0, and the lowest score
  * comes first unless the method says otherwise. Values with the same score are ordered by their

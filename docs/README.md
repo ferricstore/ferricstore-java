@@ -33,7 +33,8 @@ New here? Read the [quickstart](quickstart.md), then [Concepts](concepts.md).
 | --- | --- |
 | choose an address, TLS, sign-in, timeouts and a codec | [Connecting and configuring](configuration.md) |
 | go live with a worker service | [Production](production.md) |
-| run the server inside your own program, or in tests | [An embedded node](embedded-node.md) |
+| test a queue or a workflow against a real server, without waiting | [Testing](testing.md) |
+| run the server inside your own program | [An embedded node](embedded-node.md) |
 
 ## With Spring
 

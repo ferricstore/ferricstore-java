@@ -7,7 +7,7 @@ import java.util.Map;
  * Reads and writes streams: logs of events that are kept, so readers can start anywhere and catch
  * up later.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Every entry has an ID made of a time and a counter, such as {@code 1700000000000-0}, and a few
  * fields. Use a stream when several programs read the same events, or when a reader may be offline
@@ -328,7 +328,7 @@ public final class StreamStore {
      * @param count the most entries per stream; {@code null} for no limit
      * @param blockMs how long to wait when there is nothing yet, in milliseconds; {@code null} does
      *     not wait
-     * @param noAck {@code false}. FerricStore 0.12 refuses {@code true} with a syntax error
+     * @param noAck whether to send {@code NOACK}
      * @return a list with one {@code [key, entries]} pair per stream, undecoded; {@code null} when
      *     the waiting time ran out
      * @throws IllegalArgumentException if {@code streams} is empty or the keys are in different

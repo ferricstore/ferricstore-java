@@ -32,7 +32,7 @@ final class Advice {
         this.graph = graph;
         this.found = found;
         program = graph.flows().project().program();
-        hasPartitions = TargetRules.starts(graph).stream().anyMatch(Flows.Start::namesAPartition);
+        hasPartitions = graph.starts().stream().anyMatch(Flows.Start::namesAPartition);
     }
 
     /** The states that come to a place, in the order of their handlers. */

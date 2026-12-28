@@ -6,7 +6,7 @@ import java.util.List;
  * Answers questions such as "how slow are the slowest 1% of requests" without keeping every
  * measurement.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>A digest takes numbers and estimates their distribution in a small, fixed amount of memory. It
  * is most exact at both ends, where the interesting values usually are.

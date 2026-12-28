@@ -163,7 +163,7 @@ The other way round you can lock yourself out: the server asks everybody to sign
 ## Test it
 
 - Handlers are plain methods. Test them without a server.
-- Test the whole way against a real server: an [embedded node](embedded-node.md) starts in a fraction of a second.
+- Test the whole way against a real server, which a test starts by itself: [Testing](testing.md) shows how.
 - Stop a worker in the middle of a job once, and see that another one finishes it.
 
 ## Before you go live

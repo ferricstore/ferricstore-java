@@ -8,7 +8,7 @@ import java.util.Map;
 /**
  * Reads and writes single values by key: sessions, cached pages, counters and flags.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Values go through the client's {@link Codec}, and {@code get} gives back what {@code set}
  * stored. Writes are durable: when a call returns, the value survives a restart of the server. A
@@ -805,8 +805,7 @@ public final class KeyValueStore {
     /**
      * Removes keys, exactly like {@link #del}.
      *
-     * <p>It exists because other key-value servers free the memory later with this command. On
-     * FerricStore there is no difference.
+     * <p>It exists because some key-value servers free the memory later with this command.
      *
      * <pre>{@code
      * client.kv().unlink("report:2024", "report:2025");

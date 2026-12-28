@@ -11,8 +11,7 @@ import java.util.Map;
  *
  * <p>Starting the children and moving the parent to its waiting state is one step. So return this,
  * and do not call {@link FerricStoreClient#spawnChildren(SpawnChildrenOptions)} from a handler: a
- * fast child could end before the parent waits. Needs ferricstore2, or FerricStore 0.11.19 or
- * newer.
+ * fast child could end before the parent waits.
  *
  * <p>Make two sizes of a photo, then collect the results:
  *

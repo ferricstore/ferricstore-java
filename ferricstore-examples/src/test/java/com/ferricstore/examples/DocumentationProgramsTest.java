@@ -3,6 +3,7 @@ package com.ferricstore.examples;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
 
 import com.ferricstore.FerricStoreClient;
 import com.ferricstore.JsonCodec;
@@ -11,6 +12,10 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,6 +25,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
+import org.junit.platform.launcher.core.LauncherFactory;
+import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
 
 /**
  * Runs the complete programs of the guides, each as a process of its own, against a real
@@ -97,6 +105,44 @@ final class DocumentationProgramsTest {
         } finally {
             node.waitFor();
         }
+    }
+
+    /** A reader copies the class, and puts the other tests of the page into it. */
+    @Test
+    void testsInTheGuideToTestingPass() throws IOException, ReflectiveOperationException {
+        assumeTrue(
+                System.getenv("FERRICSTORE_BINARY") != null,
+                "set FERRICSTORE_BINARY to run the documented tests");
+        Path guide = Path.of("..", "docs", "testing.md");
+        List<DocumentationExamples.Example> examples = DocumentationExamples.inMarkdown(guide);
+        DocumentationExamples.Example file = examples.get(0);
+        StringBuilder code = new StringBuilder(file.code().stripTrailing());
+        code.setLength(code.length() - 1); // the end of the class
+        examples.stream()
+                .skip(1)
+                .filter(example -> example.code().startsWith("@Test"))
+                .forEach(example -> code.append('\n').append(example.code()));
+        DocumentationExamples.Example tests =
+                new DocumentationExamples.Example(
+                        guide, file.line(), code.append("}\n").toString());
+        assertEquals(List.of(), DocumentationExamples.compile(List.of(tests), NAMES, directory));
+
+        SummaryGeneratingListener told = new SummaryGeneratingListener();
+        try (URLClassLoader classes = new URLClassLoader(new URL[] {directory.toUri().toURL()})) {
+            String name = DocumentationExamples.Example.packageName(0) + ".OrdersTest";
+            LauncherFactory.create()
+                    .execute(
+                            LauncherDiscoveryRequestBuilder.request()
+                                    .selectors(selectClass(classes.loadClass(name)))
+                                    .build(),
+                            told);
+        }
+        StringWriter failures = new StringWriter();
+        told.getSummary().printFailuresTo(new PrintWriter(failures));
+        assertEquals("", failures.toString());
+        assertEquals(
+                code.toString().split("@Test\\b", -1).length - 1,
+                told.getSummary().getTestsSucceededCount());
     }
 
     private void runAll(String url, List<String> unsupported)

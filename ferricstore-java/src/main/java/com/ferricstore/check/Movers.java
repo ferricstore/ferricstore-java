@@ -1,5 +1,6 @@
 package com.ferricstore.check;
 
+import com.ferricstore.check.Flows.Begin;
 import com.ferricstore.check.Flows.Mention;
 import com.ferricstore.check.Flows.RetryRule;
 import com.ferricstore.check.Flows.Signal;
@@ -38,9 +39,10 @@ final class Movers {
         Value first = argument(call, 0);
         switch (Sdk.nameOf(project.program().method(call))) {
             case "FerricStoreClient.signal" -> signal(call);
-            case "FerricStoreClient.create", "FerricStoreClient.createMany" -> start(first, STATE);
-            case "FerricStoreClient.enqueue" -> start(argument(call, 1), STATE);
-            case "FerricStoreClient.startAndClaim" -> start(first, "initialState");
+            case "FerricStoreClient.create", "FerricStoreClient.createMany" ->
+                    start(call, first, STATE);
+            case "FerricStoreClient.enqueue" -> start(call, argument(call, 1), STATE);
+            case "FerricStoreClient.startAndClaim" -> start(call, first, "initialState");
             case "Workflow.start" ->
                     finder.workflowsOf(Value.of(Syntax.receiver(call), null))
                             .forEach(each -> flows.addStart(new Start(each, null, false, false)));
@@ -68,7 +70,9 @@ final class Movers {
                     Stream.of("waitState", "success", "failure")
                             .forEach(each -> enter(call, setting(first, each)));
             case "FlowSchedules.create" ->
-                    setting(argument(call, 1), "target").values().forEach(this::target);
+                    setting(argument(call, 1), "target")
+                            .values()
+                            .forEach(each -> target(call, each));
             case "FerricStoreClient.installPolicy" -> policy(first, argument(call, 1));
             case "ChildSpec.new" -> child(call);
             case "RetryPolicy.new" -> enter(call, setting(Value.of(call, null), "exhaustedTo"));
@@ -129,15 +133,22 @@ final class Movers {
                         project.program().place(call)));
     }
 
-    private void start(Value options, String stateName) {
+    private void start(Tree call, Value options, String stateName) {
         String type = text(setting(options, TYPE));
         Setting state = setting(options, stateName);
         boolean namesAPartition = isNamed(setting(options, "partitionKey"));
         flows.addStart(new Start(null, type, isNamed(state), namesAPartition));
-        if (isNamed(state)) {
-            mention(flows.entered(), options.tree(), type, project.texts().of(state));
-        } else if (type != null) {
-            mention(flows.entered(), options.tree(), type, FIRST);
+        Names states = isNamed(state) ? project.texts().of(state) : FIRST;
+        if (isNamed(state) || type != null) {
+            mention(flows.entered(), options.tree(), type, states);
+        }
+        begin(call, type, states, isNamed(state), ".state(\"STATE\")");
+    }
+
+    private void begin(Tree call, String type, Names states, boolean isNamed, String naming) {
+        if (type != null && states != null) {
+            Place place = project.program().place(call);
+            flows.addBegin(new Begin(type, states, isNamed, naming, place));
         }
     }
 
@@ -181,7 +192,7 @@ final class Movers {
     }
 
     /** What a schedule makes. */
-    private void target(Value target) {
+    private void target(Tree call, Value target) {
         List<Row> rows = project.tables().rows(target);
         if (rows == null) {
             mention(flows.entered(), target.tree(), null, null);
@@ -189,14 +200,17 @@ final class Movers {
         }
         String type = null;
         Names states = FIRST;
+        boolean isNamed = false;
         for (Row each : rows) {
             String key = each.key() == null ? null : project.texts().one(each.key());
             if (TYPE.equals(key)) {
                 type = project.texts().one(each.value());
             } else if (STATE.equals(key)) {
                 states = project.texts().of(each.value());
+                isNamed = true;
             }
         }
+        begin(call, type, states, isNamed, "\"state\", \"STATE\" in the target");
         mention(flows.entered(), target.tree(), type, states);
     }
 

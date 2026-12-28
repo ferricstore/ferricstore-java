@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * Counts different values approximately, in 16 KB however many there are.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Use it for numbers such as "different visitors this month", where a small error does not
  * matter and storing every visitor would take too much memory. It cannot tell which values it has

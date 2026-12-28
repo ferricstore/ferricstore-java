@@ -39,6 +39,8 @@ final class DocumentationExamples {
                     + " import java.time.*; import java.util.*; import java.util.concurrent.*;"
                     + " import java.util.concurrent.atomic.*; import java.util.concurrent.locks.*;"
                     + " import javax.net.ssl.*;"
+                    + " import org.junit.jupiter.api.Test;"
+                    + " import static org.junit.jupiter.api.Assertions.*;"
                     + " import org.springframework.context.annotation.*;"
                     + " import org.springframework.messaging.*;"
                     + " import org.springframework.statemachine.action.*;"

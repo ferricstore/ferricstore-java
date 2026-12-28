@@ -6,7 +6,7 @@ import java.util.List;
  * Remembers which values it has seen, like {@link BloomFilterStore}, but values can be removed
  * again.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>"No" is always right; "yes" is wrong once in a while. Unlike a Bloom filter it can become
  * full, and then {@link #add} fails.
@@ -37,7 +37,7 @@ public final class CuckooFilterStore {
      *
      * @param key the filter; must not exist yet
      * @param capacity how many values it must hold
-     * @param options further arguments, sent as they are; none are documented for FerricStore 0.12
+     * @param options further arguments, sent as they are
      * @return {@code true} once created
      * @throws FerricStoreException if the key already exists ({@code item exists})
      */
