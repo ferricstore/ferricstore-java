@@ -492,15 +492,36 @@ final class TemporaryLoginIntegrationTest {
                                     + ":"
                                     + nativePorts[leaderIdx],
                             new JsonCodec())) {
-                admin.command(
-                        "ACL",
-                        "SETUSER",
-                        "scaler",
-                        "on",
-                        ">scale",
-                        "~acme:*",
-                        "+@worker",
-                        "+acl|issue");
+                // Wait for the newly formed group to raise its active format level to 4
+                // (a fresh 3-node cluster can briefly report level 1 right after election
+                // until every member reports its level and the group finalizes).
+                long upgradeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+                while (true) {
+                    try {
+                        admin.command(
+                                "ACL",
+                                "SETUSER",
+                                "scaler",
+                                "on",
+                                ">scale",
+                                "~acme:*",
+                                "+@worker",
+                                "+acl|issue");
+                        break;
+                    } catch (RuntimeException err) {
+                        if (System.nanoTime() >= upgradeDeadline
+                                || err.getMessage() == null
+                                || !err.getMessage().contains("format level")) {
+                            throw err;
+                        }
+                        try {
+                            admin.command("CLUSTER.UPGRADE", "FINALIZE");
+                        } catch (RuntimeException ignored) {
+                            // Members may still be reporting their format levels.
+                        }
+                        Thread.sleep(200L);
+                    }
+                }
                 admin.create(
                         CreateOptions.builder("cf1", "mail")
                                 .partitionKey("acme:1")
