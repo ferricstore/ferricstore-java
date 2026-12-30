@@ -26,9 +26,8 @@ package com.ferricstore;
  * @param reverse {@code true} for the newest first
  * @param event only events of this kind, such as {@code claimed}
  * @param worker only events of this worker
- * @param includeCold whether FerricStore (Elixir) also reads events it has moved to disk
- * @param consistentProjection whether FerricStore (Elixir) first waits until all events are
- *     readable
+ * @param includeCold kept for compatibility; ferricstore2 always reads all events
+ * @param consistentProjection kept for compatibility; ferricstore2 always shows the newest events
  * @param values {@code true} to bring the payload, result and error of each event
  * @param payloadMaxBytes leave out those larger than this
  */
@@ -236,10 +235,9 @@ public record HistoryOptions(
         }
 
         /**
-         * Whether FerricStore (Elixir) also reads older events that it has moved to disk.
-         * ferricstore2 always reads all events.
+         * Kept for compatibility: ferricstore2 always reads all events, and ignores it.
          *
-         * @param value {@code true} to include them
+         * @param value any value; ferricstore2 ignores it
          * @return this builder
          */
         public Builder includeCold(boolean value) {
@@ -248,10 +246,9 @@ public record HistoryOptions(
         }
 
         /**
-         * Whether FerricStore (Elixir) first waits until every event so far can be read. Slower,
-         * but nothing that has just happened is missing. It makes no difference on ferricstore2.
+         * Kept for compatibility: ferricstore2 always shows the newest events, and ignores it.
          *
-         * @param value {@code true} to wait
+         * @param value any value; ferricstore2 ignores it
          * @return this builder
          */
         public Builder consistentProjection(boolean value) {

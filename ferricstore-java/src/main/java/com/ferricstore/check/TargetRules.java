@@ -1,6 +1,6 @@
 package com.ferricstore.check;
 
-import com.ferricstore.check.Flows.Start;
+import com.ferricstore.check.Flows.Begin;
 import com.ferricstore.check.Reading.By;
 import com.ferricstore.check.Reading.Edge;
 import java.util.ArrayList;
@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** FLOW001 and FLOW002: every state that a Flow comes to, or starts in, has a handler. */
 final class TargetRules {
@@ -110,7 +111,9 @@ final class TargetRules {
     }
 
     private void missing(String target, Edge edge, List<Edge> edges) {
-        boolean isSure = graph.isAllRead(target, edges) && edges.stream().anyMatch(Edge::isSure);
+        boolean isSure =
+                graph.isAllRead(target, edges.stream().map(Edge::place).toList())
+                        && edges.stream().anyMatch(Edge::isSure);
         String why = "no worker takes a Flow in this state, so it stays there";
         String fix = advice(target);
         if (edge.by() == By.STEP) {
@@ -174,19 +177,43 @@ final class TargetRules {
     }
 
     private boolean firstState() {
-        Workflow flow = graph.flow();
-        if (flow.first() == null || flow.handlers().isEmpty() || !flow.isMadeHere()) {
+        if (graph.handled().isEmpty()) {
             return false;
         }
-        String first =
-                flow.first().texts().stream().filter(graph::needsHandler).findFirst().orElse(null);
-        if (first == null || everyStartNamesItsState()) {
-            return false;
+        boolean isMissing = false;
+        boolean isTold = false;
+        for (Workflow each :
+                Stream.concat(graph.family().stream(), graph.starters().stream()).toList()) {
+            String first = graph.missingFirst(each);
+            if (first == null) {
+                continue;
+            }
+            isTold = isTold || Sdk.FIRST_STATE.equals(first) && !each.handlers().isEmpty();
+            if (each.equals(graph.flow()) || graph.starters().contains(each)) {
+                isMissing = true;
+                wrongFirst(each, first);
+            }
         }
-        boolean isGiven = !Syntax.isNull(Syntax.bare(Syntax.argument(flow.place().node(), 1)));
+        for (Begin each : graph.begins()) {
+            String state =
+                    each.states().texts().stream()
+                            .filter(graph::needsHandler)
+                            .findFirst()
+                            .orElse(null);
+            // The workflow itself was told about "queued" before.
+            if (state != null && (each.isNamed() || !isTold)) {
+                isMissing = true;
+                wrongBegin(each, state);
+            }
+        }
+        return isMissing;
+    }
+
+    private void wrongFirst(Workflow flow, String first) {
+        boolean isGiven = Graph.isFirstGiven(flow);
         add(
                 "FLOW002",
-                flow.first().sure() && graph.isAllRead(first, List.of()),
+                flow.first().sure() && graph.isAllRead(first, List.of(flow.place())),
                 flow.place(),
                 first,
                 new Said(
@@ -199,9 +226,29 @@ final class TargetRules {
                         isGiven
                                 ? advice(first)
                                 : "give workflow() the first state, such as \""
-                                        + flow.order().get(0)
+                                        + graph.firstHandler()
                                         + "\""));
-        return true;
+    }
+
+    private void wrongBegin(Begin begin, String state) {
+        add(
+                "FLOW002",
+                begin.states().sure() && graph.isAllRead(state, List.of(begin.place())),
+                begin.place(),
+                state,
+                new Said(
+                        "this starts a Flow of type \""
+                                + begin.type()
+                                + "\" in \""
+                                + state
+                                + "\", which has no handler",
+                        "no worker takes it, so nothing happens",
+                        begin.isNamed()
+                                ? advice(state)
+                                : "name the state, "
+                                        + begin.naming().replace("STATE", graph.begin())
+                                        + ", or use start() of the workflow, which knows the first"
+                                        + " one"));
     }
 
     /** A {@code ChildSpec} cannot name a state. */
@@ -236,23 +283,5 @@ final class TargetRules {
                                 + "\" of this workflow \""
                                 + Sdk.FIRST_STATE
                                 + "\""));
-    }
-
-    /** Whether no Flow uses the first state. */
-    private boolean everyStartNamesItsState() {
-        List<Start> starts = starts(graph);
-        return !starts.isEmpty() && starts.stream().allMatch(Start::namesAState);
-    }
-
-    /** The calls that start Flows of a workflow. */
-    static List<Start> starts(Graph graph) {
-        Workflow flow = graph.flow();
-        return graph.flows().starts().stream()
-                .filter(
-                        each ->
-                                each.flow() == null
-                                        ? each.type() != null && each.type().equals(flow.type())
-                                        : each.flow().equals(flow))
-                .toList();
     }
 }

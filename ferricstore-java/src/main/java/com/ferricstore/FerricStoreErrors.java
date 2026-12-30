@@ -46,7 +46,7 @@ public final class FerricStoreErrors {
 
     /**
      * The type for what the server said, with {@code failure} as its cause; {@code failure} itself
-     * when there is none. The words are those both servers send: a looser match would call the
+     * when there is none. The words are those the server sends: a looser match would call the
      * refusal of an approval, a schedule or a cursor one of a Flow or its lease.
      */
     static FerricStoreException typed(String said, FerricStoreException failure) {

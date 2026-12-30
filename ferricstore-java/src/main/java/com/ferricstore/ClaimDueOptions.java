@@ -83,7 +83,7 @@ public record ClaimDueOptions(
         boolean jobOnly,
         boolean includeState,
         boolean includeAttributes,
-        /** Fork group of the arm to claim (FerricStore 0.12.25+); set with forkArm. */
+        /** Fork group of the arm to claim; set with forkArm. */
         String forkGroup,
         /** Fork arm to claim; set with forkGroup. */
         String forkArm,
@@ -574,7 +574,6 @@ public record ClaimDueOptions(
          * See {@link FlowForks}.
          *
          * <p>Name the type of the original Flow, and no partition: the experiment has its own.
-         * Needs ferricstore2, or FerricStore 0.12.25 or newer.
          *
          * @param group the name of the experiment
          * @param arm the arm

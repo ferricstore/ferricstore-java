@@ -17,8 +17,6 @@ import java.util.Objects;
  * start at the event you name, and only a worker that asks for the arm gets them, so your ordinary
  * workers never see an experiment.
  *
- * <p>Needs ferricstore2, or FerricStore 0.12.25 or newer.
- *
  * <p>Answer a question three times with a new prompt, from the moment before it was answered:
  *
  * <pre>{@code

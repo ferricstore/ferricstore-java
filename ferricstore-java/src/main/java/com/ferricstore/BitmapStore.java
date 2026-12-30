@@ -3,7 +3,7 @@ package com.ferricstore;
 /**
  * Reads and writes single bits: millions of yes/no answers in very little memory.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>A bitmap is a normal value whose bits you address by number, for example by customer number.
  * One million customers take 125 KB. A single very high number makes the value large, so use it for

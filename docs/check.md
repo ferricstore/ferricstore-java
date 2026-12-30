@@ -72,7 +72,7 @@ An **error** can be shown from the code. A **warning** may be right: look at it 
 | Code | It means | What to do |
 | --- | --- | --- |
 | FLOW001 | A Flow goes to a state without a handler, or to one that only the server may put it in, such as `completed`. | Correct the name, add the handler, or return `Outcomes.complete`. When the state [waits](#states-that-wait), say so. |
-| FLOW002 | New Flows start in a state without a handler. [Children](children.md) always start in `queued`. | Correct the first state, or add the handler. |
+| FLOW002 | New Flows start in a state without a handler. It points at the workflow, or at the call that starts them, such as `CreateOptions.builder(...).state("chrage")` in another program. Without a state they start in `queued`, and [children](children.md) always do. | Correct the state, or add the handler. |
 | FLOW003 | The Flow goes round for ever: nothing on the way completes or fails it. An error when it never waits, and a warning when it does, because a subscription may be made like this. | Return `Outcomes.complete` or `Outcomes.fail` at some point. |
 | FLOW004 | A warning: no Flow comes to this state, or its handler never runs because it has a name such as `failed`, where only the server puts a Flow. | Go to it from another state, or change the name. Keep it as long as older Flows may be in it. |
 | FLOW005 | A warning: the name of the next state is computed, so it cannot be checked. | Write the names out, with an `if` for each. |
@@ -195,7 +195,7 @@ plan.state("bill", ctx -> { // flow: ignore FLOW003 until it is cancelled
 });
 ```
 
-The comment names the rules, and counts for its line only. `// flow: ignore FLOW103 the id is unique` says that a table protects itself. The last line of the output says how many messages were kept quiet. For FLOW002, FLOW003 and FLOW004 it belongs on the line of the workflow or of the handler, where the message points to.
+The comment names the rules, and counts for its line only. `// flow: ignore FLOW103 the id is unique` says that a table protects itself. The last line of the output says how many messages were kept quiet. For FLOW002, FLOW003 and FLOW004 it belongs on the line that the message points to: the one of the workflow, of the handler, or of the call that starts the Flow.
 
 ## Which files it reads
 

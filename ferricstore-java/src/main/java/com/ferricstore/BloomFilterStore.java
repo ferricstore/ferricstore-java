@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * Remembers which values it has seen, in very little memory, with a small chance of a wrong "yes".
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>"No" is always right; "yes" is wrong with the error rate you choose. That is enough to skip
  * work that was probably done, or to ask a slow database only when the answer may be yes. Values
@@ -42,7 +42,7 @@ public final class BloomFilterStore {
      * @param key the filter; must not exist yet
      * @param errorRate how often "yes" may be wrong, such as 0.01 for one in a hundred
      * @param capacity how many different values you expect
-     * @param options none on FerricStore 0.12, which refuses further arguments
+     * @param options further arguments, sent as they are
      * @return {@code true} once created
      * @throws FerricStoreException if the key already exists ({@code item exists})
      */

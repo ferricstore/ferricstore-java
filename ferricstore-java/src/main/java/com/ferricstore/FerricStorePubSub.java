@@ -10,8 +10,8 @@ import java.util.Objects;
 /**
  * Receives messages that other programs publish on a channel, at the moment they are published.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong> It also
- * needs the native protocol ({@code ferric://}). Every session opens a connection of its own.
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support it.</strong> It needs
+ * the native protocol ({@code ferric://}). Every session opens a connection of its own.
  *
  * <p>A message goes only to those who listen at that moment. Nobody keeps it, so a program that was
  * away has missed it. Use it for "look again" signals, such as clearing a cache. When every message

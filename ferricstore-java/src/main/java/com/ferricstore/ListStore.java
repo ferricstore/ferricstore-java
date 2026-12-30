@@ -6,7 +6,7 @@ import java.util.List;
  * Reads and writes lists: ordered values you add and take at both ends, such as recent items or a
  * small queue.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>An item that was popped is gone, even when your program fails right after. For work that must
  * not get lost, with retries and a history, use a Flow: {@link

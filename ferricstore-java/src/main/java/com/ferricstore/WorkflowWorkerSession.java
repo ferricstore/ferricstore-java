@@ -113,9 +113,8 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      * running handlers may finish. When the time is up, handlers that still run are interrupted and
      * their Flows handed back too; what such a handler returns later is ignored.
      *
-     * <p>Handing back needs ferricstore2 0.2.11 or newer. On an older server or on FerricStore
-     * (Elixir) use {@link #close(Duration)}: a Flow that is left over then comes back when its
-     * lease ends.
+     * <p>Handing back needs ferricstore2 0.2.11 or newer. On an older server use {@link
+     * #close(Duration)}: a Flow that is left over then comes back when its lease ends.
      *
      * <pre>{@code
      * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");

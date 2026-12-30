@@ -188,9 +188,8 @@ public record SpawnChildrenOptions(
          * Names the group, so a Flow can have several, one after another. The default is {@code
          * default}.
          *
-         * <p>A group is made once. Spawning the same children again answers {@code OK} on
-         * ferricstore2; FerricStore (Elixir) refuses it with "child group idempotency conflict", as
-         * both do for other children.
+         * <p>A group is made once. Spawning the same children again answers {@code OK}, and other
+         * children are refused with "child group idempotency conflict".
          *
          * @param value up to 128 bytes
          * @return this builder

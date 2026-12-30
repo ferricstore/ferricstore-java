@@ -6,7 +6,7 @@ import java.util.List;
  * Reads and writes sets: groups of different values without an order, such as tags or people
  * online.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Adding a value twice changes nothing, and testing whether a value is in the set is fast at any
  * size. Use {@link SortedSetStore} when the values have a rank, and {@link HyperLogLogStore} when

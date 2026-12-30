@@ -49,6 +49,7 @@ import javax.lang.model.element.Element;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 
 /**
@@ -562,6 +563,7 @@ final class Reader {
 
     private Point attempt(TryTree node, Point here, Frame frame) {
         List<Point> body = new ArrayList<>(List.of(here));
+        int before = frame.returns.size();
         frame.attempts.push(body);
         Point end = here;
         for (Tree each : node.getResources()) {
@@ -582,7 +584,12 @@ final class Reader {
             return after;
         }
         Point last = after == null ? anywhere : after;
+        int made = frame.returns.size();
         Point finished = statement(node.getFinallyBlock(), last, frame, null);
+        if (finished == null) {
+            // A return in finally counts, and not the ones before it.
+            frame.returns.subList(before, made).clear();
+        }
         return after == null ? null : finished;
     }
 
@@ -916,7 +923,14 @@ final class Reader {
                         && !method.getModifiers().contains(Modifier.ABSTRACT);
         Function run = isDone ? null : project.functions().callee(node, frame.scope(), 0);
         if (run != null) {
-            return own(run, node, here, given, frame);
+            List<Result> ways = own(run, node, here, given, frame);
+            // "() -> kept[0] = decision" keeps it, and a Runnable gives nothing back.
+            boolean isKept =
+                    Syntax.bodyOf(run.node()) instanceof AssignmentTree
+                            && program.type(node).getKind() == TypeKind.VOID;
+            return isKept
+                    ? ways.stream().map(each -> new Result(each.point(), PLAIN)).toList()
+                    : ways;
         }
         boolean isByHand = name.startsWith("FerricStoreClient.") || name.startsWith("FlowSteps.");
         if (isByHand && BY_HAND.contains(simpleName(method)) && mentionsContext(node)) {

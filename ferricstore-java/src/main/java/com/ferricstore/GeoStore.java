@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * Stores places by longitude and latitude and finds the ones near a point.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>Place names go through the client's {@link Codec} when you add them, but {@link #geosearch},
  * {@link #geopos} and {@link #geohash} return undecoded {@code byte[]}. The places are kept in a

@@ -6,7 +6,7 @@ import java.util.List;
  * Counts how often each value appears, for a very large number of different values, in a fixed
  * amount of memory.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>The count of a value may be too high, never too low. Use it for questions such as "how often
  * was this address seen", where exact counters for every value would take too much memory. Use

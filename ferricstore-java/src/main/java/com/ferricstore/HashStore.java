@@ -7,7 +7,7 @@ import java.util.Map;
  * Reads and writes hashes: one key that holds many named fields, such as a profile or a shopping
  * cart.
  *
- * <p><strong>Needs the FerricStore (Elixir) server; ferricstore2 has only Flows.</strong>
+ * <p><strong>Legacy, kept for compatibility: ferricstore2 does not support these commands.</strong>
  *
  * <p>A hash lets you change one field without reading and writing the whole object, so two programs
  * can change different fields at the same time. Use {@link KeyValueStore} when you always read and

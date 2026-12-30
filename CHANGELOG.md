@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The checker finds a wrong first state in the program that starts the Flows, also when the handlers
+  are in another file: `CreateOptions.builder(...).state("chrage")`, `startAndClaim`, a schedule, and a
+  workflow whose first state has no handler, are FLOW002. Before, nothing was said.
+- The checker reads a `return` in `finally` as the one that counts, and no longer loses an outcome that
+  a lambda keeps in an array: that is a way it lists under `not checked`.
+- Added a guide to [testing](docs/testing.md) a queue or a workflow with JUnit, on a node that the test
+  starts by itself. The integration tests run its examples.
+- Comments say which commands `ferricstore2` does not support, in place of describing two servers.
+  [Troubleshooting](docs/troubleshooting.md) has the exact texts of "is not supported by this server".
+
 ## 0.11.0 - 2026-12-27
 
 - Added a checker that finds mistakes in workflow code before it runs: a state without a handler, a

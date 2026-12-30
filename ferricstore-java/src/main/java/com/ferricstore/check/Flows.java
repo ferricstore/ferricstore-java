@@ -13,6 +13,8 @@ final class Flows {
     private final List<Mention> claimed = new ArrayList<>();
     private final List<Mention> entered = new ArrayList<>();
     private final List<Start> starts = new ArrayList<>();
+    private final List<Workflow> starters = new ArrayList<>();
+    private final List<Begin> begins = new ArrayList<>();
     private final List<RetryRule> rules = new ArrayList<>();
     private final Set<String> childTypes = new HashSet<>();
 
@@ -26,7 +28,12 @@ final class Flows {
         Finder finder = new Finder(project);
         finder.find().forEach(flows.workflows::add);
         new Movers(project, flows, finder).find();
-        flows.workflows.removeIf(each -> each.handlers().isEmpty() && each.unread().isEmpty());
+        for (Workflow each : flows.workflows) {
+            if (each.handlers().isEmpty() && each.unread().isEmpty()) {
+                flows.starters.add(each);
+            }
+        }
+        flows.workflows.removeAll(flows.starters);
         return flows;
     }
 
@@ -49,6 +56,14 @@ final class Flows {
      * @param flow the workflow that it is called on, or {@code null}
      */
     record Start(Workflow flow, String type, boolean namesAState, boolean namesAPartition) {}
+
+    /**
+     * A call that puts a new Flow in a state by itself, whatever its workflow says.
+     *
+     * @param naming how to write the state there, with STATE in its place
+     * @param isNamed {@code false} when the state is left out, and is {@code queued}
+     */
+    record Begin(String type, Names states, boolean isNamed, String naming, Place place) {}
 
     /**
      * Where a Flow goes when its last try failed.
@@ -89,6 +104,19 @@ final class Flows {
 
     void addStart(Start start) {
         starts.add(start);
+    }
+
+    /** Workflows without handlers: a program makes one to start Flows with it. */
+    List<Workflow> starters() {
+        return starters;
+    }
+
+    List<Begin> begins() {
+        return begins;
+    }
+
+    void addBegin(Begin begin) {
+        begins.add(begin);
     }
 
     List<RetryRule> rules() {
