@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 final class WorkerSessionRuntime implements AutoCloseable {
@@ -15,15 +16,30 @@ final class WorkerSessionRuntime implements AutoCloseable {
 
     private final WorkerExecutorLease executorLease;
     private final HeldFlows flows;
+    private final LoginRenewal loginRenewal;
     private final ReentrantLock stateLock = new ReentrantLock();
     private final Condition idle = stateLock.newCondition();
     private State state = State.OPEN;
     private Thread activeCaller;
     private boolean drained = true;
 
-    WorkerSessionRuntime(WorkerExecutorLease executorLease, HeldFlows flows) {
+    WorkerSessionRuntime(
+            WorkerExecutorLease executorLease,
+            HeldFlows flows,
+            FerricStoreClient client,
+            Consumer<LoginExpiringEvent> onLoginExpiring) {
         this.executorLease = executorLease;
         this.flows = flows;
+        this.loginRenewal = LoginRenewal.start(client, onLoginExpiring, this::onLoginExpiryDrain);
+        this.flows.attachLoginRenewal(this.loginRenewal);
+    }
+
+    boolean isDraining() {
+        return flows.draining();
+    }
+
+    private void onLoginExpiryDrain(String reason) {
+        flows.beginLoginExpiryDrain(LoginExpiringEvent.REASON_MAX_LIFETIME_REACHED.equals(reason));
     }
 
     WorkerExecutorLease executorLease() {
@@ -79,6 +95,7 @@ final class WorkerSessionRuntime implements AutoCloseable {
             }
             return flows.drained();
         } finally {
+            closeLoginRenewal();
             if (interrupted) {
                 Thread.currentThread().interrupt();
             }
@@ -87,44 +104,53 @@ final class WorkerSessionRuntime implements AutoCloseable {
 
     boolean close(Duration timeout) {
         long remainingNanos = timeoutNanos(timeout);
-        stateLock.lock();
         try {
-            if (state == State.CLOSED) {
+            stateLock.lock();
+            try {
+                if (state == State.CLOSED) {
+                    return drained;
+                }
+                if (state == State.OPEN) {
+                    state = State.CLOSED;
+                    executorLease.close();
+                    return true;
+                }
+                if (Objects.equals(activeCaller, Thread.currentThread())) {
+                    throw new IllegalStateException(
+                            "cannot close a worker session from its active poll thread");
+                }
+                state = State.CLOSING;
+                while (state != State.CLOSED) {
+                    if (remainingNanos <= 0) {
+                        drained = false;
+                        state = State.CLOSED;
+                        executorLease.cancelActive();
+                        idle.signalAll();
+                        return false;
+                    }
+                    try {
+                        remainingNanos = idle.awaitNanos(remainingNanos);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        drained = false;
+                        state = State.CLOSED;
+                        executorLease.cancelActive();
+                        idle.signalAll();
+                        throw new FerricStoreException(
+                                "interrupted while closing worker session", e);
+                    }
+                }
                 return drained;
+            } finally {
+                stateLock.unlock();
             }
-            if (state == State.OPEN) {
-                state = State.CLOSED;
-                executorLease.close();
-                return true;
-            }
-            if (Objects.equals(activeCaller, Thread.currentThread())) {
-                throw new IllegalStateException(
-                        "cannot close a worker session from its active poll thread");
-            }
-            state = State.CLOSING;
-            while (state != State.CLOSED) {
-                if (remainingNanos <= 0) {
-                    drained = false;
-                    state = State.CLOSED;
-                    executorLease.cancelActive();
-                    idle.signalAll();
-                    return false;
-                }
-                try {
-                    remainingNanos = idle.awaitNanos(remainingNanos);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    drained = false;
-                    state = State.CLOSED;
-                    executorLease.cancelActive();
-                    idle.signalAll();
-                    throw new FerricStoreException("interrupted while closing worker session", e);
-                }
-            }
-            return drained;
         } finally {
-            stateLock.unlock();
+            closeLoginRenewal();
         }
+    }
+
+    private void closeLoginRenewal() {
+        loginRenewal.close();
     }
 
     @Override

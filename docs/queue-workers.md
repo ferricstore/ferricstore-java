@@ -155,6 +155,31 @@ QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
 
 Against an older server the client throws a `ClaimPreferenceUnsupportedException` over the native protocol; over HTTP the server refuses the claim.
 
+## Automatic temporary-login renewal
+
+When a client connects with a self-renewable [temporary login](production.md#temporary-logins) (`ACL ISSUE ... MAX ...`), `QueueWorker` automatically renews the login in the background with zero extra configuration.
+
+- Clients authenticated as `default` or without a username send zero extra commands. Static ACL users and fixed-lifetime logins (issued without `MAX`) disable renewal silently after the initial probe.
+- Renewal timing is anchored to `System.nanoTime()` and calibrated from server timestamps (HTTP `Date` headers or claimed Flow lease deadlines), so host wall-clock skew cannot delay renewal.
+- When `expiresAtMs >= maxExpiresAtMs` on the server clock (or the login is revoked/expired), the session enters graceful drain: it stops claiming new jobs, hands back unstarted jobs, lets running handlers finish cleanly, sets `session.isDraining()` to `true`, and invokes `onLoginExpiring` once:
+
+```java
+AtomicBoolean stopping = new AtomicBoolean();
+try (QueueWorkerSession session = new QueueClient(client)
+        .queue("send-email")
+        .worker("mailer-1")
+        .blockMs(5_000)
+        .onLoginExpiring(event -> {
+            System.out.println("draining " + event.username() + ": " + event.reason());
+            stopping.set(true);
+        })
+        .openSession(mail -> "sent")) {
+    while (running() && !stopping.get() && !session.isDraining()) {
+        session.runOnce();
+    }
+}
+```
+
 ## Do it without a worker
 
 `claimDue` gives you the Flows with their payloads, and `claimJobs` only what you need to report about them, which is quicker. You then extend, complete and retry them yourself:

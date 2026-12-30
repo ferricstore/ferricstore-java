@@ -160,6 +160,39 @@ The other way round you can lock yourself out: the server asks everybody to sign
 
 - Put no secrets into payloads, errors and attributes: everybody who may read the Flow sees them.
 
+## Temporary logins
+
+With `ferricstore2` 0.2.17 or newer, an autoscaler or control plane with `+acl|issue` can mint short-lived, partition- and type-scoped worker credentials instead of sharing static passwords:
+
+```java
+TemporaryLogin login = client.issueTemporaryLogin(
+        IssueTemporaryLoginOptions.builder(300)
+                .maxSeconds(3_600)
+                .name("mailer")
+                .types("send-email", "send-sms")
+                .rules("~acme:*", "+@worker")
+                .build());
+System.out.println("issued " + login); // password is always printed as [REDACTED]
+
+List<IssuedTemporaryLogin> active = client.listTemporaryLogins();
+TemporaryLoginRenewal renewed = client.renewTemporaryLogin(login.username(), 600);
+long revoked = client.revokeTemporaryLogins(
+        RevokeTemporaryLoginsOptions.usernames(login.username()));
+```
+
+- `TemporaryLogin.password()` exposes the raw secret to hand to the worker, while `TemporaryLogin.toString()` always redacts it as `[REDACTED]`.
+- `listTemporaryLogins()` lists the caller's own issued logins; pass `ListTemporaryLoginsOptions.all()` or `ListTemporaryLoginsOptions.byIssuer("scaler")` with admin permissions.
+- `revokeTemporaryLogins(...)` supports `usernames(...)`, `all()`, and `allBy("scaler")`.
+
+### Zero-config worker self-renewal and clock-skew safety
+
+When a `QueueWorker`, `WorkflowWorker`, or `FlowPushSubscription` runs on a client connected with a temporary login issued with `maxSeconds`, the SDK renews it automatically with no worker-side configuration:
+
+1. **Zero overhead for static logins**: clients without a username or authenticated as `default` send zero renewal commands; static non-default users and logins without `MAX` disable renewal silently after one probe (`ACL RENEW <username> TTL 604800`).
+2. **Clock-skew-safe scheduling**: the drain decision compares `expiresAtMs >= maxExpiresAtMs` purely on the server clock. Remaining-time estimation uses a 4-tier monotonic (`System.nanoTime()`) hierarchy: server-supplied clock fields if present, live calibration from HTTP `Date` headers (with a conservative 1,000 ms margin) or claimed Flow lease deadlines (`lease_deadline_ms - leaseMs`, immediately rescheduling sooner if needed), anchored monotonic offset, and a bounded skew-safe fallback when idle on native TCP. Delays are randomized across 40%–60% of remaining TTL and clamped to remaining headroom.
+3. **Graceful drain**: once `expiresAtMs >= maxExpiresAtMs` (reason `"max_lifetime_reached"`) or credentials are permanently revoked/expired after activation (reason `"revoked_or_expired"`), the worker stops claiming new Flows, hands back unstarted ones when credentials are still valid, lets held Flows finish cleanly, marks `session.isDraining()` true, and fires `onLoginExpiring` once (catching any callback `RuntimeException`).
+4. **Transient resilience**: temporary `BUSY`, `REROUTE`, `ERR flow store unavailable`, or network errors retry with exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s`, capped at `30s`). On reconnect, `NativeExecutor` always re-runs `AUTH` and stops immediately on `WRONGPASS`/`NOAUTH` without spinning.
+
 ## Test it
 
 - Handlers are plain methods. Test them without a server.

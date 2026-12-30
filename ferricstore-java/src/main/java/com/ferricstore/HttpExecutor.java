@@ -15,6 +15,9 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -108,6 +111,7 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
                     "WINDOW_UPDATE");
 
     private final URI commandEndpoint;
+    private final String configuredUsername;
     private final AtomicReference<HttpClient> client;
     private final Map<String, String> headers;
     private final Duration requestTimeout;
@@ -123,6 +127,7 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
     private final Object lifecycleLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<HttpClient.Version> observedVersion = new AtomicReference<>();
+    private final AtomicReference<ServerClockSample> observedServerClock = new AtomicReference<>();
     private final Set<ActiveExchange> activeExchanges = ConcurrentHashMap.newKeySet();
 
     private static final class ExecutorClosedException extends IllegalStateException {
@@ -263,6 +268,10 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
             Runnable beforeExchangeForTesting,
             Runnable beforeHttpSubmissionForTesting) {
         commandEndpoint = commandEndpoint(endpoint, options);
+        configuredUsername =
+                options.username() != null
+                        ? options.username()
+                        : options.password() != null ? "default" : null;
         client = new AtomicReference<>(createClient(options));
         headers = authenticationHeaders(options);
         requestTimeout = options.requestTimeout();
@@ -342,6 +351,14 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
      */
     public HttpClient.Version observedVersion() {
         return observedVersion.get();
+    }
+
+    String username() {
+        return configuredUsername;
+    }
+
+    ServerClockSample observedServerClock() {
+        return observedServerClock.get();
     }
 
     @Override
@@ -577,6 +594,7 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
                     }
                     try {
                         observedVersion.set(response.version());
+                        recordServerDateHeader(response);
                         boolean messagePack = messagePackResponse(response);
                         Map<String, Object> payload =
                                 response.body().length == 0
@@ -1378,6 +1396,27 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
             return seconds < 0 ? null : Math.multiplyExact(seconds, 1_000L);
         } catch (NumberFormatException | ArithmeticException ignored) {
             return null;
+        }
+    }
+
+    private void recordServerDateHeader(HttpResponse<?> response) {
+        String value = response.headers().firstValue("Date").orElse(null);
+        if (value == null || value.isBlank()) {
+            return;
+        }
+        try {
+            long dateMs =
+                    ZonedDateTime.parse(value.trim(), DateTimeFormatter.RFC_1123_DATE_TIME)
+                            .toInstant()
+                            .toEpochMilli();
+            if (dateMs > 0L) {
+                // HTTP Date has 1-second granularity: shift serverNowMs forward by +1,000 ms so
+                // remainingMs = expiresAtMs - serverNowMs carries a conservative -1,000 ms margin.
+                observedServerClock.set(
+                        new ServerClockSample(dateMs + 1_000L, nanoTime.getAsLong(), false));
+            }
+        } catch (DateTimeParseException ignored) {
+            // Ignore malformed Date headers from intermediaries.
         }
     }
 

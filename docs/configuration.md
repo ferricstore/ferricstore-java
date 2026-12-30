@@ -31,6 +31,8 @@ Use TLS as soon as the server is on another machine. Take the password from the 
 
 The port without one in the address is 6388 for `ferric://` and `ferrics://`.
 
+For short-lived, scoped worker credentials (`ferricstore2` 0.2.17+), see [Temporary logins](production.md#temporary-logins). Any `QueueWorker`, `WorkflowWorker`, or `FlowPushSubscription` opened on a client using a self-renewable temporary login renews it automatically over both native TCP/TLS and HTTP/HTTPS, using server-calibrated monotonic timing to stay immune to host clock skew.
+
 ## Codecs
 
 A codec turns your objects into the bytes the server stores, and back. It is used for payloads, results, errors and named values.

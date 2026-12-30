@@ -8,7 +8,7 @@ binary="$("$repo_dir/scripts/ensure-ferricstore2.sh")"
 host="${FERRICSTORE_HOST:-127.0.0.1}"
 port="${FERRICSTORE_PORT:-6388}"
 modules="${FERRICSTORE_INTEGRATION_MODULES:-ferricstore-java,ferricstore-examples}"
-integration_tests="${FERRICSTORE_INTEGRATION_TESTS:-FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,BigPayloadIntegrationTest,ClaimPreferenceIntegrationTest,FlowPushAndCompactCodecsIntegrationTest,FlowReleaseIntegrationTest,WorkerIntegrationTest,FanoutExampleIntegrationTest,LargePayloadsExampleIntegrationTest,DocumentationProgramsTest}"
+integration_tests="${FERRICSTORE_INTEGRATION_TESTS:-FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,BigPayloadIntegrationTest,ClaimPreferenceIntegrationTest,FlowPushAndCompactCodecsIntegrationTest,FlowReleaseIntegrationTest,TemporaryLoginIntegrationTest,WorkerIntegrationTest,FanoutExampleIntegrationTest,LargePayloadsExampleIntegrationTest,DocumentationProgramsTest}"
 work_dir="$(mktemp -d /tmp/ferricstore-java-native-integration.XXXXXX)"
 server_pid=""
 

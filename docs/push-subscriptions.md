@@ -65,6 +65,18 @@ A subscription lives on one native connection (`ferric://` or `ferrics://`; over
 
 The options of the claim that make no sense here are refused: `blockMs`, several states, payloads and named values.
 
+## Automatic temporary-login renewal
+
+When `openPushSubscription` runs on a client connected with a self-renewable [temporary login](production.md#temporary-logins), the subscription automatically renews the login in the background. Pass `onLoginExpiring` on `PushSubscriptionOptions.Builder` to be notified when the login reaches its maximum lifetime or is revoked; the subscription unsubscribes so no new Flows arrive while you finish the batch already in hand:
+
+```java
+ClaimDueOptions wanted = ClaimDueOptions.builder("thumbnail", "live-1").leaseMs(60_000).build();
+PushSubscriptionOptions options = PushSubscriptionOptions.builder(wanted)
+        .initialCredits(8)
+        .onLoginExpiring(event -> System.out.println("draining push: " + event.reason()))
+        .build();
+```
+
 ## Waiting on the server instead
 
 A claim with `blockMs` waits on the server until something is due, for at most the time you give. It is nearly as quick, brings payloads, and works over HTTP too:

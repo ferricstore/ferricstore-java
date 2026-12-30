@@ -9,6 +9,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -328,6 +329,29 @@ public final class WorkflowWorker {
         return prefer(new ClaimPreference(settings.preference().partitions(), value));
     }
 
+    /**
+     * Registers a callback invoked once when automatic temporary-login self-renewal begins draining
+     * this worker because the login reached its maximum lifetime or was revoked or expired.
+     *
+     * <p>Self-renewal itself requires no configuration: any worker connected with a self-renewable
+     * temporary login renews it automatically in the background. Use this callback to stop your
+     * poll loop or request fresh credentials when the worker enters drain.
+     *
+     * <pre>{@code
+     * AtomicBoolean stopping = new AtomicBoolean();
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * WorkflowWorker shipper = order.worker("shipper-1", null)
+     *         .onLoginExpiring(event -> stopping.set(true));
+     * }</pre>
+     *
+     * @param callback invoked once on drain; {@code null} clears any previous callback
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public WorkflowWorker onLoginExpiring(Consumer<LoginExpiringEvent> callback) {
+        return with(settings.withOnLoginExpiring(callback));
+    }
+
     private WorkflowWorker prefer(ClaimPreference next) {
         return with(settings.withPreference(next));
     }
@@ -380,7 +404,13 @@ public final class WorkflowWorker {
             throw new IllegalArgumentException("executor cannot be null");
         }
         requireDispatchingExecutor(executor);
-        return runStatesAsync(0, 0, executor);
+        AtomicBoolean draining = new AtomicBoolean();
+        LoginRenewal loginRenewal =
+                LoginRenewal.start(
+                        client, settings.onLoginExpiring(), reason -> draining.set(true));
+        CompletableFuture<Integer> result = runStatesAsync(0, 0, executor, draining, loginRenewal);
+        result.whenComplete((ignored, failure) -> loginRenewal.close());
+        return result;
     }
 
     private static void requireDispatchingExecutor(Executor executor) {
@@ -423,6 +453,14 @@ public final class WorkflowWorker {
 
     HeldFlows holdFlows() {
         return settings.holdFlows(client);
+    }
+
+    FerricStoreClient client() {
+        return client;
+    }
+
+    Consumer<LoginExpiringEvent> onLoginExpiringCallback() {
+        return settings.onLoginExpiring();
     }
 
     int runOnce(WorkerExecutorLease executorLease, HeldFlows flows) {
@@ -530,8 +568,12 @@ public final class WorkflowWorker {
     }
 
     private CompletableFuture<Integer> runStatesAsync(
-            int stateIndex, int applied, Executor handlerExecutor) {
-        if (stateIndex == states.size()) {
+            int stateIndex,
+            int applied,
+            Executor handlerExecutor,
+            AtomicBoolean draining,
+            LoginRenewal loginRenewal) {
+        if (draining.get() || stateIndex == states.size()) {
             return CompletableFuture.completedFuture(applied);
         }
         String state = states.get(stateIndex);
@@ -539,7 +581,8 @@ public final class WorkflowWorker {
             return CompletableFuture.failedFuture(
                     new FerricStoreException("no workflow handler for state " + state));
         }
-        return runStateBatchesAsync(stateIndex, applied, 0, state, handlerExecutor);
+        return runStateBatchesAsync(
+                stateIndex, applied, 0, state, handlerExecutor, draining, loginRenewal);
     }
 
     private CompletableFuture<Integer> runStateBatchesAsync(
@@ -547,9 +590,14 @@ public final class WorkflowWorker {
             int applied,
             int claimedForState,
             String state,
-            Executor handlerExecutor) {
+            Executor handlerExecutor,
+            AtomicBoolean draining,
+            LoginRenewal loginRenewal) {
+        if (draining.get()) {
+            return CompletableFuture.completedFuture(applied);
+        }
         if (claimedForState >= settings.batchSize()) {
-            return runStatesAsync(stateIndex + 1, applied, handlerExecutor);
+            return runStatesAsync(stateIndex + 1, applied, handlerExecutor, draining, loginRenewal);
         }
         int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimedForState);
         CompletableFuture<List<FlowRecord>> claimed;
@@ -568,7 +616,9 @@ public final class WorkflowWorker {
                                 applied,
                                 claimedForState,
                                 state,
-                                handlerExecutor));
+                                handlerExecutor,
+                                draining,
+                                loginRenewal));
     }
 
     private CompletableFuture<Integer> continueStateBatchAsync(
@@ -578,10 +628,19 @@ public final class WorkflowWorker {
             int applied,
             int claimedForState,
             String state,
-            Executor handlerExecutor) {
+            Executor handlerExecutor,
+            AtomicBoolean draining,
+            LoginRenewal loginRenewal) {
         requireClaimLimit(jobs, claimLimit);
         if (jobs.isEmpty()) {
-            return runStatesAsync(stateIndex + 1, applied, handlerExecutor);
+            return runStatesAsync(stateIndex + 1, applied, handlerExecutor, draining, loginRenewal);
+        }
+        for (FlowRecord job : jobs) {
+            Long leaseDeadlineMs = job.leaseDeadlineMs();
+            if (leaseDeadlineMs != null) {
+                loginRenewal.calibrateFromLease(leaseDeadlineMs, settings.leaseMs());
+                break;
+            }
         }
         AtomicBoolean putBack = new AtomicBoolean();
         return AsyncFutures.compose(
@@ -589,13 +648,27 @@ public final class WorkflowWorker {
                 handled -> {
                     int totalClaimedForState = claimedForState + jobs.size();
                     int totalApplied = applied + handled;
+                    if (draining.get()) {
+                        return CompletableFuture.completedFuture(totalApplied);
+                    }
                     if (jobs.size() < claimLimit
                             || totalClaimedForState >= settings.batchSize()
                             || putBack.get()) {
-                        return runStatesAsync(stateIndex + 1, totalApplied, handlerExecutor);
+                        return runStatesAsync(
+                                stateIndex + 1,
+                                totalApplied,
+                                handlerExecutor,
+                                draining,
+                                loginRenewal);
                     }
                     return runStateBatchesAsync(
-                            stateIndex, totalApplied, totalClaimedForState, state, handlerExecutor);
+                            stateIndex,
+                            totalApplied,
+                            totalClaimedForState,
+                            state,
+                            handlerExecutor,
+                            draining,
+                            loginRenewal);
                 });
     }
 

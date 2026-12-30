@@ -1,6 +1,7 @@
 package com.ferricstore;
 
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Which work the server sends to you, and how much of it at a time. See {@link
@@ -22,8 +23,14 @@ import java.util.Objects;
  * @param claim the work you want, and how long you hold it
  * @param initialCredits how many Flows the server may send before you grant more
  * @param maxBatch how many Flows come together at most
+ * @param onLoginExpiring optional callback invoked when automatic temporary-login self-renewal
+ *     begins draining this subscription; {@code null} for none
  */
-public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits, int maxBatch) {
+public record PushSubscriptionOptions(
+        ClaimDueOptions claim,
+        int initialCredits,
+        int maxBatch,
+        Consumer<LoginExpiringEvent> onLoginExpiring) {
     static final int MAX_BATCH = 10_000;
     static final int MAX_CREDITS = 100_000;
 
@@ -72,6 +79,22 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
     }
 
     /**
+     * Creates push subscription options without a login-expiring callback.
+     *
+     * <pre>{@code
+     * PushSubscriptionOptions options = new PushSubscriptionOptions(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build(), 16, 16);
+     * }</pre>
+     *
+     * @param claim the work you want, and how long you hold it
+     * @param initialCredits how many Flows the server may send before you grant more
+     * @param maxBatch how many Flows come together at most
+     */
+    public PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits, int maxBatch) {
+        this(claim, initialCredits, maxBatch, null);
+    }
+
+    /**
      * Starts the description of a subscription.
      *
      * <pre>{@code
@@ -101,6 +124,7 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
         private final ClaimDueOptions claim;
         private int initialCredits = 16;
         private int maxBatch = 16;
+        private Consumer<LoginExpiringEvent> onLoginExpiring;
 
         private Builder(ClaimDueOptions claim) {
             this.claim = Objects.requireNonNull(claim, "claim");
@@ -133,6 +157,26 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
         }
 
         /**
+         * Registers a callback invoked once when automatic temporary-login self-renewal begins
+         * draining this subscription because the login reached its maximum lifetime or was revoked
+         * or expired.
+         *
+         * <pre>{@code
+         * PushSubscriptionOptions options = PushSubscriptionOptions.builder(
+         *                 ClaimDueOptions.builder("resize-photo", "worker-1").build())
+         *         .onLoginExpiring(event -> System.out.println("draining: " + event.reason()))
+         *         .build();
+         * }</pre>
+         *
+         * @param value callback to invoke, or {@code null} for none
+         * @return this builder
+         */
+        public Builder onLoginExpiring(Consumer<LoginExpiringEvent> value) {
+            this.onLoginExpiring = value;
+            return this;
+        }
+
+        /**
          * Makes the options.
          *
          * @return the options, ready for {@link
@@ -141,7 +185,7 @@ public record PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits,
          *     setting that a subscription does not support
          */
         public PushSubscriptionOptions build() {
-            return new PushSubscriptionOptions(claim, initialCredits, maxBatch);
+            return new PushSubscriptionOptions(claim, initialCredits, maxBatch, onLoginExpiring);
         }
     }
 }

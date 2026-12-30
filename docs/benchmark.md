@@ -1,6 +1,6 @@
 # Java SDK benchmarks
 
-The workflow benchmark drives the public SDK API against a real Rust `ferricstore2` (`v0.2.15`)
+The workflow benchmark drives the public SDK API against a real Rust `ferricstore2` (`v0.2.17`)
 node. Both Java 17 and Java 21 run the same code path over native TCP or HTTP/1.1 (`json` or
 `msgpack`).
 
@@ -62,7 +62,7 @@ mise run benchmark:workflow:matrix
 ```
 
 It builds once and runs five independently isolated samples for each Java 17/21 native, HTTP/1.1
-JSON, and HTTP/1.1 MessagePack scenario. Every sample starts a fresh `ferricstore2` (`v0.2.15`)
+JSON, and HTTP/1.1 MessagePack scenario. Every sample starts a fresh `ferricstore2` (`v0.2.17`)
 process with a clean temporary data directory and 16 shards, waits for readiness, performs an
 excluded JVM warm-up, and then measures 10,000 flows. This keeps the storage state identical across
 samples and prevents completed records from depressing later results. Every sample must create and
