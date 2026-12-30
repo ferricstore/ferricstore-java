@@ -325,4 +325,15 @@ public record FlowRecord(
         }
         return value == null ? null : String.valueOf(value);
     }
+
+    Long leaseDeadlineMs() {
+        Object value = raw.get("lease_deadline_ms");
+        if (value == null) {
+            value = raw.get("lease_expires_at_ms");
+        }
+        if (value instanceof Number number && number.longValue() > 0L) {
+            return number.longValue();
+        }
+        return null;
+    }
 }

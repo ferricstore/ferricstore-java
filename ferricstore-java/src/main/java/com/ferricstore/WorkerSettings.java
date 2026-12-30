@@ -1,6 +1,7 @@
 package com.ferricstore;
 
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 
 /**
  * What a worker was told, the same for both kinds. Each change makes new settings.
@@ -8,6 +9,8 @@ import java.util.concurrent.ExecutorService;
  * @param reclaimExpired {@code null} leaves it to the server
  * @param blockMs how long one poll waits for work, 0 for not at all
  * @param renewLease whether a lease is kept while its handler runs
+ * @param onLoginExpiring optional callback invoked once when automatic temporary-login self-renewal
+ *     triggers graceful drain
  */
 record WorkerSettings(
         int batchSize,
@@ -19,7 +22,8 @@ record WorkerSettings(
         long blockMs,
         Boolean reclaimExpired,
         String partitionKey,
-        ClaimPreference preference) {
+        ClaimPreference preference,
+        Consumer<LoginExpiringEvent> onLoginExpiring) {
     static final WorkerSettings DEFAULTS =
             new WorkerSettings(
                     WorkerExecutors.DEFAULT_BATCH_SIZE,
@@ -31,7 +35,8 @@ record WorkerSettings(
                     0,
                     null,
                     null,
-                    ClaimPreference.NONE);
+                    ClaimPreference.NONE,
+                    null);
 
     WorkerSettings {
         WorkerExecutors.requirePositive("batchSize", batchSize);
@@ -84,6 +89,21 @@ record WorkerSettings(
         return asking(blockMs, reclaimExpired, partitionKey, value);
     }
 
+    WorkerSettings withOnLoginExpiring(Consumer<LoginExpiringEvent> value) {
+        return new WorkerSettings(
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                leaseMs,
+                renewLease,
+                blockMs,
+                reclaimExpired,
+                partitionKey,
+                preference,
+                value);
+    }
+
     WorkerExecutorLease openExecutorLease() {
         return WorkerExecutorLease.create(concurrency, virtualThreads, executor);
     }
@@ -123,7 +143,8 @@ record WorkerSettings(
                 blockMs,
                 reclaimExpired,
                 partitionKey,
-                preference);
+                preference,
+                onLoginExpiring);
     }
 
     private WorkerSettings asking(
@@ -141,6 +162,7 @@ record WorkerSettings(
                 newBlockMs,
                 newReclaimExpired,
                 newPartitionKey,
-                newPreference);
+                newPreference,
+                onLoginExpiring);
     }
 }

@@ -5,6 +5,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
@@ -21,6 +22,7 @@ final class HeldFlows {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition quiet = lock.newCondition();
     private final Set<Held> flows = new LinkedHashSet<>();
+    private final AtomicReference<LoginRenewal> loginRenewal = new AtomicReference<>();
     // Claims, outcomes and releases that are on their way to the server.
     private int inFlight;
     // Set once a drain began.
@@ -35,6 +37,10 @@ final class HeldFlows {
         this.renewLeases = renewLeases;
     }
 
+    void attachLoginRenewal(LoginRenewal renewal) {
+        this.loginRenewal.set(renewal);
+    }
+
     /** Claims and holds Flows. A draining worker gets none, and hands back what still arrives. */
     List<Held> claim(Supplier<List<FlowRecord>> claim) {
         lock.lock();
@@ -47,7 +53,9 @@ final class HeldFlows {
             lock.unlock();
         }
         try {
-            List<Held> claimed = claim.get().stream().map(Held::new).toList();
+            List<FlowRecord> records = claim.get();
+            calibrateLoginRenewal(records);
+            List<Held> claimed = records.stream().map(Held::new).toList();
             if (hold(claimed)) {
                 return claimed;
             }
@@ -55,6 +63,20 @@ final class HeldFlows {
             return List.of();
         } finally {
             settled();
+        }
+    }
+
+    private void calibrateLoginRenewal(List<FlowRecord> records) {
+        LoginRenewal renewal = loginRenewal.get();
+        if (renewal == null || records.isEmpty()) {
+            return;
+        }
+        for (FlowRecord record : records) {
+            Long leaseDeadlineMs = record.leaseDeadlineMs();
+            if (leaseDeadlineMs != null) {
+                renewal.calibrateFromLease(leaseDeadlineMs, leaseMs);
+                return;
+            }
         }
     }
 
@@ -107,6 +129,43 @@ final class HeldFlows {
         }
         try {
             release(waiting);
+        } finally {
+            settled();
+        }
+    }
+
+    /**
+     * Stops new claims when temporary-login self-renewal hits max lifetime or permanent auth
+     * refusal. Running handlers keep going so held Flows finish cleanly; unstarted Flows are handed
+     * back on a best-effort basis when credentials are still valid.
+     */
+    void beginLoginExpiryDrain(boolean releaseWaiting) {
+        List<ClaimedItem> waiting;
+        ReleaseOutcome releaseOutcome;
+        lock.lock();
+        try {
+            if (drain == null) {
+                drain =
+                        new ReleaseOutcome(
+                                releaseWaiting ? "login_expiring" : "login_revoked", null);
+            }
+            releaseOutcome = drain;
+            waiting = take(Phase.WAITING);
+            inFlight++;
+        } finally {
+            lock.unlock();
+        }
+        try {
+            if (releaseWaiting && !waiting.isEmpty()) {
+                FlowReleases.Released result =
+                        FlowReleases.releaseAll(client, waiting, releaseOutcome);
+                lock.lock();
+                try {
+                    released += result.count();
+                } finally {
+                    lock.unlock();
+                }
+            }
         } finally {
             settled();
         }

@@ -28,7 +28,31 @@ public final class QueueWorkerSession implements AutoCloseable {
     QueueWorkerSession(QueueWorker worker, QueueHandler handler) {
         this.worker = worker;
         this.handler = handler;
-        this.runtime = new WorkerSessionRuntime(worker.openExecutorLease(), worker.holdFlows());
+        this.runtime =
+                new WorkerSessionRuntime(
+                        worker.openExecutorLease(),
+                        worker.holdFlows(),
+                        worker.client(),
+                        worker.onLoginExpiringCallback());
+    }
+
+    /**
+     * Whether this session has stopped claiming new jobs because {@link #drain()} was called or
+     * automatic temporary-login self-renewal reached its maximum lifetime or was revoked.
+     *
+     * <pre>{@code
+     * try (QueueWorkerSession session = new QueueClient(client).queue("send-email")
+     *         .worker("mailer-1").blockMs(5_000).openSession(mail -> "sent")) {
+     *     while (running() && !session.isDraining()) {
+     *         session.runOnce();
+     *     }
+     * }
+     * }</pre>
+     *
+     * @return {@code true} when the session is draining and will not claim further jobs
+     */
+    public boolean isDraining() {
+        return runtime.isDraining();
     }
 
     /**

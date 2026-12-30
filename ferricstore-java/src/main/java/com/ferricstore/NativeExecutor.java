@@ -152,6 +152,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             new AtomicInteger(NativeProtocol.DEFAULT_MAX_RESPONSE_BYTES);
     private final AtomicReference<NegotiatedCapabilities> negotiatedCapabilities =
             new AtomicReference<>();
+    private final AtomicReference<ServerClockSample> observedServerClock = new AtomicReference<>();
     private final AtomicBoolean authenticated = new AtomicBoolean();
     private final Set<SessionOpening> sessionOpenings = new HashSet<>();
 
@@ -345,6 +346,14 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             throw new IllegalStateException("FerricStore HELLO negotiation is not complete");
         }
         return current;
+    }
+
+    String username() {
+        return endpoint.username();
+    }
+
+    ServerClockSample observedServerClock() {
+        return observedServerClock.get();
     }
 
     void runWithWriteLockForTesting(Runnable action) {
@@ -2083,6 +2092,10 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                             declaredMaxRequestFrameBytes.set(
                                     next.declaredMaxRequestFrameBytes.get());
                             negotiatedCapabilities.set(next.negotiatedCapabilities.get());
+                            ServerClockSample nextClock = next.observedServerClock.get();
+                            if (nextClock != null) {
+                                observedServerClock.set(nextClock);
+                            }
                             if (!created.complete(next)) {
                                 next.close();
                             }
@@ -2403,6 +2416,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         maxRequestFrameBytes.set(
                 Math.min(MAX_REQUEST_BYTES, NativeHelloContract.maxFrameBytes(helloValue)));
         negotiatedCapabilities.set(capabilities);
+        captureHelloServerClock(helloValue);
 
         if (capabilities.authRequired() && endpoint.password() == null) {
             throw new NativeProtocolException(
@@ -2418,6 +2432,17 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         if (closed.get()) {
             throw new NativeProtocolException(
                     "native connection failed while it was opened", terminationFailure.get());
+        }
+    }
+
+    private void captureHelloServerClock(Object helloValue) {
+        if (!(helloValue instanceof Map<?, ?> rawHello)) {
+            return;
+        }
+        Object rawNow = rawHello.get("server_now_ms");
+        if (rawNow instanceof Number number && number.longValue() > 0L) {
+            observedServerClock.set(
+                    new ServerClockSample(number.longValue(), nanoTime.getAsLong(), true));
         }
     }
 

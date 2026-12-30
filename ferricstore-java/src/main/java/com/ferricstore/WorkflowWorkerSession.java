@@ -23,7 +23,32 @@ public final class WorkflowWorkerSession implements AutoCloseable {
 
     WorkflowWorkerSession(WorkflowWorker worker) {
         this.worker = worker;
-        this.runtime = new WorkerSessionRuntime(worker.openExecutorLease(), worker.holdFlows());
+        this.runtime =
+                new WorkerSessionRuntime(
+                        worker.openExecutorLease(),
+                        worker.holdFlows(),
+                        worker.client(),
+                        worker.onLoginExpiringCallback());
+    }
+
+    /**
+     * Whether this session has stopped claiming new Flows because {@link #drain()} was called or
+     * automatic temporary-login self-renewal reached its maximum lifetime or was revoked.
+     *
+     * <pre>{@code
+     * Workflow order = new WorkflowClient(client).workflow("ship-order", "paid");
+     * order.state("paid", ctx -> Outcomes.complete("shipped"));
+     * try (WorkflowWorkerSession session = order.worker("shipper-1", null).openSession()) {
+     *     while (running() && !session.isDraining()) {
+     *         session.runOnce();
+     *     }
+     * }
+     * }</pre>
+     *
+     * @return {@code true} when the session is draining and will not claim further Flows
+     */
+    public boolean isDraining() {
+        return runtime.isDraining();
     }
 
     /**

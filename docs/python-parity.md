@@ -1,6 +1,6 @@
 # Python SDK Parity
 
-This checklist tracks Java SDK parity against `ferricstore-python` on Rust `ferricstore2` (`v0.2.15`).
+This checklist tracks Java SDK parity against `ferricstore-python` on Rust `ferricstore2` (`v0.2.17`).
 
 Legend:
 
@@ -52,6 +52,7 @@ Legend:
 | `FLOW.POLICY.SET`, `FLOW.POLICY.GET` | Done | Includes replacement/CAS, indexed metadata, global retry, per-state retry, `maxReleases`, and FIFO/parallel modes. |
 | `FLOW.RETENTION_CLEANUP` | Done | |
 | Push delivery subscriptions | Done | `client.openPushSubscription` over native TCP/TLS. |
+| Temporary logins (`ACL ISSUE`/`RENEW`/`REVOKE`/`ISSUED`) & zero-config worker self-renewal | Done | `issueTemporaryLogin`, `renewTemporaryLogin`, `revokeTemporaryLogins`, `listTemporaryLogins`, plus automatic self-renewal & `onLoginExpiring` on `QueueWorker`, `WorkflowWorker`, and `FlowPushSubscription` (`ferricstore2` 0.2.17+). |
 
 ## Queue API
 

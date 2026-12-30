@@ -26,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -72,6 +73,8 @@ public final class FerricStoreClient implements AutoCloseable {
     private final CommandExecutor executor;
     private final AutoCloseable closeable;
     private final Codec codec;
+    private final String explicitUsername;
+    private final AtomicBoolean loginPermanentlyNonRenewable = new AtomicBoolean();
     private final KeyValueStore kv;
     private final HashStore hash;
     private final ListStore lists;
@@ -96,9 +99,18 @@ public final class FerricStoreClient implements AutoCloseable {
     private final Set<LeaseRenewal> leaseRenewals = ConcurrentHashMap.newKeySet();
 
     private FerricStoreClient(CommandExecutor executor, AutoCloseable closeable, Codec codec) {
+        this(executor, closeable, codec, null);
+    }
+
+    private FerricStoreClient(
+            CommandExecutor executor,
+            AutoCloseable closeable,
+            Codec codec,
+            String explicitUsername) {
         this.executor = executor;
         this.closeable = closeable;
         this.codec = codec == null ? new RawCodec() : codec;
+        this.explicitUsername = explicitUsername;
         this.kv = new KeyValueStore(this);
         this.hash = new HashStore(this);
         this.lists = new ListStore(this);
@@ -299,6 +311,42 @@ public final class FerricStoreClient implements AutoCloseable {
      */
     public static FerricStoreClient fromExecutor(CommandExecutor executor, Codec codec) {
         return new FerricStoreClient(executor, null, codec);
+    }
+
+    static FerricStoreClient fromExecutorForTesting(
+            CommandExecutor executor, Codec codec, String username) {
+        return new FerricStoreClient(executor, null, codec, username);
+    }
+
+    String configuredUsername() {
+        if (explicitUsername != null) {
+            return explicitUsername;
+        }
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            return nativeExecutor.username();
+        }
+        if (executor instanceof HttpExecutor httpExecutor) {
+            return httpExecutor.username();
+        }
+        return null;
+    }
+
+    boolean isLoginPermanentlyNonRenewable() {
+        return loginPermanentlyNonRenewable.get();
+    }
+
+    void markLoginPermanentlyNonRenewable() {
+        loginPermanentlyNonRenewable.set(true);
+    }
+
+    ServerClockSample observedServerClock() {
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            return nativeExecutor.observedServerClock();
+        }
+        if (executor instanceof HttpExecutor httpExecutor) {
+            return httpExecutor.observedServerClock();
+        }
+        return null;
     }
 
     /**
@@ -2561,7 +2609,9 @@ public final class FerricStoreClient implements AutoCloseable {
             throw new FlowPushUnsupportedException(
                     "FLOW.PUSH.SUBSCRIBE requires a native TCP/TLS connection");
         }
-        return nativeExecutor.openPushSubscription(options);
+        FlowPushSubscription subscription = nativeExecutor.openPushSubscription(options);
+        subscription.attachLoginRenewal(this, options.onLoginExpiring());
+        return subscription;
     }
 
     /**
@@ -4621,6 +4671,141 @@ public final class FerricStoreClient implements AutoCloseable {
         }
         throw new IllegalStateException(
                 "connection-affine sessions require the native TCP/TLS transport");
+    }
+
+    /**
+     * Issues a short-lived, scoped ACL user ({@code ACL ISSUE}) for a worker or service. Requires
+     * {@code ferricstore2} 0.2.17 or newer.
+     *
+     * <p>When {@link IssueTemporaryLoginOptions#maxSeconds()} is set, workers connecting with the
+     * returned credentials automatically renew the login in the background and drain gracefully
+     * when {@code maxExpiresAtMs} is reached. The returned {@link TemporaryLogin#toString()}
+     * redacts the password as {@code [REDACTED]}.
+     *
+     * <pre>{@code
+     * TemporaryLogin login = client.issueTemporaryLogin(
+     *         IssueTemporaryLoginOptions.builder(300)
+     *                 .maxSeconds(3_600)
+     *                 .name("mailer")
+     *                 .types("send-email", "send-sms")
+     *                 .rules("~acme:*", "+@worker")
+     *                 .build());
+     * System.out.println("issued " + login.username() + ", canSelfRenew=" + login.canSelfRenew());
+     * }</pre>
+     *
+     * @param options lifetime, optional maximum lifetime, prefix, Flow types, and ACL rules
+     * @return the newly issued credentials and expiry timestamps
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FerricStoreException if the server refuses the command, does not support temporary
+     *     logins, or has not finalized cluster format upgrade
+     */
+    public TemporaryLogin issueTemporaryLogin(IssueTemporaryLoginOptions options) {
+        List<Object> cmd = TemporaryLogins.issueCommand(options);
+        try {
+            return TemporaryLogins.parseIssued(command(cmd));
+        } catch (FerricStoreException error) {
+            throw TemporaryLogins.translateError("ISSUE", error);
+        }
+    }
+
+    /**
+     * Extends an existing temporary login's lifetime ({@code ACL RENEW <username> TTL <ttl_s>}).
+     * Requires {@code ferricstore2} 0.2.17 or newer.
+     *
+     * <p>Issuers and admins may renew logins they own, and a temporary login issued with {@code
+     * MAX} may renew itself up to its maximum lifetime (which {@link QueueWorker}, {@link
+     * WorkflowWorker}, and {@link FlowPushSubscription} perform automatically).
+     *
+     * <pre>{@code
+     * TemporaryLoginRenewal renewed = client.renewTemporaryLogin("mailer.abc", 600);
+     * System.out.println(renewed.username() + " expires at " + renewed.expiresAtMs());
+     * }</pre>
+     *
+     * @param username the temporary login username
+     * @param ttlSeconds requested extension in seconds, from 1 to {@value
+     *     IssueTemporaryLoginOptions#MAX_LIFETIME_SECONDS}
+     * @return the updated expiry timestamps
+     * @throws IllegalArgumentException if {@code username} is blank or {@code ttlSeconds} is out of
+     *     range
+     * @throws FerricStoreException if the login does not exist, permission is denied, or the server
+     *     does not support temporary logins
+     */
+    public TemporaryLoginRenewal renewTemporaryLogin(String username, long ttlSeconds) {
+        List<Object> cmd = TemporaryLogins.renewCommand(username, ttlSeconds);
+        try {
+            return TemporaryLogins.parseRenewReply(command(cmd)).renewal();
+        } catch (FerricStoreException error) {
+            throw TemporaryLogins.translateError("RENEW", error);
+        }
+    }
+
+    /**
+     * Revokes one or more temporary logins immediately ({@code ACL REVOKE}). Requires {@code
+     * ferricstore2} 0.2.17 or newer.
+     *
+     * <pre>{@code
+     * long revoked = client.revokeTemporaryLogins(
+     *         RevokeTemporaryLoginsOptions.usernames("mailer.abc"));
+     * long allMine = client.revokeTemporaryLogins(RevokeTemporaryLoginsOptions.all());
+     * }</pre>
+     *
+     * @param options selects specific usernames, all caller-issued logins, or all logins by an
+     *     issuer
+     * @return the number of revoked temporary logins
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FerricStoreException if permission is denied or the server does not support temporary
+     *     logins
+     */
+    public long revokeTemporaryLogins(RevokeTemporaryLoginsOptions options) {
+        List<Object> cmd = TemporaryLogins.revokeCommand(options);
+        try {
+            return Resp.number(command(cmd));
+        } catch (FerricStoreException error) {
+            throw TemporaryLogins.translateError("REVOKE", error);
+        }
+    }
+
+    /**
+     * Lists active temporary logins issued by the calling user ({@code ACL ISSUED}). Requires
+     * {@code ferricstore2} 0.2.17 or newer.
+     *
+     * <pre>{@code
+     * for (IssuedTemporaryLogin login : client.listTemporaryLogins()) {
+     *     System.out.println(login.username() + " expires at " + login.expiresAtMs());
+     * }
+     * }</pre>
+     *
+     * @return active temporary logins owned by the calling user
+     * @throws FerricStoreException if permission is denied or the server does not support temporary
+     *     logins
+     */
+    public List<IssuedTemporaryLogin> listTemporaryLogins() {
+        return listTemporaryLogins(ListTemporaryLoginsOptions.own());
+    }
+
+    /**
+     * Lists active temporary logins matching the given filter ({@code ACL ISSUED}, {@code ACL
+     * ISSUED ALL}, or {@code ACL ISSUED BY <issuer>}). Requires {@code ferricstore2} 0.2.17 or
+     * newer.
+     *
+     * <pre>{@code
+     * List<IssuedTemporaryLogin> byScaler =
+     *         client.listTemporaryLogins(ListTemporaryLoginsOptions.byIssuer("scaler"));
+     * }</pre>
+     *
+     * @param options selects caller-owned logins, all logins, or logins by one issuer
+     * @return matching active temporary logins
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FerricStoreException if permission is denied or the server does not support temporary
+     *     logins
+     */
+    public List<IssuedTemporaryLogin> listTemporaryLogins(ListTemporaryLoginsOptions options) {
+        List<Object> cmd = TemporaryLogins.listCommand(options);
+        try {
+            return TemporaryLogins.parseIssuedList(command(cmd));
+        } catch (FerricStoreException error) {
+            throw TemporaryLogins.translateError("ISSUED", error);
+        }
     }
 
     /**

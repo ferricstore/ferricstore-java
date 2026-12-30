@@ -18,7 +18,7 @@ mise run coverage
 
 ## Against a real server
 
-Integration tests run against the pinned Rust `ferricstore2` (`v0.2.15`) binary. `scripts/ensure-ferricstore2.sh` uses `FERRICSTORE_BINARY` when set and executable, or downloads and SHA-256 verifies the `v0.2.15` release for your OS and architecture into `~/.cache/ferricstore2`.
+Integration tests run against the pinned Rust `ferricstore2` (`v0.2.17`) binary. `scripts/ensure-ferricstore2.sh` uses `FERRICSTORE_BINARY` when set and executable, or downloads and SHA-256 verifies the `v0.2.17` release for your OS and architecture into `~/.cache/ferricstore2`.
 
 ```bash
 mise run integration:java17

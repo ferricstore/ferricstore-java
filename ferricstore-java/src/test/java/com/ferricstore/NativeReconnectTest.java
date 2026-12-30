@@ -22,6 +22,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -140,6 +141,40 @@ final class NativeReconnectTest {
                 assertEquals("2 GET", Resp.string(command.get(5, TimeUnit.SECONDS)));
             }
             assertEquals(2, server.connections.get());
+        }
+    }
+
+    @Test
+    void reconnectAlwaysReRunsAuthAndDoesNotSpinOnWrongpass() throws Exception {
+        try (Server server = new Server()) {
+            server.authRequired.set(true);
+            try (NativeExecutor executor =
+                    NativeExecutor.connect("ferric://worker.1:secret@127.0.0.1:" + server.port())) {
+                assertEquals(1, server.authCalls.get());
+                assertEquals("1 GET", answer(executor, "GET", "a"));
+
+                // Drop connection: reconnect MUST re-run AUTH with the same credentials.
+                lose(executor);
+                assertEquals("2 GET", answer(executor, "GET", "a"));
+                assertEquals(2, server.authCalls.get());
+
+                // Simulate login revocation/expiry: next reconnect AUTH returns WRONGPASS.
+                server.rejectAuth.set(true);
+                lose(executor);
+
+                NativeProtocolException failure =
+                        assertThrows(
+                                NativeProtocolException.class,
+                                () -> executor.execute(List.of("GET", "a")));
+                assertEquals(RequestDelivery.NOT_SENT, failure.delivery());
+                NativeServerException authCause =
+                        assertInstanceOf(NativeServerException.class, failure.getCause());
+                assertEquals(NativeProtocol.STATUS_AUTH, authCause.status());
+                assertTrue(authCause.getMessage().contains("WRONGPASS"), authCause.getMessage());
+                // Exactly one AUTH attempt on reconnect (no infinite spin!).
+                assertEquals(3, server.authCalls.get());
+                assertEquals(3, server.connections.get());
+            }
         }
     }
 
@@ -533,6 +568,9 @@ final class NativeReconnectTest {
     private static final class Server implements AutoCloseable {
         private final ServerSocket listener;
         private final AtomicInteger connections = new AtomicInteger();
+        private final AtomicInteger authCalls = new AtomicInteger();
+        private final AtomicBoolean authRequired = new AtomicBoolean();
+        private final AtomicBoolean rejectAuth = new AtomicBoolean();
         private final CountDownLatch hanging = new CountDownLatch(1);
         private final List<Socket> open = new java.util.concurrent.CopyOnWriteArrayList<>();
         private boolean advertiseCompact;
@@ -595,26 +633,14 @@ final class NativeReconnectTest {
                 }
                 Object answer;
                 if (request.identity().opcode() == NativeProtocol.OP_HELLO) {
-                    if (number == 2 && secondHelloReceived != null) {
-                        secondHelloReceived.countDown();
-                        try {
-                            if (!pauseSecondHello.await(10, TimeUnit.SECONDS)) {
-                                return;
-                            }
-                        } catch (InterruptedException ignored) {
-                            Thread.currentThread().interrupt();
-                            return;
-                        }
+                    if (!serveHello(socket, request, number)) {
+                        return;
                     }
-                    if (alwaysGoAwayBeforeHello) {
-                        writeGoAway(socket);
+                    continue;
+                } else if (request.identity().opcode() == NativeProtocol.OP_AUTH) {
+                    if (!serveAuth(socket, request)) {
+                        return;
                     }
-                    answer =
-                            advertiseCompact
-                                    ? compactHello(maxFrameBytes)
-                                    : helloAnswer(maxFrameBytes);
-                    NativeExecutorTest.writeResponse(
-                            socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
                     continue;
                 } else if (maxFrameBytes > 0
                         && (long) NativeProtocol.HEADER_BYTES + request.body().length
@@ -673,6 +699,51 @@ final class NativeReconnectTest {
                 NativeExecutorTest.writeResponse(
                         socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
             }
+        }
+
+        private boolean serveHello(Socket socket, NativeFrame request, int number)
+                throws IOException {
+            if (number == 2 && secondHelloReceived != null) {
+                secondHelloReceived.countDown();
+                try {
+                    if (!pauseSecondHello.await(10, TimeUnit.SECONDS)) {
+                        return false;
+                    }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+            if (alwaysGoAwayBeforeHello) {
+                writeGoAway(socket);
+            }
+            Object answer =
+                    advertiseCompact
+                            ? compactHello(maxFrameBytes)
+                            : helloAnswer(maxFrameBytes, authRequired.get());
+            NativeExecutorTest.writeResponse(
+                    socket, request.identity(), 0, NativeProtocol.STATUS_OK, answer);
+            return true;
+        }
+
+        private boolean serveAuth(Socket socket, NativeFrame request) throws IOException {
+            authCalls.incrementAndGet();
+            if (rejectAuth.get()) {
+                NativeExecutorTest.writeResponse(
+                        socket,
+                        request.identity(),
+                        0,
+                        NativeProtocol.STATUS_AUTH,
+                        Map.of(
+                                "code",
+                                "auth",
+                                "message",
+                                "WRONGPASS invalid username-password pair"));
+                return false;
+            }
+            NativeExecutorTest.writeResponse(
+                    socket, request.identity(), 0, NativeProtocol.STATUS_OK, "OK");
+            return true;
         }
 
         private boolean serveCommandExec(Socket socket, NativeFrame request, int number)
@@ -770,9 +841,9 @@ final class NativeReconnectTest {
                     socket, identity, NativeProtocol.FLAG_CUSTOM_PAYLOAD, reply.toByteArray());
         }
 
-        private static Map<String, Object> helloAnswer(int maxFrameBytes) {
+        private static Map<String, Object> helloAnswer(int maxFrameBytes, boolean authRequired) {
             if (maxFrameBytes <= 0) {
-                return NativeExecutorTest.hello(false, 4096);
+                return NativeExecutorTest.hello(authRequired, 4096);
             }
             Map<String, Object> limits = new LinkedHashMap<>();
             limits.put("max_response_bytes", 1_048_576L);
@@ -783,7 +854,7 @@ final class NativeReconnectTest {
             Map<String, Object> hello = new LinkedHashMap<>();
             hello.put("protocol", "ferricstore-native");
             hello.put("version", 1L);
-            hello.put("auth_required", false);
+            hello.put("auth_required", authRequired);
             hello.put("capabilities", caps);
             return hello;
         }

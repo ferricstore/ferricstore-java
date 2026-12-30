@@ -12,7 +12,7 @@ username="sdk-http"
 password="sdk-http-secret"
 denied_username="sdk-http-denied"
 denied_password="sdk-http-denied-secret"
-integration_tests="${FERRICSTORE_INTEGRATION_TESTS:-FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,BigPayloadIntegrationTest,ClaimPreferenceIntegrationTest,FlowReleaseIntegrationTest,WorkerIntegrationTest}"
+integration_tests="${FERRICSTORE_INTEGRATION_TESTS:-FerricStoreIntegrationTest,FerricStoreRewindReasonIntegrationTest,FerricStoreFlowArgumentsIntegrationTest,FerricStoreConcurrencyIntegrationTest,DurableStepRecoveryIntegrationTest,BigPayloadIntegrationTest,ClaimPreferenceIntegrationTest,FlowReleaseIntegrationTest,TemporaryLoginIntegrationTest,WorkerIntegrationTest}"
 server_pid=""
 
 cleanup() {

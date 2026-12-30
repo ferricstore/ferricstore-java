@@ -50,7 +50,7 @@ Java 17 or newer. Virtual threads for workers need Java 21.
 
 ## Server
 
-This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.15`), a single-binary Rust server for durable Flows (queues, workflows, schedules, governance, and push subscriptions). Run it standalone or [inside your program](docs/embedded-node.md), and connect over TCP, TLS, or [HTTP/1.1](docs/configuration.md#http).
+This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.17`), a single-binary Rust server for durable Flows (queues, workflows, schedules, governance, temporary logins, and push subscriptions). Run it standalone or [inside your program](docs/embedded-node.md), and connect over TCP, TLS, or [HTTP/1.1](docs/configuration.md#http).
 
 ## What is in the guides
 
@@ -60,7 +60,7 @@ This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v
 - **Find mistakes** in a workflow before it runs: [Check a workflow](docs/check.md)
 - **Look into it**: [Queries](docs/queries.md), [History](docs/history.md)
 - **Costs and permissions**: [Limits, budgets, circuits, approvals and effects](docs/governance.md)
-- **Going live**: [Configuration](docs/configuration.md), [Production](docs/production.md)
+- **Going live**: [Configuration](docs/configuration.md), [Production](docs/production.md) (including [temporary logins and automatic worker self-renewal](docs/production.md#temporary-logins))
 
 [All guides](docs/README.md). Every class and method has a comment with an example, which your editor shows; the [API documentation](docs/api/index.html) has the same.
 

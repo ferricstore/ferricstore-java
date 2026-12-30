@@ -3,6 +3,7 @@ package com.ferricstore;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -280,6 +281,30 @@ public final class QueueWorker {
         return prefer(new ClaimPreference(settings.preference().partitions(), value));
     }
 
+    /**
+     * Registers a callback invoked once when automatic temporary-login self-renewal begins draining
+     * this worker because the login reached its maximum lifetime or was revoked or expired.
+     *
+     * <p>Self-renewal itself requires no configuration: any worker connected with a self-renewable
+     * temporary login renews it automatically in the background. Use this callback to stop your
+     * poll loop or request fresh credentials when the worker enters drain.
+     *
+     * <pre>{@code
+     * AtomicBoolean stopping = new AtomicBoolean();
+     * QueueWorker mailer = new QueueClient(client).queue("send-email").worker("mailer-1")
+     *         .onLoginExpiring(event -> {
+     *             System.out.println("login expiring for " + event.username() + ": " + event.reason());
+     *             stopping.set(true);
+     *         });
+     * }</pre>
+     *
+     * @param callback invoked once on drain; {@code null} clears any previous callback
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public QueueWorker onLoginExpiring(Consumer<LoginExpiringEvent> callback) {
+        return with(settings.withOnLoginExpiring(callback));
+    }
+
     private QueueWorker prefer(ClaimPreference next) {
         return with(settings.withPreference(next));
     }
@@ -336,6 +361,14 @@ public final class QueueWorker {
 
     HeldFlows holdFlows() {
         return settings.holdFlows(client);
+    }
+
+    FerricStoreClient client() {
+        return client;
+    }
+
+    Consumer<LoginExpiringEvent> onLoginExpiringCallback() {
+        return settings.onLoginExpiring();
     }
 
     QueueWorkerResult runOnce(

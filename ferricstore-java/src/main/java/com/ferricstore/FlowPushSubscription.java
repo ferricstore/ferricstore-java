@@ -6,8 +6,10 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Work that the server sends to you, so you do not have to ask for it. Use it when every
@@ -47,6 +49,7 @@ public final class FlowPushSubscription implements AutoCloseable {
     private final ReentrantLock lock = new ReentrantLock();
     private final Condition ready = lock.newCondition();
     private final Deque<List<ClaimedItem>> batches = new ArrayDeque<>();
+    private final AtomicReference<LoginRenewal> loginRenewal = new AtomicReference<>();
     private boolean ended;
     private RuntimeException terminalError;
 
@@ -209,11 +212,45 @@ public final class FlowPushSubscription implements AutoCloseable {
         if (transitioned) {
             executor.sendPushUnsubscribeBestEffort(id, laneId);
         }
+        closeLoginRenewal();
+    }
+
+    void attachLoginRenewal(
+            FerricStoreClient client, Consumer<LoginExpiringEvent> onLoginExpiring) {
+        LoginRenewal renewal =
+                LoginRenewal.start(client, onLoginExpiring, this::drainForLoginExpiry);
+        boolean alreadyEnded;
+        lock.lock();
+        try {
+            alreadyEnded = ended;
+            if (!alreadyEnded) {
+                loginRenewal.set(renewal);
+            }
+        } finally {
+            lock.unlock();
+        }
+        if (alreadyEnded) {
+            renewal.close();
+        }
+    }
+
+    private void drainForLoginExpiry(String reason) {
+        boolean transitioned =
+                endWithoutClosingRenewal(
+                        new FlowPushClosedException("flow push subscription draining: " + reason));
+        executor.removePushSubscription(id, this);
+        if (transitioned && LoginExpiringEvent.REASON_MAX_LIFETIME_REACHED.equals(reason)) {
+            executor.sendPushUnsubscribeBestEffort(id, laneId);
+        }
     }
 
     void deliver(List<ClaimedItem> jobs) {
         if (jobs.isEmpty()) {
             return;
+        }
+        LoginRenewal renewal = loginRenewal.get();
+        if (renewal != null) {
+            renewal.calibrateFromLeaseToken(jobs.get(0).leaseToken());
         }
         lock.lock();
         try {
@@ -228,6 +265,14 @@ public final class FlowPushSubscription implements AutoCloseable {
     }
 
     boolean end(RuntimeException cause) {
+        boolean transitioned = endWithoutClosingRenewal(cause);
+        if (transitioned) {
+            closeLoginRenewal();
+        }
+        return transitioned;
+    }
+
+    private boolean endWithoutClosingRenewal(RuntimeException cause) {
         Objects.requireNonNull(cause, "cause");
         lock.lock();
         try {
@@ -240,6 +285,13 @@ public final class FlowPushSubscription implements AutoCloseable {
             return true;
         } finally {
             lock.unlock();
+        }
+    }
+
+    private void closeLoginRenewal() {
+        LoginRenewal renewal = loginRenewal.getAndSet(null);
+        if (renewal != null) {
+            renewal.close();
         }
     }
 
