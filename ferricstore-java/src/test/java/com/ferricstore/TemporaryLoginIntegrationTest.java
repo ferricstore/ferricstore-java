@@ -508,7 +508,7 @@ final class TemporaryLoginIntegrationTest {
                                 "+@worker",
                                 "+acl|issue");
                         break;
-                    } catch (RuntimeException err) {
+                    } catch (FerricStoreException err) {
                         if (System.nanoTime() >= upgradeDeadline
                                 || err.getMessage() == null
                                 || !err.getMessage().contains("format level")) {
@@ -516,7 +516,7 @@ final class TemporaryLoginIntegrationTest {
                         }
                         try {
                             admin.command("CLUSTER.UPGRADE", "FINALIZE");
-                        } catch (RuntimeException ignored) {
+                        } catch (FerricStoreException ignored) {
                             // Members may still be reporting their format levels.
                         }
                         Thread.sleep(200L);
