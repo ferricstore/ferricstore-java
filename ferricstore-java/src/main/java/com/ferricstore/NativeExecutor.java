@@ -1530,6 +1530,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                 NativeCompactFlowRequestCodec.encodePushSubscribe(
                         subscriptionId, initialCredits, maxBatch, claimBody);
         boolean subscribed = false;
+        boolean unknownOutcome = false;
         try {
             NativeResponseCodec.Response response =
                     AsyncFutures.await(
@@ -1549,12 +1550,30 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             NativeResponseCodec.requireOk(response);
             subscribed = true;
             return new PushHandle(subscriptionId, laneId);
+        } catch (RuntimeException failure) {
+            unknownOutcome = isUnknownOutcomeFailure(failure);
+            throw failure;
         } finally {
             if (!subscribed) {
                 pushSubscriptions.remove(subscriptionId, subscription);
                 subscription.unregisterPendingSubscription(subscriptionId);
+                if (unknownOutcome) {
+                    sendPushUnsubscribeBestEffortAsync(subscriptionId, laneId);
+                }
             }
         }
+    }
+
+    private boolean isUnknownOutcomeFailure(RuntimeException failure) {
+        if (isTransportUnavailable()) {
+            return false;
+        }
+        if (failure instanceof NativeServerException
+                || failure.getCause() instanceof NativeServerException) {
+            return false;
+        }
+        return failure instanceof RequestDeliveryFailure deliveryFailure
+                && deliveryFailure.delivery() == RequestDelivery.UNKNOWN;
     }
 
     record PushHandle(long subscriptionId, long laneId) {}
@@ -1638,6 +1657,23 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     void removePushSubscription(long subscriptionId, FlowPushSubscription subscription) {
         pushSubscriptions.remove(subscriptionId, subscription);
+    }
+
+    void sendPushUnsubscribeBestEffortAsync(long subscriptionId, long laneId) {
+        if (isTransportUnavailable()) {
+            return;
+        }
+        byte[] body = NativeCompactFlowRequestCodec.encodePushUnsubscribe(subscriptionId);
+        requestEncodedAsync(
+                        NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE,
+                        laneId,
+                        body,
+                        NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                        deadlineAfter(Duration.ofSeconds(2)),
+                        false,
+                        NativeCompactClaimLayout.JOBS,
+                        false)
+                .exceptionally(ignored -> null);
     }
 
     void sendPushUnsubscribeBestEffort(long subscriptionId, long laneId) {

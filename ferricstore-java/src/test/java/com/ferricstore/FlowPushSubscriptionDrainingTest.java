@@ -3,6 +3,7 @@ package com.ferricstore;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.EOFException;
@@ -18,8 +19,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -29,6 +35,8 @@ import org.junit.jupiter.api.Timeout;
  */
 @Timeout(30)
 final class FlowPushSubscriptionDrainingTest {
+    private static final Logger PUSH_LOGGER =
+            Logger.getLogger(FlowPushSubscription.class.getName());
 
     @Test
     void switchWithZeroRemainingCreditsUnsubscribesOldImmediatelyWithoutDraining()
@@ -389,6 +397,293 @@ final class FlowPushSubscriptionDrainingTest {
         }
     }
 
+    @Test
+    void refusedPoolSwitchLogsOnceRetriesPerHeartbeatAndResetsWarningAfterSuccess()
+            throws Exception {
+        List<Long> subscribedIds = new CopyOnWriteArrayList<>();
+        List<Long> unsubscribedIds = new CopyOnWriteArrayList<>();
+        AtomicInteger heartbeats = new AtomicInteger();
+        AtomicInteger subscribeAttempts = new AtomicInteger();
+        AtomicBoolean allowFirstSwitch = new AtomicBoolean();
+        AtomicBoolean secondPhase = new AtomicBoolean();
+        AtomicBoolean allowSecondSwitch = new AtomicBoolean();
+        CountDownLatch threeFirstRefusals = new CountDownLatch(3);
+        CountDownLatch firstSwitchSucceeded = new CountDownLatch(1);
+        CountDownLatch twoSecondRefusals = new CountDownLatch(2);
+        CountDownLatch secondSwitchSucceeded = new CountDownLatch(1);
+        WarningCaptureHandler capture = new WarningCaptureHandler();
+        PUSH_LOGGER.addHandler(capture);
+        ExecutorService serverPool = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    serverPool.submit(
+                            () ->
+                                    serve(
+                                            server,
+                                            (socket, req) ->
+                                                    handleRefusedPoolSwitchRequest(
+                                                            socket,
+                                                            req,
+                                                            subscribedIds,
+                                                            unsubscribedIds,
+                                                            heartbeats,
+                                                            subscribeAttempts,
+                                                            allowFirstSwitch,
+                                                            secondPhase,
+                                                            allowSecondSwitch,
+                                                            threeFirstRefusals,
+                                                            firstSwitchSucceeded,
+                                                            twoSecondRefusals,
+                                                            secondSwitchSucceeded)));
+
+            try (FerricStoreClient client =
+                    FerricStoreClient.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                ClaimDueOptions claim =
+                        ClaimDueOptions.builder("wf", "w-refused").partitionKey("ANY").build();
+                WorkerPoolOptions poolOpts =
+                        WorkerPoolOptions.builder("refused-pool", List.of("p-0", "p-1"))
+                                .ttlMs(1_000L)
+                                .worker("w-refused")
+                                .build();
+                try (FlowPushSubscription sub =
+                        client.openPushSubscription(
+                                PushSubscriptionOptions.builder(claim)
+                                        .initialCredits(0)
+                                        .maxBatch(1)
+                                        .workerPool(poolOpts)
+                                        .build())) {
+                    assertEquals(1L, sub.id());
+
+                    // Wait for 3 refused replacement attempts across 3 periodic heartbeats (all
+                    // returning the SAME ["p-0"] assignment).
+                    assertTrue(
+                            threeFirstRefusals.await(5, TimeUnit.SECONDS),
+                            "expected 3 heartbeat-paced refusal retries, saw attempts="
+                                    + subscribeAttempts.get()
+                                    + ", beats="
+                                    + heartbeats.get());
+                    assertEquals(
+                            1L, sub.id(), "active subscription must stay untouched while full");
+                    assertEquals(
+                            1,
+                            capture.warnings.size(),
+                            "expected exactly 1 WARNING across 3 consecutive refused heartbeats,"
+                                    + " got: "
+                                    + capture.warnings);
+                    String firstWarning = capture.warnings.get(0).getMessage();
+                    assertTrue(firstWarning.contains("pool=refused-pool"), firstWarning);
+                    assertTrue(firstWarning.contains("worker=w-refused"), firstWarning);
+                    assertTrue(
+                            subscribeAttempts.get() <= heartbeats.get() + 1,
+                            "retries must be bounded by heartbeats (attempts="
+                                    + subscribeAttempts.get()
+                                    + ", beats="
+                                    + heartbeats.get()
+                                    + ")");
+
+                    // Free room: next heartbeat returning the SAME ["p-0"] must succeed!
+                    allowFirstSwitch.set(true);
+                    assertTrue(
+                            firstSwitchSucceeded.await(5, TimeUnit.SECONDS),
+                            "expected switch to succeed on next heartbeat after room opened");
+                    long expectedFirstSwitchId = subscribedIds.get(subscribedIds.size() - 1);
+                    awaitActiveId(sub, expectedFirstSwitchId);
+
+                    // Second failure streak: warning flag must have reset after success!
+                    secondPhase.set(true);
+                    assertTrue(
+                            twoSecondRefusals.await(5, TimeUnit.SECONDS),
+                            "expected 2 refused attempts in second streak");
+                    assertEquals(
+                            2,
+                            capture.warnings.size(),
+                            "expected 1 fresh WARNING for second refusal streak (total 2), got: "
+                                    + capture.warnings);
+
+                    allowSecondSwitch.set(true);
+                    assertTrue(
+                            secondSwitchSucceeded.await(5, TimeUnit.SECONDS),
+                            "expected second switch to succeed");
+                    long expectedSecondSwitchId = subscribedIds.get(subscribedIds.size() - 1);
+                    awaitActiveId(sub, expectedSecondSwitchId);
+                }
+            }
+            served.get(5, TimeUnit.SECONDS);
+
+            // Subscription IDs must be strictly monotonic (never reused after refusal).
+            for (int i = 1; i < subscribedIds.size(); i++) {
+                assertEquals(
+                        subscribedIds.get(i - 1) + 1L,
+                        subscribedIds.get(i),
+                        "subscription IDs must be strictly monotonic: " + subscribedIds);
+            }
+            // Definitively refused IDs must NEVER receive UNSUBSCRIBE.
+            assertTrue(
+                    unsubscribedIds.stream().allMatch(id -> id == 1L || id >= 5L),
+                    "definitively refused IDs must not be unsubscribed: subs="
+                            + subscribedIds
+                            + ", unsubs="
+                            + unsubscribedIds);
+        } finally {
+            PUSH_LOGGER.removeHandler(capture);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void drainingSlotWaitTimeoutLogsOnceRetriesOnNextHeartbeatAndNeverStallsHeartbeats()
+            throws Exception {
+        AtomicInteger heartbeats = new AtomicInteger();
+        CountDownLatch fourHeartbeats = new CountDownLatch(4);
+        CountDownLatch replacementSubscribed = new CountDownLatch(1);
+        WarningCaptureHandler capture = new WarningCaptureHandler();
+        PUSH_LOGGER.addHandler(capture);
+        ExecutorService serverPool = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    serverPool.submit(
+                            () ->
+                                    serve(
+                                            server,
+                                            (socket, req) ->
+                                                    handleDrainingTimeoutRetryRequest(
+                                                            socket,
+                                                            req,
+                                                            heartbeats,
+                                                            fourHeartbeats,
+                                                            replacementSubscribed)));
+
+            try (FerricStoreClient client =
+                    FerricStoreClient.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
+                ClaimDueOptions claim =
+                        ClaimDueOptions.builder("wf", "w-drain-to").partitionKey("ANY").build();
+                WorkerPoolOptions poolOpts =
+                        WorkerPoolOptions.builder("drain-to-pool", List.of("p-0", "p-1"))
+                                .ttlMs(1_000L)
+                                .worker("w-drain-to")
+                                .build();
+                try (FlowPushSubscription sub =
+                        client.openPushSubscription(
+                                PushSubscriptionOptions.builder(claim)
+                                        .initialCredits(1)
+                                        .maxBatch(1)
+                                        .workerPool(poolOpts)
+                                        .build())) {
+                    sub.setMaxDrainingForTesting(0);
+                    sub.setDrainingWaitTimeoutForTesting(Duration.ofMillis(80));
+
+                    assertTrue(
+                            fourHeartbeats.await(5, TimeUnit.SECONDS),
+                            "heartbeats must never stall during draining-slot timeouts (beats="
+                                    + heartbeats.get()
+                                    + ")");
+                    // Allow last timeout attempt to complete.
+                    Thread.sleep(150L);
+                    assertEquals(
+                            1L, sub.id(), "active subscription must stay untouched on timeout");
+                    assertEquals(
+                            1,
+                            capture.warnings.size(),
+                            "expected exactly 1 WARNING across consecutive draining-slot timeouts,"
+                                    + " got: "
+                                    + capture.warnings);
+                    String warning = capture.warnings.get(0).getMessage();
+                    assertTrue(warning.contains("pool=drain-to-pool"), warning);
+                    assertTrue(warning.contains("worker=w-drain-to"), warning);
+
+                    // Open draining capacity: next heartbeat returning the SAME ["p-0"] must retry
+                    // and succeed!
+                    sub.setMaxDrainingForTesting(1);
+                    assertTrue(
+                            replacementSubscribed.await(5, TimeUnit.SECONDS),
+                            "expected next heartbeat to retry and succeed once draining slot"
+                                    + " opened");
+                    awaitActiveId(sub, 2L);
+                }
+            }
+            served.get(5, TimeUnit.SECONDS);
+        } finally {
+            PUSH_LOGGER.removeHandler(capture);
+            serverPool.shutdownNow();
+        }
+    }
+
+    @Test
+    void timedOutReplacementSubscribeNeverReusesIdAndSendsBestEffortUnsubscribe() throws Exception {
+        List<Long> subscribedIds = new CopyOnWriteArrayList<>();
+        List<Long> unsubscribedIds = new CopyOnWriteArrayList<>();
+        CountDownLatch ghostUnsubscribed = new CountDownLatch(1);
+        ExecutorService serverPool = Executors.newSingleThreadExecutor();
+        try (ServerSocket server = new ServerSocket(0)) {
+            Future<Void> served =
+                    serverPool.submit(
+                            () ->
+                                    serve(
+                                            server,
+                                            (socket, req) ->
+                                                    handleTimeoutAndRefusalSubscribeRequest(
+                                                            socket,
+                                                            req,
+                                                            subscribedIds,
+                                                            unsubscribedIds,
+                                                            ghostUnsubscribed)));
+
+            try (NativeExecutor nativeExec =
+                            NativeExecutor.connectWithOptions(
+                                    "ferric://127.0.0.1:" + server.getLocalPort(),
+                                    NativeTransportOptions.defaults(),
+                                    System::nanoTime,
+                                    Duration.ofMillis(150));
+                    FerricStoreClient client =
+                            FerricStoreClient.fromExecutor(nativeExec, new JsonCodec())) {
+                try (FlowPushSubscription sub = openSub(client, 0, 1, "p-0")) {
+                    assertEquals(1L, sub.id());
+
+                    // Attempt 1 (subId=2): server swallows reply -> times out (outcome UNKNOWN).
+                    NativeProtocolException timeout =
+                            assertThrows(
+                                    NativeProtocolException.class,
+                                    () -> sub.updatePreferences(List.of("p-1"), null));
+                    assertEquals(RequestDelivery.UNKNOWN, timeout.delivery());
+                    assertEquals(1L, sub.id(), "old active subscription must stay untouched");
+
+                    // Best-effort UNSUBSCRIBE(2) MUST be dispatched immediately!
+                    assertTrue(
+                            ghostUnsubscribed.await(3, TimeUnit.SECONDS),
+                            "expected best-effort UNSUBSCRIBE(2) on unknown-outcome timeout,"
+                                    + " unsubs="
+                                    + unsubscribedIds);
+
+                    // Attempt 2 (subId=3): must NOT reuse id=2, and must succeed cleanly.
+                    sub.updatePreferences(List.of("p-1"), null);
+                    assertEquals(3L, sub.id());
+
+                    // Attempt 3 (subId=4): definitive NativeServerException refusal -> MUST NOT
+                    // send UNSUBSCRIBE(4)!
+                    assertThrows(
+                            NativeServerException.class,
+                            () -> sub.updatePreferences(List.of("p-2"), null));
+                    assertEquals(3L, sub.id());
+
+                    // Attempt 4 (subId=5): must NOT reuse id=4, and must succeed cleanly.
+                    sub.updatePreferences(List.of("p-2"), null);
+                    assertEquals(5L, sub.id());
+                }
+            }
+            served.get(5, TimeUnit.SECONDS);
+
+            assertEquals(List.of(1L, 2L, 3L, 4L, 5L), subscribedIds);
+            assertTrue(
+                    unsubscribedIds.contains(2L),
+                    "expected best-effort UNSUBSCRIBE(2): " + unsubscribedIds);
+            assertFalse(
+                    unsubscribedIds.contains(4L),
+                    "definitive refusal for id=4 must NOT send UNSUBSCRIBE(4): " + unsubscribedIds);
+        } finally {
+            serverPool.shutdownNow();
+        }
+    }
+
     private static FlowPushSubscription openSub(
             FerricStoreClient client, int initialCredits, int maxBatch, String partition) {
         ClaimDueOptions claim =
@@ -609,6 +904,184 @@ final class FlowPushSubscriptionDrainingTest {
         }
     }
 
+    private static void handleRefusedPoolSwitchRequest(
+            Socket socket,
+            NativeFrame req,
+            List<Long> subscribedIds,
+            List<Long> unsubscribedIds,
+            AtomicInteger heartbeats,
+            AtomicInteger subscribeAttempts,
+            AtomicBoolean allowFirstSwitch,
+            AtomicBoolean secondPhase,
+            AtomicBoolean allowSecondSwitch,
+            CountDownLatch threeFirstRefusals,
+            CountDownLatch firstSwitchSucceeded,
+            CountDownLatch twoSecondRefusals,
+            CountDownLatch secondSwitchSucceeded)
+            throws IOException {
+        int op = req.identity().opcode();
+        if (op == NativeProtocol.OP_FLOW_WORKER_HEARTBEAT) {
+            int beat = heartbeats.incrementAndGet();
+            List<String> assigned =
+                    beat == 1
+                            ? List.of("p-0", "p-1")
+                            : secondPhase.get() ? List.of("p-1") : List.of("p-0");
+            writeResponseLocked(
+                    socket,
+                    req.identity(),
+                    NativeProtocol.STATUS_OK,
+                    Map.of(
+                            "assigned_partitions",
+                            assigned,
+                            "epoch",
+                            secondPhase.get() ? 3L : beat == 1 ? 1L : 2L,
+                            "settling",
+                            false,
+                            "workers",
+                            2L));
+        } else if (op == NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE) {
+            long subId = MockNativeServerSupport.readLong(req.body(), 1);
+            subscribedIds.add(subId);
+            int attempt = subscribeAttempts.incrementAndGet();
+            if (attempt == 1) {
+                writeOkLocked(socket, req.identity());
+            } else if (!secondPhase.get()) {
+                if (allowFirstSwitch.get()) {
+                    writeOkLocked(socket, req.identity());
+                    firstSwitchSucceeded.countDown();
+                } else {
+                    writeResponseLocked(
+                            socket,
+                            req.identity(),
+                            NativeProtocol.STATUS_ERROR,
+                            Map.of(
+                                    "code",
+                                    "error",
+                                    "message",
+                                    "ERR maximum flow push subscriptions reached"));
+                    threeFirstRefusals.countDown();
+                }
+            } else if (allowSecondSwitch.get()) {
+                writeOkLocked(socket, req.identity());
+                secondSwitchSucceeded.countDown();
+            } else {
+                writeResponseLocked(
+                        socket,
+                        req.identity(),
+                        NativeProtocol.STATUS_ERROR,
+                        Map.of(
+                                "code",
+                                "error",
+                                "message",
+                                "ERR maximum flow push subscriptions reached"));
+                twoSecondRefusals.countDown();
+            }
+        } else if (op == NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE) {
+            unsubscribedIds.add(MockNativeServerSupport.readLong(req.body(), 1));
+            writeOkLocked(socket, req.identity());
+        } else {
+            writeOkLocked(socket, req.identity());
+        }
+    }
+
+    private static void handleDrainingTimeoutRetryRequest(
+            Socket socket,
+            NativeFrame req,
+            AtomicInteger heartbeats,
+            CountDownLatch fourHeartbeats,
+            CountDownLatch replacementSubscribed)
+            throws IOException {
+        int op = req.identity().opcode();
+        if (op == NativeProtocol.OP_FLOW_WORKER_HEARTBEAT) {
+            int beat = heartbeats.incrementAndGet();
+            if (beat >= 2) {
+                fourHeartbeats.countDown();
+            }
+            List<String> assigned = beat == 1 ? List.of("p-0", "p-1") : List.of("p-0");
+            writeResponseLocked(
+                    socket,
+                    req.identity(),
+                    NativeProtocol.STATUS_OK,
+                    Map.of(
+                            "assigned_partitions",
+                            assigned,
+                            "epoch",
+                            beat == 1 ? 1L : 2L,
+                            "settling",
+                            false,
+                            "workers",
+                            2L));
+        } else if (op == NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE) {
+            long subId = MockNativeServerSupport.readLong(req.body(), 1);
+            writeOkLocked(socket, req.identity());
+            if (subId > 1L) {
+                replacementSubscribed.countDown();
+            }
+        } else {
+            writeOkLocked(socket, req.identity());
+        }
+    }
+
+    private static void handleTimeoutAndRefusalSubscribeRequest(
+            Socket socket,
+            NativeFrame req,
+            List<Long> subscribedIds,
+            List<Long> unsubscribedIds,
+            CountDownLatch ghostUnsubscribed)
+            throws IOException {
+        int op = req.identity().opcode();
+        if (op == NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE) {
+            long subId = MockNativeServerSupport.readLong(req.body(), 1);
+            subscribedIds.add(subId);
+            if (subId == 2L) {
+                // Intentionally withhold response so the client times out with UNKNOWN delivery.
+                return;
+            }
+            if (subId == 4L) {
+                writeResponseLocked(
+                        socket,
+                        req.identity(),
+                        NativeProtocol.STATUS_ERROR,
+                        Map.of(
+                                "code",
+                                "error",
+                                "message",
+                                "ERR maximum flow push subscriptions reached"));
+                return;
+            }
+            writeOkLocked(socket, req.identity());
+        } else if (op == NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE) {
+            long subId = MockNativeServerSupport.readLong(req.body(), 1);
+            unsubscribedIds.add(subId);
+            if (subId == 2L) {
+                // Even if the server replies unknown subscription, client ignores it cleanly.
+                writeResponseLocked(
+                        socket,
+                        req.identity(),
+                        NativeProtocol.STATUS_ERROR,
+                        Map.of(
+                                "code",
+                                "error",
+                                "message",
+                                "ERR unknown flow push subscription_id"));
+                ghostUnsubscribed.countDown();
+            } else {
+                writeOkLocked(socket, req.identity());
+            }
+        } else {
+            writeOkLocked(socket, req.identity());
+        }
+    }
+
+    private static void awaitActiveId(FlowPushSubscription sub, long expectedId)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (sub.id() != expectedId && System.nanoTime() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertEquals(expectedId, sub.id());
+    }
+
     private static void awaitDrainingCount(FlowPushSubscription sub, int expected)
             throws InterruptedException {
         long waitEnd = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
@@ -690,5 +1163,26 @@ final class FlowPushSubscriptionDrainingTest {
             }
         }
         return null;
+    }
+
+    private static final class WarningCaptureHandler extends Handler {
+        private final List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                warnings.add(record);
+            }
+        }
+
+        @Override
+        public void flush() {
+            // Nothing to flush.
+        }
+
+        @Override
+        public void close() {
+            // Nothing to close.
+        }
     }
 }

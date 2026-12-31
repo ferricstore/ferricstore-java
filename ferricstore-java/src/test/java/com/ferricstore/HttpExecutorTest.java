@@ -419,6 +419,37 @@ final class HttpExecutorTest {
     }
 
     @Test
+    void cancellingAfterResponseCompletionDoesNotCancelUnderlyingHttpExchange() throws Exception {
+        AtomicInteger cancelCalls = new AtomicInteger();
+        AtomicReference<CompletableFuture<Object>> outerRef = new AtomicReference<>();
+        CancelTrackingFuture<HttpResponse<byte[]>> exchangeFuture =
+                new CancelTrackingFuture<>(cancelCalls);
+        byte[] okBody =
+                ("{\"encoding\":\"ferricstore-json-v1\",\"results\":[{\"status\":\"ok\","
+                                + "\"value\":\"PONG\"}]}")
+                        .getBytes(StandardCharsets.UTF_8);
+        HttpResponse<byte[]> fakeResponse = new CancelOnBodyResponse(outerRef, okBody);
+
+        try (HttpExecutor executor =
+                HttpExecutor.connect("http://localhost", HttpTransportOptions.defaults())) {
+            FixedFutureHttpClient httpClient =
+                    new FixedFutureHttpClient(executor, () -> exchangeFuture);
+            replaceHttpClient(executor, httpClient);
+
+            CompletableFuture<Object> request = executor.executeAsync(List.of("PING"));
+            outerRef.set(request);
+            exchangeFuture.complete(fakeResponse);
+
+            assertTrue(request.isCancelled());
+            assertEquals(
+                    0,
+                    cancelCalls.get(),
+                    "cancelling outer future after responseFuture completed must never call"
+                            + " cancel() on the underlying HttpClient exchange");
+        }
+    }
+
+    @Test
     void genericClientUsesBinarySafeHttpKeepAliveAndOneRequestPerPipeline() throws IOException {
         List<Integer> remotePorts = new CopyOnWriteArrayList<>();
         List<Map<String, Object>> requests = new CopyOnWriteArrayList<>();
@@ -1772,7 +1803,7 @@ final class HttpExecutorTest {
         }
     }
 
-    private static final class RecordingHttpClient extends HttpClient {
+    private static class RecordingHttpClient extends HttpClient {
         private final List<String> events;
         private final HttpExecutor executor;
         private final boolean closeFromSubmission;
@@ -1886,6 +1917,97 @@ final class HttpExecutorTest {
         @Override
         public WebSocket.Builder newWebSocketBuilder() {
             throw new UnsupportedOperationException();
+        }
+    }
+
+    private static final class CancelTrackingFuture<T> extends CompletableFuture<T> {
+        private final AtomicInteger cancelCalls;
+
+        private CancelTrackingFuture(AtomicInteger cancelCalls) {
+            this.cancelCalls = cancelCalls;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            cancelCalls.incrementAndGet();
+            return super.cancel(mayInterruptIfRunning);
+        }
+    }
+
+    private static final class CancelOnBodyResponse implements HttpResponse<byte[]> {
+        private final AtomicReference<CompletableFuture<Object>> outerRef;
+        private final byte[] body;
+
+        private CancelOnBodyResponse(
+                AtomicReference<CompletableFuture<Object>> outerRef, byte[] body) {
+            this.outerRef = outerRef;
+            this.body = body.clone();
+        }
+
+        @Override
+        public int statusCode() {
+            return 200;
+        }
+
+        @Override
+        public HttpRequest request() {
+            return HttpRequest.newBuilder(java.net.URI.create("http://localhost/v1/commands"))
+                    .build();
+        }
+
+        @Override
+        public Optional<HttpResponse<byte[]>> previousResponse() {
+            return Optional.empty();
+        }
+
+        @Override
+        public java.net.http.HttpHeaders headers() {
+            return java.net.http.HttpHeaders.of(
+                    Map.of("content-type", List.of("application/json")), (name, value) -> true);
+        }
+
+        @Override
+        public byte[] body() {
+            // Simulate a concurrent caller cancel racing right after responseFuture completed
+            // and before result.complete(payload) runs.
+            CompletableFuture<Object> outer = outerRef.get();
+            if (outer != null) {
+                outer.cancel(false);
+            }
+            return body.clone();
+        }
+
+        @Override
+        public Optional<javax.net.ssl.SSLSession> sslSession() {
+            return Optional.empty();
+        }
+
+        @Override
+        public java.net.URI uri() {
+            return java.net.URI.create("http://localhost/v1/commands");
+        }
+
+        @Override
+        public HttpClient.Version version() {
+            return HttpClient.Version.HTTP_1_1;
+        }
+    }
+
+    private static final class FixedFutureHttpClient extends RecordingHttpClient {
+        private final java.util.function.Supplier<CompletableFuture<?>> responseSupplier;
+
+        private FixedFutureHttpClient(
+                HttpExecutor executor,
+                java.util.function.Supplier<CompletableFuture<?>> responseSupplier) {
+            super(new CopyOnWriteArrayList<>(), executor, false);
+            this.responseSupplier = responseSupplier;
+        }
+
+        @Override
+        @SuppressWarnings("unchecked")
+        public <T> CompletableFuture<HttpResponse<T>> sendAsync(
+                HttpRequest request, HttpResponse.BodyHandler<T> responseBodyHandler) {
+            return (CompletableFuture<HttpResponse<T>>) responseSupplier.get();
         }
     }
 }

@@ -213,6 +213,18 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
             activeExchanges.remove(this);
         }
 
+        private void markCompleted() {
+            synchronized (this) {
+                if (terminated) {
+                    return;
+                }
+                terminated = true;
+                exchange.set(null);
+            }
+            permit.close();
+            activeExchanges.remove(this);
+        }
+
         private void releaseWithoutExchange() {
             synchronized (this) {
                 if (terminated) {
@@ -225,6 +237,9 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         }
 
         private static void cancelExchange(CompletableFuture<?> current) {
+            if (current.isDone()) {
+                return;
+            }
             try {
                 current.cancel(true);
             } catch (CancellationException error) {
@@ -605,8 +620,7 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
                 sendFollowingRedirectsAsync(body, deadlineNanos, remaining, active);
         responseFuture.whenComplete(
                 (response, failure) -> {
-                    activeExchanges.remove(active);
-                    permit.close();
+                    active.markCompleted();
                     if (failure != null) {
                         RuntimeException timeout = timeoutIfExpired(deadlineNanos, failure);
                         result.completeExceptionally(
@@ -1303,9 +1317,11 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
         result.whenComplete(
                 (ignored, failure) -> {
                     if (result.isCancelled()) {
-                        source.cancel(true);
+                        if (!source.isDone()) {
+                            source.cancel(true);
+                        }
                         CompletableFuture<T> current = next.get();
-                        if (current != null) {
+                        if (current != null && !current.isDone()) {
                             current.cancel(true);
                         }
                     }

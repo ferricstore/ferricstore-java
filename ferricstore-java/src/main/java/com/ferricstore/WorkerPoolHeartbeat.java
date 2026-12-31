@@ -30,7 +30,7 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
     private final List<String> partitionKeys;
     private final Long ttlMs;
     private final long intervalMs;
-    private final Consumer<List<String>> onPartitionsChanged;
+    private final Consumer<List<String>> onPartitionsAdopted;
     private final ScheduledThreadPoolExecutor scheduler;
     private final Object lock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -41,7 +41,7 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
             FerricStoreClient client,
             WorkerPoolOptions options,
             String defaultWorkerPrefix,
-            Consumer<List<String>> onPartitionsChanged) {
+            Consumer<List<String>> onPartitionsAdopted) {
         this.client = Objects.requireNonNull(client, "client");
         Objects.requireNonNull(options, "options");
         this.pool = options.pool();
@@ -49,7 +49,7 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
         this.partitionKeys = options.partitionKeys();
         this.ttlMs = options.ttlMs();
         this.intervalMs = Math.max(1L, options.effectiveTtlMs() / 3L);
-        this.onPartitionsChanged = onPartitionsChanged;
+        this.onPartitionsAdopted = onPartitionsAdopted;
         this.scheduler = createScheduler();
     }
 
@@ -57,9 +57,9 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
             FerricStoreClient client,
             WorkerPoolOptions options,
             String defaultWorkerPrefix,
-            Consumer<List<String>> onPartitionsChanged) {
+            Consumer<List<String>> onPartitionsAdopted) {
         WorkerPoolHeartbeat heartbeat =
-                new WorkerPoolHeartbeat(client, options, defaultWorkerPrefix, onPartitionsChanged);
+                new WorkerPoolHeartbeat(client, options, defaultWorkerPrefix, onPartitionsAdopted);
         boolean started = false;
         try {
             WorkerHeartbeatResult initial = heartbeat.sendHeartbeat();
@@ -143,7 +143,7 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
     }
 
     private void applyResult(WorkerHeartbeatResult result, boolean notify) {
-        List<String> updated = null;
+        List<String> adopted = null;
         synchronized (lock) {
             if (closed.get()) {
                 return;
@@ -153,15 +153,13 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
             boolean adopt = !result.settling() || assignedPartitions.isEmpty();
             if (adopt) {
                 List<String> next = List.copyOf(result.assignedPartitions());
-                if (!next.equals(assignedPartitions)) {
-                    assignedPartitions = next;
-                    updated = next;
-                }
+                assignedPartitions = next;
+                adopted = next;
             }
         }
-        if (notify && updated != null && onPartitionsChanged != null && !closed.get()) {
+        if (notify && adopted != null && onPartitionsAdopted != null && !closed.get()) {
             try {
-                onPartitionsChanged.accept(updated);
+                onPartitionsAdopted.accept(adopted);
             } catch (RuntimeException failure) {
                 // Listener failures must never kill the heartbeat scheduler.
                 if (!closed.get()) {

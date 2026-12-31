@@ -6,23 +6,35 @@ import static com.ferricstore.IntegrationTestEnvironment.isHttpIntegration;
 import static com.ferricstore.IntegrationTestEnvironment.suffix;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -35,6 +47,9 @@ import org.junit.jupiter.api.io.TempDir;
  */
 @Timeout(120)
 final class WorkerHeartbeatIntegrationTest {
+    private static final Logger PUSH_LOGGER =
+            Logger.getLogger(FlowPushSubscription.class.getName());
+    private static final Pattern READY_PORT_PATTERN = Pattern.compile("^READY port=(\\d+)\\b");
     private final String runId = suffix();
 
     @BeforeEach
@@ -518,6 +533,338 @@ final class WorkerHeartbeatIntegrationTest {
 
         try (FerricStoreClient observer = connectJson()) {
             assertEquals(0L, observer.listWorkers(pool).count());
+        }
+    }
+
+    @Test
+    void refusedPoolPushSwitchLogsOnceRetriesPerHeartbeatAndSwitchesWhenRoomOpens()
+            throws Exception {
+        assumeFalse(isHttpIntegration(), "push subscriptions require native TCP");
+        String type = "refused-pool-" + runId;
+        String pool = "refused-pool-hb-" + runId;
+        List<String> partitions = List.of("p-0", "p-1", "p-2", "p-3");
+        WarningCaptureHandler capture = new WarningCaptureHandler();
+        PUSH_LOGGER.addHandler(capture);
+        try (FerricStoreClient subClient = connectJson();
+                FerricStoreClient otherClient = connectJson();
+                AuxiliarySubscriptions auxiliary = new AuxiliarySubscriptions()) {
+            ClaimDueOptions claim =
+                    ClaimDueOptions.builder(type, "w-refused").partitionKey("ANY").build();
+            WorkerPoolOptions poolOptions =
+                    WorkerPoolOptions.builder(pool, partitions)
+                            .ttlMs(1_500L) // periodic heartbeat every 500 ms
+                            .worker("w-refused")
+                            .build();
+            try (FlowPushSubscription sub =
+                    subClient.openPushSubscription(
+                            PushSubscriptionOptions.builder(claim)
+                                    .initialCredits(1)
+                                    .maxBatch(1)
+                                    .workerPool(poolOptions)
+                                    .build())) {
+                long initialId = sub.id();
+                for (int i = 0; i < 63; i++) {
+                    auxiliary.add(
+                            subClient.openPushSubscription(
+                                    PushSubscriptionOptions.builder(claim)
+                                            .initialCredits(0)
+                                            .maxBatch(1)
+                                            .build()));
+                }
+
+                // Join a second worker with matching short TTL (kept alive by a background beat) so
+                // the server's startup settling window clears quickly while all 64 slots are full.
+                AtomicBoolean keepOtherAlive = new AtomicBoolean(true);
+                otherClient.workerHeartbeat(
+                        WorkerHeartbeatOptions.builder(pool, "other", partitions)
+                                .ttlMs(1_500L)
+                                .build());
+                Thread otherBeater =
+                        new Thread(
+                                () -> {
+                                    while (keepOtherAlive.get()) {
+                                        try {
+                                            Thread.sleep(400L);
+                                            if (keepOtherAlive.get()) {
+                                                otherClient.workerHeartbeat(
+                                                        WorkerHeartbeatOptions.builder(
+                                                                        pool, "other", partitions)
+                                                                .ttlMs(1_500L)
+                                                                .build());
+                                            }
+                                        } catch (InterruptedException ignored) {
+                                            Thread.currentThread().interrupt();
+                                            return;
+                                        } catch (RuntimeException ignored) {
+                                            return;
+                                        }
+                                    }
+                                },
+                                "refused-pool-other-beater");
+                otherBeater.setDaemon(true);
+                otherBeater.start();
+                try {
+                    // Wait for the server's pool settling window to finish so w-refused adopts the
+                    // reduced partition assignment while all 64 push slots are occupied.
+                    long settleDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                    while (otherClient.listWorkers(pool).settling()
+                            && System.nanoTime() < settleDeadline) {
+                        Thread.sleep(100L);
+                    }
+                    assertFalse(
+                            otherClient.listWorkers(pool).settling(),
+                            "pool did not exit settling window within 10s");
+
+                    // Hold all 64 slots full across ~5 periodic heartbeats (2.5 s at 500 ms):
+                    // must stay on the old active subscription and emit exact 1 WARNING log.
+                    Thread.sleep(2_500L);
+                    assertEquals(
+                            initialId,
+                            sub.id(),
+                            "subscription must remain on original active id while all 64 slots are"
+                                    + " full");
+                    assertEquals(
+                            1,
+                            capture.warnings.size(),
+                            "expected exactly 1 WARNING log across consecutive refused heartbeats,"
+                                    + " got: "
+                                    + capture.warnings);
+                    String warning = capture.warnings.get(0).getMessage();
+                    assertTrue(warning.contains("pool=" + pool), warning);
+                    assertTrue(warning.contains("worker=w-refused"), warning);
+
+                    // Free 1 slot: next heartbeat returning the same assignment MUST switch!
+                    auxiliary.closeFirst();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                    while (sub.id() == initialId && System.nanoTime() < deadline) {
+                        Thread.sleep(50L);
+                    }
+                    assertNotEquals(
+                            initialId,
+                            sub.id(),
+                            "pool push subscription failed to retry and switch after freeing 1"
+                                    + " slot");
+                } finally {
+                    keepOtherAlive.set(false);
+                    otherBeater.interrupt();
+                    otherBeater.join(2_000L);
+                }
+            } finally {
+                try {
+                    otherClient.workerLeave(pool, "other");
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup.
+                }
+            }
+        } finally {
+            PUSH_LOGGER.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void timedOutReplacementSubscribeCleansUpGhostSlotAndConnectionStaysHealthy(
+            @TempDir Path serverDir) throws Exception {
+        assumeFalse(isHttpIntegration(), "push subscriptions require native TCP");
+        assumeFalse(
+                System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win"),
+                "SIGSTOP/SIGCONT requires POSIX");
+        String binary = System.getenv("FERRICSTORE_BINARY");
+        assumeTrue(
+                binary != null && Files.isExecutable(Path.of(binary)),
+                "set FERRICSTORE_BINARY to run isolated SIGSTOP/SIGCONT push timeout test");
+
+        String loopback = ClusterNodeTestSupport.loopbackHost();
+        Files.createDirectories(serverDir.resolve("data"));
+        Path serverLog = serverDir.resolve("server.log");
+        Process server =
+                new ProcessBuilder(
+                                binary,
+                                "--data-dir",
+                                serverDir.resolve("data").toString(),
+                                "--host",
+                                loopback,
+                                "--port",
+                                "0",
+                                "--client-clock",
+                                "true")
+                        .redirectErrorStream(true)
+                        .redirectOutput(serverLog.toFile())
+                        .start();
+        long pid = server.pid();
+        boolean stopped = false;
+        try {
+            int port = awaitServerReadyPort(server, serverLog);
+            String url = "ferric://" + loopback + ":" + port;
+            String type = "sigstop-push-" + runId;
+            try (NativeExecutor nativeExec =
+                            NativeExecutor.connectWithOptions(
+                                    url,
+                                    NativeTransportOptions.defaults(),
+                                    System::nanoTime,
+                                    Duration.ofMillis(400));
+                    FerricStoreClient client =
+                            FerricStoreClient.fromExecutor(nativeExec, new JsonCodec());
+                    AuxiliarySubscriptions auxiliary = new AuxiliarySubscriptions()) {
+                // Seed and consume 1 job so the initial subscription drains to 0 credits cleanly.
+                client.create(
+                        CreateOptions.builder(type + "-seed", type).partitionKey("p-0").build());
+                ClaimDueOptions claim =
+                        ClaimDueOptions.builder(type, "w-sigstop").partitionKey("ANY").build();
+                try (FlowPushSubscription sub =
+                        client.openPushSubscription(
+                                PushSubscriptionOptions.builder(claim)
+                                        .initialCredits(1)
+                                        .maxBatch(1)
+                                        .build())) {
+                    List<ClaimedItem> seedBatch = sub.nextBatch(Duration.ofSeconds(3));
+                    assertNotNull(seedBatch);
+                    assertEquals(1, seedBatch.size());
+                    completeItem(client, seedBatch.get(0));
+
+                    // Switch before SIGSTOP succeeds cleanly and drains sub 1 immediately.
+                    sub.updatePreferences(List.of("p-1"), null);
+                    long idBeforeStop = sub.id();
+
+                    // SIGSTOP child server, trigger replacement SUBSCRIBE timeout, ALWAYS SIGCONT.
+                    sendSignal("STOP", pid);
+                    stopped = true;
+                    try {
+                        NativeProtocolException timeout =
+                                assertThrows(
+                                        NativeProtocolException.class,
+                                        () -> sub.updatePreferences(List.of("p-2"), null));
+                        assertEquals(RequestDelivery.UNKNOWN, timeout.delivery());
+                        assertEquals(
+                                idBeforeStop,
+                                sub.id(),
+                                "active subscription must stay unchanged after timed-out switch");
+                    } finally {
+                        sendSignal("CONT", pid);
+                        stopped = false;
+                    }
+
+                    // Connection must stay healthy: next 3 switches succeed with monotonic IDs!
+                    sub.updatePreferences(List.of("p-2"), null);
+                    long idAfterFirst = sub.id();
+                    assertTrue(
+                            idAfterFirst > idBeforeStop + 1L,
+                            "timed-out subscription id must never be reused (before="
+                                    + idBeforeStop
+                                    + ", after="
+                                    + idAfterFirst
+                                    + ")");
+                    sub.updatePreferences(List.of("p-3"), null);
+                    assertEquals(idAfterFirst + 1L, sub.id());
+                    sub.updatePreferences(List.of("p-0"), null);
+                    assertEquals(idAfterFirst + 2L, sub.id());
+
+                    // 63 auxiliary 0-credit subscriptions must open on the SAME connection (0
+                    // leaked ghost slots out of the 64-subscription limit).
+                    for (int i = 0; i < 63; i++) {
+                        auxiliary.add(
+                                client.openPushSubscription(
+                                        PushSubscriptionOptions.builder(claim)
+                                                .initialCredits(0)
+                                                .maxBatch(1)
+                                                .build()));
+                    }
+                    assertEquals(63, auxiliary.size());
+                }
+            }
+        } finally {
+            if (stopped) {
+                try {
+                    sendSignal("CONT", pid);
+                } catch (IOException | InterruptedException ignored) {
+                    // Best-effort resume before forcible destroy.
+                }
+            }
+            server.destroyForcibly();
+            server.waitFor(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static int awaitServerReadyPort(Process server, Path serverLog)
+            throws IOException, InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        while (System.nanoTime() < deadline) {
+            if (Files.exists(serverLog)) {
+                for (String line : Files.readAllLines(serverLog, StandardCharsets.UTF_8)) {
+                    Matcher matcher = READY_PORT_PATTERN.matcher(line);
+                    if (matcher.find()) {
+                        try {
+                            return Integer.parseInt(matcher.group(1));
+                        } catch (NumberFormatException error) {
+                            throw new AssertionError(
+                                    "invalid READY port in server log line: " + line, error);
+                        }
+                    }
+                }
+            }
+            if (!server.isAlive()) {
+                break;
+            }
+            Thread.sleep(50L);
+        }
+        String output =
+                Files.exists(serverLog) ? Files.readString(serverLog, StandardCharsets.UTF_8) : "";
+        throw new AssertionError(
+                "isolated ferricstore2 server did not emit READY port=...; output:\n" + output);
+    }
+
+    private static void sendSignal(String signal, long pid)
+            throws IOException, InterruptedException {
+        Process kill = new ProcessBuilder("/bin/kill", "-" + signal, Long.toString(pid)).start();
+        int exit = kill.waitFor();
+        assertEquals(0, exit, "failed to send SIG" + signal + " to pid " + pid);
+    }
+
+    private static final class AuxiliarySubscriptions implements AutoCloseable {
+        private final List<FlowPushSubscription> subscriptions = new ArrayList<>();
+
+        private void add(FlowPushSubscription subscription) {
+            subscriptions.add(subscription);
+        }
+
+        private int size() {
+            return subscriptions.size();
+        }
+
+        private void closeFirst() {
+            subscriptions.remove(0).close();
+        }
+
+        @Override
+        public void close() {
+            for (FlowPushSubscription subscription : subscriptions) {
+                try {
+                    subscription.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup.
+                }
+            }
+            subscriptions.clear();
+        }
+    }
+
+    private static final class WarningCaptureHandler extends Handler {
+        private final List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                warnings.add(record);
+            }
+        }
+
+        @Override
+        public void flush() {
+            // Nothing to flush.
+        }
+
+        @Override
+        public void close() {
+            // Nothing to close.
         }
     }
 
