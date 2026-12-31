@@ -81,7 +81,17 @@ final class FlowCommandCatalogTest {
     private static final Set<String> OSS_0_12_25_FLOW_COMMANDS =
             Set.of("FLOW.FORK", "FLOW.FORK.GET", "FLOW.FORK.CANCEL");
     private static final Set<String> FERRICSTORE2_FLOW_COMMANDS =
-            Set.of("FLOW.RELEASE", "FLOW.RELEASE_MANY");
+            Set.of(
+                    "FLOW.RELEASE",
+                    "FLOW.RELEASE_MANY",
+                    "FLOW.WORKER_HEARTBEAT",
+                    "FLOW.WORKER_LEAVE",
+                    "FLOW.WORKERS",
+                    "FLOW.ARCHIVE.STATUS",
+                    "FLOW.ARCHIVE.GET",
+                    "FLOW.ARCHIVE.LIST",
+                    "FLOW.ARCHIVE.RESTORE",
+                    "FLOW.ARCHIVE.ERASE");
 
     @Test
     void catalogExactlyMatchesTheOss0119FlowSurface() {
@@ -97,13 +107,21 @@ final class FlowCommandCatalogTest {
                                 FERRICSTORE2_FLOW_COMMANDS)
                         .flatMap(Set::stream)
                         .collect(Collectors.toUnmodifiableSet());
-        assertEquals(72, actual.size());
+        assertEquals(80, actual.size());
         assertEquals(expected, actual);
         assertEquals(0x0259, FlowCommand.FORK.nativeOpcode().orElseThrow());
         assertEquals(0x025A, FlowCommand.FORK_GET.nativeOpcode().orElseThrow());
         assertEquals(0x025B, FlowCommand.FORK_CANCEL.nativeOpcode().orElseThrow());
         assertEquals(0x0261, FlowCommand.RELEASE.nativeOpcode().orElseThrow());
         assertEquals(0x0262, FlowCommand.RELEASE_MANY.nativeOpcode().orElseThrow());
+        assertEquals(0x0263, FlowCommand.WORKER_HEARTBEAT.nativeOpcode().orElseThrow());
+        assertEquals(0x0264, FlowCommand.WORKER_LEAVE.nativeOpcode().orElseThrow());
+        assertEquals(0x0265, FlowCommand.WORKERS.nativeOpcode().orElseThrow());
+        assertEquals(0x0266, FlowCommand.ARCHIVE_STATUS.nativeOpcode().orElseThrow());
+        assertEquals(0x0267, FlowCommand.ARCHIVE_GET.nativeOpcode().orElseThrow());
+        assertEquals(0x0268, FlowCommand.ARCHIVE_LIST.nativeOpcode().orElseThrow());
+        assertEquals(0x0269, FlowCommand.ARCHIVE_RESTORE.nativeOpcode().orElseThrow());
+        assertEquals(0x026A, FlowCommand.ARCHIVE_ERASE.nativeOpcode().orElseThrow());
         assertEquals(0x0231, FlowCommand.QUERY.nativeOpcode().orElseThrow());
         assertTrue(FlowCommand.QUERY_INDEXES.nativeOpcode().isEmpty());
     }

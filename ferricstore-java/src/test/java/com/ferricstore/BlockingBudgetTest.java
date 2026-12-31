@@ -60,6 +60,10 @@ final class BlockingBudgetTest {
                         "FLOW.CLAIM_DUE", List.of("jobs", "PREFER_PARTITIONS", 2, "block", 0)));
         assertEquals(
                 BlockingBudget.NONE,
+                BlockingBudget.of(
+                        "FLOW.CLAIM_DUE", List.of("jobs", "PREFER_STATES", 2, "block", 0)));
+        assertEquals(
+                BlockingBudget.NONE,
                 BlockingBudget.of("FLOW.RECLAIM", List.of("jobs", "PARTITIONS", 2, "block", 0)));
         assertEquals(
                 BlockingBudget.NONE,
@@ -77,6 +81,10 @@ final class BlockingBudgetTest {
                                 "block",
                                 0,
                                 "PREFER_PARTITIONS",
+                                2,
+                                "block",
+                                0,
+                                "PREFER_STATES",
                                 2,
                                 "block",
                                 0,

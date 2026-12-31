@@ -1,6 +1,6 @@
 # Python SDK Parity
 
-This checklist tracks Java SDK parity against `ferricstore-python` on Rust `ferricstore2` (`v0.2.17`).
+This checklist tracks Java SDK parity against `ferricstore-python` on Rust `ferricstore2` (`v0.2.18`).
 
 Legend:
 
@@ -30,7 +30,7 @@ Legend:
 | `FLOW.VALUE.PUT` | Done | |
 | `FLOW.VALUE.MGET` | Done | |
 | `FLOW.SIGNAL` | Done | |
-| `FLOW.CLAIM_DUE` | Done | Includes `claimDue` for records, `claimJobs` for compact lease items, and `preferPartitions` (`ferricstore2` 0.2.12+). |
+| `FLOW.CLAIM_DUE` | Done | Includes `claimDue` for records, `claimJobs` for compact lease items, `preferPartitions` (`ferricstore2` 0.2.12+), and `preferStates` (`ferricstore2` 0.2.18+). |
 | `FLOW.RECLAIM` | Done | Includes `reclaim` for records and `reclaimJobs` for compact lease items. |
 | `FLOW.EXTEND_LEASE` | Done | |
 | `FLOW.TRANSITION`, `FLOW.TRANSITION_MANY` | Done | |
@@ -49,7 +49,9 @@ Legend:
 | `FLOW.SPAWN_CHILDREN` | Done | |
 | `FLOW.SCHEDULE.*` | Done | `client.flowSchedules()`. |
 | `FLOW.EFFECT.*`, `FLOW.APPROVAL.*`, `FLOW.BUDGET.*`, `FLOW.CIRCUIT.*`, `FLOW.LIMIT.*` | Done | `client.flowGovernance()`. |
-| `FLOW.POLICY.SET`, `FLOW.POLICY.GET` | Done | Includes replacement/CAS, indexed metadata, global retry, per-state retry, `maxReleases`, and FIFO/parallel modes. |
+| `FLOW.POLICY.SET`, `FLOW.POLICY.GET` | Done | Includes replacement/CAS, indexed metadata, global retry, per-state retry, `maxReleases`, `archive` / `clearArchive` (`ferricstore2` 0.2.18+), and FIFO/parallel modes. |
+| `FLOW.WORKER_HEARTBEAT`, `FLOW.WORKER_LEAVE`, `FLOW.WORKERS` | Done | `workerHeartbeat`, `workerLeave`, `listWorkers`, plus opt-in `WorkerPoolOptions` on `QueueWorker`, `WorkflowWorker`, and `PushSubscriptionOptions` (`ferricstore2` 0.2.18+). |
+| `FLOW.ARCHIVE.STATUS`, `GET`, `LIST`, `RESTORE`, `ERASE` | Done | `archiveStatus`, `archiveGet`, `archiveList`, deduplicating `iterateArchiveList`, `archiveRestore`, and `archiveErase` (`ferricstore2` 0.2.18+). |
 | `FLOW.RETENTION_CLEANUP` | Done | |
 | Push delivery subscriptions | Done | `client.openPushSubscription` over native TCP/TLS. |
 | Temporary logins (`ACL ISSUE`/`RENEW`/`REVOKE`/`ISSUED`) & zero-config worker self-renewal | Done | `issueTemporaryLogin`, `renewTemporaryLogin`, `revokeTemporaryLogins`, `listTemporaryLogins`, plus automatic self-renewal & `onLoginExpiring` on `QueueWorker`, `WorkflowWorker`, and `FlowPushSubscription` (`ferricstore2` 0.2.17+). |

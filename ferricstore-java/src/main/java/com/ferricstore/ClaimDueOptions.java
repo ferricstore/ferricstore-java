@@ -57,6 +57,8 @@ import java.util.List;
  * @param preferPartitions take Flows from these partitions first
  * @param preferWindowMs how long a Flow may be passed over for a preferred one, in milliseconds;
  *     {@code null} means 60,000
+ * @param preferStates take Flows waiting in these states first, best first ({@code ferricstore2}
+ *     0.2.18+)
  */
 public record ClaimDueOptions(
         String type,
@@ -90,14 +92,20 @@ public record ClaimDueOptions(
         /** Partitions to take Flows from first, best first ({@code ferricstore2} 0.2.12+). */
         List<String> preferPartitions,
         /** Bounds the preference; null means the server's default of 60,000. */
-        Long preferWindowMs) {
-    /** Copies the lists, so a later change to yours has no effect. */
+        Long preferWindowMs,
+        /** States to take Flows from first, best first ({@code ferricstore2} 0.2.18+). */
+        List<String> preferStates) {
+    /**
+     * Copies the lists and validates claim preferences, so a later change to yours has no effect.
+     */
     public ClaimDueOptions {
         preferPartitions = ClaimPreference.requirePartitions(preferPartitions);
+        preferStates = ClaimPreference.requireStates(preferStates);
         FlowValidation.requireOptionalPositive(preferWindowMs, "preferWindowMs");
         states = ImmutableCopies.list(states);
         partitionKeys = ImmutableCopies.list(partitionKeys);
         values = ImmutableCopies.list(values);
+        ClaimPreference.requireCompatible(preferPartitions, preferStates, state, states);
     }
 
     /**
@@ -260,7 +268,97 @@ public record ClaimDueOptions(
                 forkGroup,
                 forkArm,
                 null,
-                null);
+                null,
+                List.of());
+    }
+
+    /**
+     * Makes the options without preferred states. The {@link #builder(String, String)} is easier to
+     * read.
+     *
+     * <pre>{@code
+     * new ClaimDueOptions("infer", "queued", List.of(), "gpu-1", "ANY", List.of(), 30_000, 1, 0,
+     *         null, null, null, null, null, null, List.of(), null, false, false, false,
+     *         null, null, List.of("model-b"), 60_000L);
+     * }</pre>
+     *
+     * @param type the kind of work
+     * @param state take only Flows that wait in this state; {@code null} for every state
+     * @param states take only Flows in one of these states
+     * @param worker your name, shown as the owner of the lease
+     * @param partitionKey take only from this partition; {@code ANY} for all
+     * @param partitionKeys take only from these partitions
+     * @param leaseMs how long you hold the Flows, in milliseconds
+     * @param limit how many Flows at most
+     * @param nowMs "now" in milliseconds since 1970, in place of the clock of the server; 0 means
+     *     the clock
+     * @param blockMs how long to wait when nothing is due, in milliseconds
+     * @param priority take only Flows with this priority
+     * @param reclaimExpired whether to take Flows whose worker has gone away
+     * @param reclaimRatio how much of {@code limit} goes to those first, in percent
+     * @param payload {@code false} leaves the payloads out
+     * @param payloadMaxBytes leave out payloads larger than this
+     * @param values names of the named values to bring along
+     * @param valueMaxBytes not supported: claims refuse it
+     * @param jobOnly {@code true} for the short form without payloads
+     * @param includeState with {@code jobOnly}: say which state each Flow was claimed from
+     * @param includeAttributes with {@code jobOnly}: bring the attributes
+     * @param forkGroup claim copies made by this experiment
+     * @param forkArm the arm of the experiment
+     * @param preferPartitions take Flows from these partitions first
+     * @param preferWindowMs how long a Flow may be passed over for a preferred one, in milliseconds
+     */
+    public ClaimDueOptions(
+            String type,
+            String state,
+            List<String> states,
+            String worker,
+            String partitionKey,
+            List<String> partitionKeys,
+            long leaseMs,
+            int limit,
+            long nowMs,
+            Long blockMs,
+            Long priority,
+            Boolean reclaimExpired,
+            Long reclaimRatio,
+            Boolean payload,
+            Long payloadMaxBytes,
+            List<String> values,
+            Long valueMaxBytes,
+            boolean jobOnly,
+            boolean includeState,
+            boolean includeAttributes,
+            String forkGroup,
+            String forkArm,
+            List<String> preferPartitions,
+            Long preferWindowMs) {
+        this(
+                type,
+                state,
+                states,
+                worker,
+                partitionKey,
+                partitionKeys,
+                leaseMs,
+                limit,
+                nowMs,
+                blockMs,
+                priority,
+                reclaimExpired,
+                reclaimRatio,
+                payload,
+                payloadMaxBytes,
+                values,
+                valueMaxBytes,
+                jobOnly,
+                includeState,
+                includeAttributes,
+                forkGroup,
+                forkArm,
+                preferPartitions,
+                preferWindowMs,
+                List.of());
     }
 
     /**
@@ -318,6 +416,7 @@ public record ClaimDueOptions(
         private String forkArm;
         private List<String> preferPartitions = List.of();
         private Long preferWindowMs;
+        private List<String> preferStates = List.of();
 
         private Builder(String type, String worker) {
             this.type = type;
@@ -603,8 +702,29 @@ public record ClaimDueOptions(
         }
 
         /**
+         * Takes Flows waiting in these states first and from the others when those have nothing
+         * due. When combined with {@link #preferPartitions(List)}, the partition ranks first and
+         * the state second, and the product of the two lists' lengths may be at most 64.
+         *
+         * <p>Requires {@code ferricstore2} 0.2.18 or newer. Every preferred state must be claimed
+         * by this request: pass {@code state(null)} for all states or include each preferred state
+         * in {@link #states(List)}. {@code running} and {@code any} are refused.
+         *
+         * @param values up to 16 unique non-empty states, the best first; {@code null} or empty for
+         *     no state preference
+         * @return this builder
+         * @throws IllegalArgumentException if more than 16 states are given, a state is blank,
+         *     duplicated, {@code running}, or {@code any}
+         */
+        public Builder preferStates(List<String> values) {
+            this.preferStates = ClaimPreference.requireStates(values);
+            return this;
+        }
+
+        /**
          * Limits the preference, so other Flows do not wait for ever: a Flow is not passed over for
-         * a preferred one that became due this much later.
+         * a preferred one that became due this much later. Shared by {@link
+         * #preferPartitions(List)} and {@link #preferStates(List)}.
          *
          * @param value milliseconds; the server's default is 60,000
          * @return this builder
@@ -646,7 +766,8 @@ public record ClaimDueOptions(
                     forkGroup,
                     forkArm,
                     preferPartitions,
-                    preferWindowMs);
+                    preferWindowMs,
+                    preferStates);
         }
     }
 }

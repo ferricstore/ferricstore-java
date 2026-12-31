@@ -1,5 +1,6 @@
 package com.ferricstore;
 
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
@@ -11,6 +12,7 @@ import java.util.function.Consumer;
  * @param renewLease whether a lease is kept while its handler runs
  * @param onLoginExpiring optional callback invoked once when automatic temporary-login self-renewal
  *     triggers graceful drain
+ * @param workerPool optional opt-in worker heartbeat pool ({@code null} by default)
  */
 record WorkerSettings(
         int batchSize,
@@ -23,7 +25,8 @@ record WorkerSettings(
         Boolean reclaimExpired,
         String partitionKey,
         ClaimPreference preference,
-        Consumer<LoginExpiringEvent> onLoginExpiring) {
+        Consumer<LoginExpiringEvent> onLoginExpiring,
+        WorkerPoolOptions workerPool) {
     static final WorkerSettings DEFAULTS =
             new WorkerSettings(
                     WorkerExecutors.DEFAULT_BATCH_SIZE,
@@ -36,6 +39,7 @@ record WorkerSettings(
                     null,
                     null,
                     ClaimPreference.NONE,
+                    null,
                     null);
 
     WorkerSettings {
@@ -43,6 +47,10 @@ record WorkerSettings(
         WorkerExecutors.requirePositive("concurrency", concurrency);
         FlowValidation.requirePositive(leaseMs, "leaseMs");
         FlowValidation.requireNonNegative(blockMs, "blockMs");
+        if (workerPool != null && preference.explicitPartitions()) {
+            throw new IllegalArgumentException(
+                    "workerPool cannot be combined with explicit preferPartitions");
+        }
     }
 
     WorkerSettings withBatchSize(int value) {
@@ -86,6 +94,10 @@ record WorkerSettings(
     }
 
     WorkerSettings withPreference(ClaimPreference value) {
+        if (workerPool != null && value.explicitPartitions()) {
+            throw new IllegalArgumentException(
+                    "preferPartitions cannot be combined with workerPool");
+        }
         return asking(blockMs, reclaimExpired, partitionKey, value);
     }
 
@@ -101,6 +113,27 @@ record WorkerSettings(
                 reclaimExpired,
                 partitionKey,
                 preference,
+                value,
+                workerPool);
+    }
+
+    WorkerSettings withWorkerPool(WorkerPoolOptions value) {
+        if (value != null && preference.explicitPartitions()) {
+            throw new IllegalArgumentException(
+                    "workerPool cannot be combined with explicit preferPartitions");
+        }
+        return new WorkerSettings(
+                batchSize,
+                concurrency,
+                virtualThreads,
+                executor,
+                leaseMs,
+                renewLease,
+                blockMs,
+                reclaimExpired,
+                partitionKey,
+                preference,
+                onLoginExpiring,
                 value);
     }
 
@@ -113,17 +146,27 @@ record WorkerSettings(
     }
 
     /** The claim these settings describe; the caller adds which states it wants. */
-    ClaimDueOptions.Builder claim(String type, String worker, int limit) {
+    ClaimDueOptions.Builder claim(
+            String type,
+            String worker,
+            int limit,
+            WorkerPoolHeartbeat heartbeat,
+            List<String> resolvedStates) {
+        String effectivePartition =
+                partitionKey == null && heartbeat != null ? "ANY" : partitionKey;
         ClaimDueOptions.Builder claim =
                 ClaimDueOptions.builder(type, worker)
-                        .partitionKey(partitionKey)
+                        .partitionKey(effectivePartition)
                         .payload(true)
                         .leaseMs(leaseMs)
                         .limit(limit);
         if (reclaimExpired != null) {
             claim.reclaimExpired(reclaimExpired);
         }
-        return preference.addTo(claim);
+        List<String> states = resolvedStates != null ? resolvedStates : preference.currentStates();
+        List<String> poolPartitions =
+                heartbeat != null ? heartbeat.assignedPartitions(states) : null;
+        return preference.addTo(claim, poolPartitions, states);
     }
 
     private WorkerSettings with(
@@ -144,7 +187,8 @@ record WorkerSettings(
                 reclaimExpired,
                 partitionKey,
                 preference,
-                onLoginExpiring);
+                onLoginExpiring,
+                workerPool);
     }
 
     private WorkerSettings asking(
@@ -163,6 +207,7 @@ record WorkerSettings(
                 newReclaimExpired,
                 newPartitionKey,
                 newPreference,
-                onLoginExpiring);
+                onLoginExpiring,
+                workerPool);
     }
 }

@@ -28,6 +28,9 @@ final class NativeRouting {
             return command.get(0);
         }
         String name = Resp.string(command.get(0)).toUpperCase(Locale.ROOT);
+        if ("FLOW.ARCHIVE.STATUS".equals(name)) {
+            return command.get(0);
+        }
         if ("FLOW.CLAIM_DUE".equals(name)) {
             Object worker = valueAfter(command, "WORKER");
             if (worker != null) {

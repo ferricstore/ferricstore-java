@@ -35,6 +35,10 @@ import java.util.Objects;
  * @param mode the order in {@code state}
  * @param states rules for single states, by name
  * @param maxReleases how often a Flow may be handed back before that counts as a failed try
+ * @param archive S3 archive class name for finished Flows ({@code ferricstore2} 0.2.18+); {@code
+ *     null} when omitted or cleared via {@link Builder#clearArchive()}
+ * @param archivePresent whether {@code archive} was explicitly set or cleared; when {@code false}
+ *     the server keeps any existing archive class unchanged
  */
 public record FlowPolicyOptions(
         String state,
@@ -48,18 +52,32 @@ public record FlowPolicyOptions(
         String indexedStateMeta,
         FlowStateMode mode,
         Map<String, FlowStatePolicy> states,
-        Long maxReleases) {
+        Long maxReleases,
+        String archive,
+        boolean archivePresent) {
     private static final long MAX_RELEASES = 1_000_000;
 
     /**
      * Checks the limits and copies the collections.
      *
-     * @throws IllegalArgumentException if {@code maxReleases} is not between 0 and 1,000,000
+     * @throws IllegalArgumentException if {@code maxReleases} is out of range, {@code archive} is
+     *     invalid, or {@code archive} is combined with a state-scoped policy
      */
     public FlowPolicyOptions {
         indexedAttributes = ImmutableCopies.list(indexedAttributes);
         states = ImmutableCopies.map(states);
         requireMaxReleases(maxReleases);
+        if (archivePresent) {
+            if (state != null) {
+                throw new IllegalArgumentException(
+                        "archive is a type-level policy option and cannot be set on a state");
+            }
+            if (archive != null) {
+                FlowArchives.requireArchiveClass(archive);
+            }
+        } else if (archive != null) {
+            throw new IllegalArgumentException("archive must be null when archivePresent is false");
+        }
     }
 
     /**
@@ -108,7 +126,62 @@ public record FlowPolicyOptions(
                 indexedStateMeta,
                 mode,
                 states,
-                null);
+                null,
+                null,
+                false);
+    }
+
+    /**
+     * Makes the rules without an archive class change. The {@link #builder()} is easier to read.
+     *
+     * <pre>{@code
+     * new FlowPolicyOptions(null, null, null, null, null, null, List.of(), false, null, null,
+     *         Map.of(), 50L);
+     * }</pre>
+     *
+     * @param state the state that {@code mode} and {@code retry} hold for; {@code null} means the
+     *     whole type
+     * @param retry how to try again
+     * @param retentionTtlMs how long Flows can be read after they have ended, in milliseconds
+     * @param maxActiveMs give up on a Flow this long after it was created
+     * @param replace {@code true} puts everything you do not name back to its default
+     * @param expectedGeneration change the rules only if they still have this generation
+     * @param indexedAttributes up to 3 attributes that can be counted and filtered by
+     * @param indexedAttributesPresent whether {@code indexedAttributes} was set, also to an empty
+     *     list
+     * @param indexedStateMeta the one state fact that can be counted and filtered by
+     * @param mode the order in {@code state}
+     * @param states rules for single states, by name
+     * @param maxReleases how often a Flow may be handed back before that counts as a failed try
+     */
+    public FlowPolicyOptions(
+            String state,
+            RetryPolicy retry,
+            Long retentionTtlMs,
+            MaxActiveMs maxActiveMs,
+            Boolean replace,
+            Long expectedGeneration,
+            List<String> indexedAttributes,
+            boolean indexedAttributesPresent,
+            String indexedStateMeta,
+            FlowStateMode mode,
+            Map<String, FlowStatePolicy> states,
+            Long maxReleases) {
+        this(
+                state,
+                retry,
+                retentionTtlMs,
+                maxActiveMs,
+                replace,
+                expectedGeneration,
+                indexedAttributes,
+                indexedAttributesPresent,
+                indexedStateMeta,
+                mode,
+                states,
+                maxReleases,
+                null,
+                false);
     }
 
     private static void requireMaxReleases(Long value) {
@@ -157,6 +230,8 @@ public record FlowPolicyOptions(
         private FlowStateMode mode;
         private final Map<String, FlowStatePolicy> states = new LinkedHashMap<>();
         private Long maxReleases;
+        private String archive;
+        private boolean archivePresent;
 
         /** Starts with nothing set; {@link FlowPolicyOptions#builder()} does the same. */
         @SuppressWarnings("PMD.UnnecessaryConstructor") // written out to carry its comment
@@ -345,6 +420,40 @@ public record FlowPolicyOptions(
         }
 
         /**
+         * Keeps finished Flows of this type in S3 when their retention ends, under the named
+         * archive class. Type-level only; cannot be combined with {@link #state(String)}.
+         *
+         * <p>Requires {@code ferricstore2} 0.2.18 or newer. Leaving {@code archive} unset on a
+         * later {@code installPolicy} call preserves the existing archive class.
+         *
+         * @param className archive class name: 1 to 32 characters matching {@code [a-z0-9-]}, and
+         *     not {@code "none"}
+         * @return this builder
+         * @throws IllegalArgumentException if {@code className} does not match {@code [a-z0-9-]} of
+         *     length 1..32 or equals {@code "none"}
+         */
+        public Builder archive(String className) {
+            FlowArchives.requireArchiveClass(className);
+            this.archive = className;
+            this.archivePresent = true;
+            return this;
+        }
+
+        /**
+         * Removes the archive class from this type's policy ({@code ARCHIVE NONE}), so finished
+         * Flows are no longer kept in S3 when their retention ends. Type-level only.
+         *
+         * <p>Requires {@code ferricstore2} 0.2.18 or newer.
+         *
+         * @return this builder
+         */
+        public Builder clearArchive() {
+            this.archive = null;
+            this.archivePresent = true;
+            return this;
+        }
+
+        /**
          * Makes the rules.
          *
          * @return the rules, ready for {@link FerricStoreClient#installPolicy(String,
@@ -363,7 +472,9 @@ public record FlowPolicyOptions(
                     indexedStateMeta,
                     mode,
                     states,
-                    maxReleases);
+                    maxReleases,
+                    archive,
+                    archivePresent);
         }
     }
 }

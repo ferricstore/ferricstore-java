@@ -473,18 +473,28 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
 
     @Override
     public CompletableFuture<Object> executeAsync(List<Object> args) {
+        return executeWithTimeoutAsync(args, null);
+    }
+
+    Object executeWithTimeout(List<Object> args, Duration timeout) {
+        return AsyncFutures.await(
+                executeWithTimeoutAsync(args, timeout),
+                error ->
+                        new NativeProtocolException(
+                                "native request was interrupted after sending; outcome is unknown",
+                                error));
+    }
+
+    CompletableFuture<Object> executeWithTimeoutAsync(List<Object> args, Duration timeout) {
         PreparedSingleStep step;
         try {
             step = prepareSingleStep(args);
         } catch (RuntimeException failure) {
             return AsyncFutures.failed(notSent("failed to prepare native command", failure));
         }
+        Duration effective = timeout == null ? step.timeout() : timeout;
         return requestWithRetryAsync(
-                step.opcode(),
-                step.laneId(),
-                step.body(),
-                step.flags(),
-                deadlineAfter(step.timeout()));
+                step.opcode(), step.laneId(), step.body(), step.flags(), deadlineAfter(effective));
     }
 
     /**
@@ -1303,17 +1313,40 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                         NativeProtocol.OP_FLOW_COMPLETE_AND_CLAIM, "flow_complete_and_claim_v1");
     }
 
-    /** Refuses a claim that prefers partitions on a server that cannot. */
+    /** Refuses a claim that prefers partitions or states on a server that cannot. */
     void requireClaimPreference(ClaimDueOptions claim) {
-        if (!supportsPreferenceOf(claim)) {
+        if (!claim.preferPartitions().isEmpty() && !negotiatedCapabilities().claimPreference()) {
             throw new ClaimPreferenceUnsupportedException(
                     "FerricStore server cannot prefer partitions; it needs ferricstore2 0.2.12 or"
+                            + " newer");
+        }
+        if (!claim.preferStates().isEmpty() && !negotiatedCapabilities().claimStatePreference()) {
+            throw new ClaimPreferenceUnsupportedException(
+                    "FerricStore server cannot prefer states; requires ferricstore2 0.2.18 or"
                             + " newer");
         }
     }
 
     boolean supportsPreferenceOf(ClaimDueOptions claim) {
-        return claim.preferPartitions().isEmpty() || negotiatedCapabilities().claimPreference();
+        return (claim.preferPartitions().isEmpty() || negotiatedCapabilities().claimPreference())
+                && (claim.preferStates().isEmpty()
+                        || negotiatedCapabilities().claimStatePreference());
+    }
+
+    void requireWorkerHeartbeat() {
+        if (!negotiatedCapabilities().workerHeartbeat()) {
+            throw new WorkerHeartbeatUnsupportedException(
+                    "FerricStore server does not support worker heartbeats; requires ferricstore2"
+                            + " 0.2.18 or newer");
+        }
+    }
+
+    void requireFlowArchive() {
+        if (!negotiatedCapabilities().flowArchive()) {
+            throw new FlowArchiveUnsupportedException(
+                    "FerricStore server does not support S3 Flow archive; requires ferricstore2"
+                            + " 0.2.18 or newer");
+        }
     }
 
     boolean supportsPushDelivery() {
@@ -1438,7 +1471,14 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                 NativeCompactClaimLayout.fromOptions(
                         claim.includeState(), claim.includeAttributes());
         FlowPushSubscription subscription =
-                new FlowPushSubscription(this, subscriptionId, laneId, layout);
+                new FlowPushSubscription(
+                        this,
+                        subscriptionId,
+                        laneId,
+                        layout,
+                        claim,
+                        options.initialCredits(),
+                        options.maxBatch());
         pushSubscriptions.put(subscriptionId, subscription);
         byte[] body =
                 NativeCompactFlowRequestCodec.encodePushSubscribe(
@@ -1467,6 +1507,55 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             throw failure;
         }
     }
+
+    PushHandle subscribeReplacementPush(
+            FlowPushSubscription subscription,
+            ClaimDueOptions claim,
+            int initialCredits,
+            int maxBatch) {
+        if (isClosed() || draining.get() || transportRetired.get()) {
+            throw NativeProtocolException.notSent("native connection is closed");
+        }
+        requireClaimPreference(claim);
+        long leaseMs = claim.leaseMs() == 0 ? 30_000L : claim.leaseMs();
+        byte[] claimBody = NativeCompactFlowRequestCodec.encodeClaimDue(claim, leaseMs, maxBatch);
+        long subscriptionId = nextPushSubscriptionId();
+        long laneId = laneForRoute(claim.worker());
+        NativeCompactClaimLayout layout =
+                NativeCompactClaimLayout.fromOptions(
+                        claim.includeState(), claim.includeAttributes());
+        pushSubscriptions.put(subscriptionId, subscription);
+        byte[] body =
+                NativeCompactFlowRequestCodec.encodePushSubscribe(
+                        subscriptionId, initialCredits, maxBatch, claimBody);
+        boolean subscribed = false;
+        try {
+            NativeResponseCodec.Response response =
+                    AsyncFutures.await(
+                            requestEncodedAsync(
+                                    NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE,
+                                    laneId,
+                                    body,
+                                    NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                                    deadlineAfter(requestTimeout),
+                                    false,
+                                    layout,
+                                    false),
+                            error ->
+                                    new NativeProtocolException(
+                                            "native push resubscribe was interrupted after sending",
+                                            error));
+            NativeResponseCodec.requireOk(response);
+            subscribed = true;
+            return new PushHandle(subscriptionId, laneId);
+        } finally {
+            if (!subscribed) {
+                pushSubscriptions.remove(subscriptionId, subscription);
+            }
+        }
+    }
+
+    record PushHandle(long subscriptionId, long laneId) {}
 
     private NativeExecutor awaitReplacementForPush(Long deadlineNanos) {
         Long remaining = remainingNanos(deadlineNanos);
@@ -1602,7 +1691,8 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
             Map<String, Object> errorMap = new LinkedHashMap<>();
             errorMap.put("code", "error");
             errorMap.put("message", batch.terminated().message());
-            subscription.end(
+            subscription.endForSubscriptionId(
+                    subscriptionId,
                     FerricStoreErrors.map(
                             new NativeServerException(batch.terminated().status(), errorMap)));
             return;

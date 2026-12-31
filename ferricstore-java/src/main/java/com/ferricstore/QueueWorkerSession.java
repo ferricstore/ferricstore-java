@@ -33,7 +33,9 @@ public final class QueueWorkerSession implements AutoCloseable {
                         worker.openExecutorLease(),
                         worker.holdFlows(),
                         worker.client(),
-                        worker.onLoginExpiringCallback());
+                        worker.onLoginExpiringCallback(),
+                        worker.workerPoolOptions(),
+                        worker.workerName());
     }
 
     /**
@@ -67,7 +69,13 @@ public final class QueueWorkerSession implements AutoCloseable {
      *     NativeProtocolException}
      */
     public QueueWorkerResult runOnce() {
-        return runtime.run(() -> worker.runOnce(handler, runtime.executorLease(), runtime.flows()));
+        return runtime.run(
+                () ->
+                        worker.runOnce(
+                                handler,
+                                runtime.executorLease(),
+                                runtime.flows(),
+                                runtime.poolHeartbeat()));
     }
 
     /**

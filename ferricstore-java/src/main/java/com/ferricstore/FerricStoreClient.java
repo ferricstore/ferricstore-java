@@ -2462,13 +2462,33 @@ public final class FerricStoreClient implements AutoCloseable {
      */
     public List<FlowRecord> claimDue(ClaimDueOptions options) {
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", options);
-        return OmittedPayloads.hydrate(
-                Resp.records(command(cmd), codec), options, codec, this::command);
+        Object raw;
+        try {
+            raw = command(cmd);
+        } catch (FerricStoreException error) {
+            throw ClaimPreference.translateHttpRefusal(options, error);
+        }
+        return OmittedPayloads.hydrate(Resp.records(raw, codec), options, codec, this::command);
     }
 
     CompletableFuture<List<FlowRecord>> claimDueAsyncForWorker(ClaimDueOptions options) {
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", options);
-        return AsyncFutures.map(commandAsync(cmd), response -> Resp.records(response, codec))
+        return commandAsync(cmd)
+                .handle(
+                        (response, failure) -> {
+                            if (failure != null) {
+                                Throwable unwrapped = AsyncFutures.unwrap(failure);
+                                if (unwrapped instanceof FerricStoreException ferricError) {
+                                    throw ClaimPreference.translateHttpRefusal(
+                                            options, ferricError);
+                                }
+                                if (unwrapped instanceof Error error) {
+                                    throw error;
+                                }
+                                throw new FerricStoreException("FLOW.CLAIM_DUE failed", unwrapped);
+                            }
+                            return Resp.records(response, codec);
+                        })
                 .thenCompose(
                         records ->
                                 OmittedPayloads.hydrateAsync(
@@ -2502,7 +2522,11 @@ public final class FerricStoreClient implements AutoCloseable {
             return nativeExecutor.claimJobsCompact(jobOptions, leaseMs, limit);
         }
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", jobOptions);
-        return Resp.claimedItems(command(cmd));
+        try {
+            return Resp.claimedItems(command(cmd));
+        } catch (FerricStoreException error) {
+            throw ClaimPreference.translateHttpRefusal(jobOptions, error);
+        }
     }
 
     /**
@@ -2603,15 +2627,68 @@ public final class FerricStoreClient implements AutoCloseable {
      * @return the subscription; close it when you stop
      * @throws FlowPushUnsupportedException if the connection is HTTP, or the server cannot push
      */
+    @SuppressWarnings("PMD.UseTryWithResources")
     public FlowPushSubscription openPushSubscription(PushSubscriptionOptions options) {
         Objects.requireNonNull(options, "options");
         if (!(executor instanceof NativeExecutor nativeExecutor)) {
             throw new FlowPushUnsupportedException(
                     "FLOW.PUSH.SUBSCRIBE requires a native TCP/TLS connection");
         }
-        FlowPushSubscription subscription = nativeExecutor.openPushSubscription(options);
-        subscription.attachLoginRenewal(this, options.onLoginExpiring());
-        return subscription;
+        if (options.workerPool() == null) {
+            FlowPushSubscription subscription = nativeExecutor.openPushSubscription(options);
+            subscription.attachLoginRenewal(this, options.onLoginExpiring());
+            return subscription;
+        }
+        if (!nativeExecutor.supportsPushDelivery()) {
+            throw new FlowPushUnsupportedException(
+                    "FerricStore server does not advertise flow_push_batch_v1");
+        }
+        nativeExecutor.requireWorkerHeartbeat();
+        nativeExecutor.requireClaimPreference(options.claim());
+        java.util.concurrent.atomic.AtomicReference<FlowPushSubscription> subRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        WorkerPoolHeartbeat heartbeat =
+                WorkerPoolHeartbeat.start(
+                        this,
+                        options.workerPool(),
+                        options.claim().worker(),
+                        assigned -> {
+                            FlowPushSubscription active = subRef.get();
+                            if (active != null) {
+                                active.rotatePoolPartitions(assigned);
+                            }
+                        });
+        boolean opened = false;
+        try {
+            List<String> initialPartitions =
+                    heartbeat.assignedPartitions(options.claim().preferStates());
+            ClaimDueOptions initialClaim =
+                    FlowPushSubscription.withPreferences(
+                            options.claim(), initialPartitions, options.claim().preferStates());
+            PushSubscriptionOptions effectiveOptions =
+                    new PushSubscriptionOptions(
+                            initialClaim,
+                            options.initialCredits(),
+                            options.maxBatch(),
+                            options.onLoginExpiring(),
+                            null);
+            FlowPushSubscription subscription =
+                    nativeExecutor.openPushSubscription(effectiveOptions);
+            subscription.attachPoolHeartbeat(heartbeat);
+            subRef.set(subscription);
+            List<String> latestPartitions =
+                    heartbeat.assignedPartitions(options.claim().preferStates());
+            if (!latestPartitions.equals(initialPartitions)) {
+                subscription.rotatePoolPartitions(latestPartitions);
+            }
+            subscription.attachLoginRenewal(this, options.onLoginExpiring());
+            opened = true;
+            return subscription;
+        } finally {
+            if (!opened) {
+                heartbeat.close();
+            }
+        }
     }
 
     /**
@@ -3830,6 +3907,9 @@ public final class FerricStoreClient implements AutoCloseable {
      *     FlowPolicyOptions.Builder#expectedGeneration(long)} does not fit
      */
     public Object installPolicy(String type, FlowPolicyOptions options) {
+        if (options.archivePresent()) {
+            requireFlowArchive();
+        }
         List<Object> cmd = args("FLOW.POLICY.SET", type);
         append(cmd, "EXPECTED_GENERATION", options.expectedGeneration());
         appendBool(cmd, "REPLACE", options.replace());
@@ -3840,6 +3920,9 @@ public final class FerricStoreClient implements AutoCloseable {
         append(cmd, "INDEXED_STATE_META", options.indexedStateMeta());
         append(cmd, "MAX_RELEASES", options.maxReleases());
         append(cmd, "RETENTION_TTL_MS", options.retentionTtlMs());
+        if (options.archivePresent()) {
+            append(cmd, "ARCHIVE", options.archive() == null ? "NONE" : options.archive());
+        }
         if (options.state() == null) {
             appendRetryPolicy(cmd, options.retry());
         } else {
@@ -3854,7 +3937,14 @@ public final class FerricStoreClient implements AutoCloseable {
             append(cmd, "MODE", wireMode(policy.mode()));
             appendRetryPolicy(cmd, policy.retry());
         }
-        return command(cmd);
+        try {
+            return FlowArchives.decodePolicyResponseArchive(command(cmd));
+        } catch (FerricStoreException error) {
+            if (options.archivePresent()) {
+                throw FlowArchives.translatePolicyArchiveError(error);
+            }
+            throw error;
+        }
     }
 
     private static void appendRetryPolicy(List<Object> cmd, RetryPolicy retry) {
@@ -3884,12 +3974,13 @@ public final class FerricStoreClient implements AutoCloseable {
      * @param type the kind of work
      * @param state the rules that count in this state; {@code null} for the type itself
      * @return the rules; the server's defaults and a {@code generation} of 0 when none were set.
-     *     Text in the answer is undecoded {@code byte[]}.
+     *     The {@code archive} field, when present, is decoded to a {@link String} or {@code null};
+     *     other text values remain undecoded {@code byte[]}.
      */
     public Map<String, Object> policyGet(String type, String state) {
         List<Object> cmd = args("FLOW.POLICY.GET", type);
         append(cmd, "STATE", state);
-        return Resp.parseKv(command(cmd));
+        return FlowArchives.decodePolicyArchiveField(Resp.parseKv(command(cmd)));
     }
 
     /**
@@ -4809,6 +4900,355 @@ public final class FerricStoreClient implements AutoCloseable {
     }
 
     /**
+     * Reports that a worker is alive in a pool and returns the partitions assigned to it by
+     * rendezvous hashing ({@code FLOW.WORKER_HEARTBEAT}, op {@code 0x0263}). Requires {@code
+     * ferricstore2} 0.2.18 or newer and is handled by the cluster leader.
+     *
+     * <pre>{@code
+     * WorkerHeartbeatResult beat = client.workerHeartbeat(
+     *         WorkerHeartbeatOptions.builder("render", "gpu-1", List.of("anime", "photo", "comic"))
+     *                 .ttlMs(30_000)
+     *                 .build());
+     * System.out.println("assigned=" + beat.assignedPartitions() + " epoch=" + beat.epoch());
+     * }</pre>
+     *
+     * @param options pool name, worker name, candidate partitions, and optional TTL
+     * @return assigned partitions, pool epoch, settling flag, and live worker count
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws WorkerHeartbeatUnsupportedException if the server does not support worker heartbeats
+     */
+    public WorkerHeartbeatResult workerHeartbeat(WorkerHeartbeatOptions options) {
+        List<Object> cmd = WorkerHeartbeats.heartbeatCommand(options);
+        requireWorkerHeartbeat();
+        try {
+            return WorkerHeartbeats.parseHeartbeat(command(cmd));
+        } catch (FerricStoreException error) {
+            throw WorkerHeartbeats.translateError("FLOW.WORKER_HEARTBEAT", error);
+        }
+    }
+
+    /**
+     * Removes a worker from a pool immediately on clean stop ({@code FLOW.WORKER_LEAVE}, op {@code
+     * 0x0264}), so its partitions move to the remaining workers without waiting for TTL expiry.
+     * Requires {@code ferricstore2} 0.2.18 or newer and is handled by the cluster leader.
+     *
+     * <pre>{@code
+     * client.workerLeave("render", "gpu-1");
+     * }</pre>
+     *
+     * @param pool worker pool name, 1 to 256 UTF-8 bytes
+     * @param worker worker name, 1 to 256 UTF-8 bytes
+     * @throws IllegalArgumentException if {@code pool} or {@code worker} is blank or exceeds 256
+     *     bytes
+     * @throws WorkerHeartbeatUnsupportedException if the server does not support worker heartbeats
+     */
+    public void workerLeave(String pool, String worker) {
+        List<Object> cmd = WorkerHeartbeats.leaveCommand(pool, worker);
+        requireWorkerHeartbeat();
+        try {
+            command(cmd);
+        } catch (FerricStoreException error) {
+            throw WorkerHeartbeats.translateError("FLOW.WORKER_LEAVE", error);
+        }
+    }
+
+    void workerLeaveBestEffort(String pool, String worker, java.time.Duration timeout) {
+        List<Object> cmd = WorkerHeartbeats.leaveCommand(pool, worker);
+        try {
+            requireWorkerHeartbeat();
+            executeWithTimeout(cmd, timeout);
+        } catch (FerricStoreException ignored) {
+            // Best-effort cleanup on worker close/drain must never fail close.
+        }
+    }
+
+    /**
+     * Lists live workers in a pool using the server's default limit of 100 ({@code FLOW.WORKERS},
+     * op {@code 0x0265}). Requires {@code ferricstore2} 0.2.18 or newer and is handled by the
+     * cluster leader.
+     *
+     * <pre>{@code
+     * WorkerPoolList pool = client.listWorkers("render");
+     * System.out.println(pool.count() + " workers live");
+     * }</pre>
+     *
+     * @param pool worker pool name, 1 to 256 UTF-8 bytes
+     * @return live workers and pool metadata
+     * @throws IllegalArgumentException if {@code pool} is blank or exceeds 256 bytes
+     * @throws WorkerHeartbeatUnsupportedException if the server does not support worker heartbeats
+     */
+    public WorkerPoolList listWorkers(String pool) {
+        return listWorkers(new ListWorkersOptions(pool));
+    }
+
+    /**
+     * Lists live workers in a pool ({@code FLOW.WORKERS}, op {@code 0x0265}). Requires {@code
+     * ferricstore2} 0.2.18 or newer and is handled by the cluster leader.
+     *
+     * <pre>{@code
+     * WorkerPoolList pool = client.listWorkers(
+     *         ListWorkersOptions.builder("render").limit(50).build());
+     * for (PoolWorkerInfo worker : pool.workers()) {
+     *     System.out.println(worker.worker() + " expires in " + worker.expiresInMs() + " ms");
+     * }
+     * }</pre>
+     *
+     * @param options pool name and optional limit (1..1,000)
+     * @return live workers and pool metadata
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws WorkerHeartbeatUnsupportedException if the server does not support worker heartbeats
+     */
+    public WorkerPoolList listWorkers(ListWorkersOptions options) {
+        List<Object> cmd = WorkerHeartbeats.listCommand(options);
+        requireWorkerHeartbeat();
+        try {
+            return WorkerHeartbeats.parseList(command(cmd));
+        } catch (FerricStoreException error) {
+            throw WorkerHeartbeats.translateError("FLOW.WORKERS", error);
+        }
+    }
+
+    /**
+     * Reads S3 Flow archive status without pack object names ({@code FLOW.ARCHIVE.STATUS}, op
+     * {@code 0x0266}). Requires {@code ferricstore2} 0.2.18 or newer and is handled by the cluster
+     * leader.
+     *
+     * <pre>{@code
+     * ArchiveStatus status = client.archiveStatus();
+     * System.out.println("configured=" + status.configured() + " classes=" + status.classes());
+     * }</pre>
+     *
+     * @return archive configuration, per-class statistics, and last error
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public ArchiveStatus archiveStatus() {
+        return archiveStatus(ArchiveStatusOptions.defaults());
+    }
+
+    /**
+     * Reads S3 Flow archive status ({@code FLOW.ARCHIVE.STATUS}, op {@code 0x0266}). Requires
+     * {@code ferricstore2} 0.2.18 or newer and is handled by the cluster leader.
+     *
+     * <pre>{@code
+     * ArchiveStatus status = client.archiveStatus(ArchiveStatusOptions.withObjects());
+     * System.out.println("objects=" + status.objects());
+     * }</pre>
+     *
+     * @param options whether to include S3 object keys of stored packs
+     * @return archive configuration, per-class statistics, last error, and optional object keys
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public ArchiveStatus archiveStatus(ArchiveStatusOptions options) {
+        List<Object> cmd = FlowArchives.statusCommand(options);
+        requireFlowArchive();
+        try {
+            return FlowArchives.parseStatus(command(cmd));
+        } catch (FerricStoreException error) {
+            throw FlowArchives.translateArchiveError("FLOW.ARCHIVE.STATUS", error, false);
+        }
+    }
+
+    /**
+     * Reads one archived Flow created without a named partition from S3 ({@code FLOW.ARCHIVE.GET},
+     * op {@code 0x0267}). Requires {@code ferricstore2} 0.2.18 or newer; answered by any cluster
+     * member with archive access.
+     *
+     * <p>Returns {@code null} only when no pack contains the Flow. Server or bucket errors are
+     * always thrown as {@link FerricStoreException} and never converted into {@code null}. {@link
+     * #get(String, String)} never falls back to the archive.
+     *
+     * <pre>{@code
+     * ArchivedFlow archived = client.archiveGet("invoice-7");
+     * if (archived != null) {
+     *     System.out.println(archived.flow().state() + " in pack " + archived.archive().pack());
+     * }
+     * }</pre>
+     *
+     * @param id Flow identifier
+     * @return the archived Flow decoded with the client's codec, or {@code null} if not found
+     * @throws IllegalArgumentException if {@code id} is blank
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public ArchivedFlow archiveGet(String id) {
+        return archiveGet(new ArchiveGetOptions(id));
+    }
+
+    /**
+     * Reads one archived Flow from S3 ({@code FLOW.ARCHIVE.GET}, op {@code 0x0267}). Requires
+     * {@code ferricstore2} 0.2.18 or newer; answered by any cluster member with archive access.
+     *
+     * <p>Returns {@code null} only when no pack contains the Flow. Server or bucket errors (such as
+     * frozen/damaged packs or unreachable object storage) are always thrown and never converted
+     * into {@code null}. {@link #get(String, String)} never falls back to the archive.
+     *
+     * <pre>{@code
+     * ArchivedFlow archived = client.archiveGet(ArchiveGetOptions.builder("invoice-7")
+     *         .partitionKey("acme")
+     *         .history(10)
+     *         .build());
+     * }</pre>
+     *
+     * @param options Flow id, optional partition, finish time range, history count, and max bytes
+     * @return the archived Flow decoded with the client's codec, or {@code null} if not found
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public ArchivedFlow archiveGet(ArchiveGetOptions options) {
+        List<Object> cmd = FlowArchives.getCommand(options);
+        requireFlowArchive();
+        try {
+            return FlowArchives.parseOptionalArchivedFlow(command(cmd), codec);
+        } catch (FerricStoreException error) {
+            throw FlowArchives.translateArchiveError("FLOW.ARCHIVE.GET", error, false);
+        }
+    }
+
+    /**
+     * Lists one page of archived Flows from pack indexes ({@code FLOW.ARCHIVE.LIST}, op {@code
+     * 0x0268}). Requires {@code ferricstore2} 0.2.18 or newer; answered by any cluster member with
+     * archive access.
+     *
+     * <p>Continue paging while {@link ArchiveListPage#cursor()} is non-null, even if {@link
+     * ArchiveListPage#flows()} is empty. Use {@link #iterateArchiveList(ArchiveListOptions)} for
+     * automatic pagination and deduplication across overlapping packs.
+     *
+     * <pre>{@code
+     * ArchiveListPage page = client.archiveList(ArchiveListOptions.builder("invoice")
+     *         .partitionKey("acme")
+     *         .limit(50)
+     *         .build());
+     * System.out.println("found " + page.flows().size() + ", cursor=" + page.cursor());
+     * }</pre>
+     *
+     * @param options type and optional partition, state, finish time range, limit, and cursor
+     * @return one page of summaries, next cursor, and any unreadable pack indexes
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public ArchiveListPage archiveList(ArchiveListOptions options) {
+        List<Object> cmd = FlowArchives.listCommand(options);
+        requireFlowArchive();
+        try {
+            return FlowArchives.parseListPage(command(cmd));
+        } catch (FerricStoreException error) {
+            throw FlowArchives.translateArchiveError("FLOW.ARCHIVE.LIST", error, false);
+        }
+    }
+
+    /**
+     * Iterates all archived Flows matching {@code options}, paging through {@link
+     * #archiveList(ArchiveListOptions)} until {@code cursor == null} (including across empty pages
+     * with a non-null cursor) and deduplicating {@code (partitionKey, id, version)} entries that
+     * appear in multiple packs.
+     *
+     * <pre>{@code
+     * for (ArchivedFlowSummary flow : client.iterateArchiveList(
+     *         ArchiveListOptions.builder("invoice").partitionKey("acme").build())) {
+     *     System.out.println(flow.id() + " v" + flow.version() + " (" + flow.state() + ")");
+     * }
+     * }</pre>
+     *
+     * @param options type and optional filters
+     * @return deduplicating iterable over matching archived Flow summaries
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     */
+    public Iterable<ArchivedFlowSummary> iterateArchiveList(ArchiveListOptions options) {
+        Objects.requireNonNull(options, "options");
+        requireFlowArchive();
+        return FlowArchives.iterate(options, this::archiveList);
+    }
+
+    /**
+     * Restores one archived Flow from S3 back to the node ({@code FLOW.ARCHIVE.RESTORE}, op {@code
+     * 0x0269}) so it can be queried, read with {@link #get(String, String)}, or rewound. Requires
+     * {@code ferricstore2} 0.2.18 or newer and is handled by the cluster leader.
+     *
+     * <pre>{@code
+     * ArchivedFlow restored = client.archiveRestore(ArchiveRestoreOptions.builder("invoice-7")
+     *         .partitionKey("acme")
+     *         .retentionTtlMs(86_400_000L)
+     *         .build());
+     * System.out.println("restored " + restored.flow().id() + " from " + restored.archive().pack());
+     * }</pre>
+     *
+     * @param options Flow id, optional partition, finish time range, and optional retention TTL
+     * @return the restored Flow decoded with the client's codec and its archive location
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     * @throws FlowAlreadyExistsException if a Flow with this id already exists on the node
+     * @throws FlowNotFoundException if no matching Flow exists in the archive
+     * @throws ArchiveLaterRunUnavailableException if {@code toMs} was omitted and a newer pack is
+     *     damaged/unreadable or a newer run's object was deleted
+     * @throws OverloadedException if the server is busy or low on memory/disk
+     */
+    public ArchivedFlow archiveRestore(ArchiveRestoreOptions options) {
+        List<Object> cmd = FlowArchives.restoreCommand(options);
+        requireFlowArchive();
+        try {
+            return FlowArchives.parseArchivedFlow(command(cmd), codec);
+        } catch (FerricStoreException error) {
+            throw FlowArchives.translateArchiveError("FLOW.ARCHIVE.RESTORE", error, true);
+        }
+    }
+
+    /**
+     * Permanently erases a Flow from every archive pack containing it ({@code FLOW.ARCHIVE.ERASE},
+     * op {@code 0x026A}). Requires {@code ferricstore2} 0.2.18 or newer, admin/dangerous
+     * permissions, and is handled by the cluster leader.
+     *
+     * <p>Uses {@link ArchiveEraseOptions#timeout()} (60 seconds by default) on both native TCP/TLS
+     * and HTTP transports. Errors and timeouts are always thrown and never treated as completed:
+     * retry once the underlying reason is resolved.
+     *
+     * <pre>{@code
+     * ArchiveEraseResult erased = client.archiveErase(ArchiveEraseOptions.builder("invoice-7")
+     *         .partitionKey("acme")
+     *         .build());
+     * System.out.println("erased " + erased.flows() + " runs across " + erased.packs() + " packs");
+     * }</pre>
+     *
+     * @param options Flow id, optional partition, finish time range, and timeout (default 60s)
+     * @return counts of erased Flows and rewritten packs, plus any live copy still on the node
+     * @throws NullPointerException if {@code options} is {@code null}
+     * @throws FlowArchiveUnsupportedException if the server does not support S3 Flow archive
+     * @throws OverloadedException if another erase is running or the archiver is busy
+     */
+    public ArchiveEraseResult archiveErase(ArchiveEraseOptions options) {
+        List<Object> cmd = FlowArchives.eraseCommand(options);
+        requireFlowArchive();
+        try {
+            return FlowArchives.parseEraseResult(executeWithTimeout(cmd, options.timeout()));
+        } catch (FerricStoreException error) {
+            throw FlowArchives.translateArchiveError("FLOW.ARCHIVE.ERASE", error, false);
+        }
+    }
+
+    private Object executeWithTimeout(List<Object> cmd, java.time.Duration timeout) {
+        List<Object> copied = copyArgs(cmd);
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            return nativeExecutor.executeWithTimeout(copied, timeout);
+        }
+        if (executor instanceof HttpExecutor httpExecutor) {
+            return httpExecutor.executeWithTimeout(copied, timeout);
+        }
+        return executor.execute(copied);
+    }
+
+    private void requireWorkerHeartbeat() {
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            nativeExecutor.requireWorkerHeartbeat();
+        }
+    }
+
+    private void requireFlowArchive() {
+        if (executor instanceof NativeExecutor nativeExecutor) {
+            nativeExecutor.requireFlowArchive();
+        }
+    }
+
+    /**
      * Closes the connection. Commands that still wait for an answer fail. Closing twice does
      * nothing.
      *
@@ -4879,6 +5319,9 @@ public final class FerricStoreClient implements AutoCloseable {
 
     private List<Object> reclaimCommand(ClaimDueOptions options) {
         rejectUnsupportedValueMaxBytes(options);
+        if (!options.preferStates().isEmpty()) {
+            throw new IllegalArgumentException("FLOW.RECLAIM does not support preferStates");
+        }
         rejectUnsupportedPreference(options);
         if (!options.states().isEmpty()) {
             throw new IllegalArgumentException("FLOW.RECLAIM does not support states");
@@ -5296,7 +5739,22 @@ public final class FerricStoreClient implements AutoCloseable {
             return nativeExecutor.claimJobsCompactAsync(jobOptions, leaseMs, limit);
         }
         List<Object> cmd = claimCommand("FLOW.CLAIM_DUE", jobOptions);
-        return AsyncFutures.map(commandAsync(cmd), Resp::claimedItems);
+        return commandAsync(cmd)
+                .handle(
+                        (response, failure) -> {
+                            if (failure != null) {
+                                Throwable unwrapped = AsyncFutures.unwrap(failure);
+                                if (unwrapped instanceof FerricStoreException ferricError) {
+                                    throw ClaimPreference.translateHttpRefusal(
+                                            jobOptions, ferricError);
+                                }
+                                if (unwrapped instanceof Error error) {
+                                    throw error;
+                                }
+                                throw new FerricStoreException("FLOW.CLAIM_DUE failed", unwrapped);
+                            }
+                            return Resp.claimedItems(response);
+                        });
     }
 
     private List<Object> completeManyCommand(CompleteManyOptions options) {
@@ -5370,7 +5828,8 @@ public final class FerricStoreClient implements AutoCloseable {
                 options.forkGroup(),
                 options.forkArm(),
                 options.preferPartitions(),
-                options.preferWindowMs());
+                options.preferWindowMs(),
+                options.preferStates());
     }
 
     private static String compactReturnMode(ClaimDueOptions options, boolean includeStateAllowed) {

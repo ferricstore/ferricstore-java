@@ -55,7 +55,10 @@ final class NativeHelloContract {
                 limit,
                 codecsByOpcode,
                 Boolean.TRUE.equals(hello.get("auth_required")),
-                Boolean.TRUE.equals(capabilities.get("claim_preference")));
+                Boolean.TRUE.equals(capabilities.get("claim_preference")),
+                Boolean.TRUE.equals(capabilities.get("claim_state_preference")),
+                Boolean.TRUE.equals(capabilities.get("worker_heartbeat")),
+                Boolean.TRUE.equals(capabilities.get("flow_archive")));
     }
 
     /** The largest request body the server takes in one frame; older servers may not tell. */

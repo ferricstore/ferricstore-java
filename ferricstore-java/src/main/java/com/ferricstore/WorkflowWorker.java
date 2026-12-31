@@ -283,7 +283,7 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(List<String> partitions) {
-        return prefer(ClaimPreference.of(partitions, settings.preference().windowMs()));
+        return prefer(settings.preference().withPartitions(partitions));
     }
 
     /**
@@ -304,7 +304,52 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferPartitions(Supplier<List<String>> partitions) {
-        return prefer(new ClaimPreference(partitions, settings.preference().windowMs()));
+        return prefer(settings.preference().withPartitions(partitions));
+    }
+
+    /**
+     * Takes Flows waiting in these states first and from the worker's other states when those have
+     * nothing due ({@code ferricstore2} 0.2.18+). When non-empty, each poll claims across all of
+     * this worker's states together so the server ranks them in preference order.
+     *
+     * <pre>{@code
+     * Workflow page = new WorkflowClient(client).workflow("page", "draw");
+     * page.state("draw", ctx -> Outcomes.transition("letter"));
+     * page.state("letter", ctx -> Outcomes.complete("done"));
+     * WorkflowWorker artist = page.worker("artist-1", List.of("letter", "draw"))
+     *         .preferStates(List.of("draw"));
+     * }</pre>
+     *
+     * @param preferredStates up to 16 unique non-empty states covered by this worker; empty for no
+     *     state preference
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if any state is invalid, duplicated, {@code running}, {@code
+     *     any}, or not in this worker's states
+     */
+    public WorkflowWorker preferStates(List<String> preferredStates) {
+        List<String> validated = ClaimPreference.requireStates(preferredStates);
+        if (!validated.isEmpty() && !states.isEmpty()) {
+            ClaimPreference.requireCompatible(List.of(), validated, null, states);
+        }
+        return prefer(settings.preference().withStates(validated));
+    }
+
+    /**
+     * Takes Flows first from states supplied before each claim ({@code ferricstore2} 0.2.18+).
+     *
+     * <pre>{@code
+     * Workflow page = new WorkflowClient(client).workflow("page", "draw");
+     * page.state("draw", ctx -> Outcomes.transition("letter"));
+     * page.state("letter", ctx -> Outcomes.complete("done"));
+     * WorkflowWorker artist = page.worker("artist-1", List.of("letter", "draw"))
+     *         .preferStates(() -> List.of("draw"));
+     * }</pre>
+     *
+     * @param preferredStates asked before each claim; {@code null} or empty for no state preference
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public WorkflowWorker preferStates(Supplier<List<String>> preferredStates) {
+        return prefer(settings.preference().withStates(preferredStates));
     }
 
     /**
@@ -326,7 +371,34 @@ public final class WorkflowWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public WorkflowWorker preferWindowMs(long value) {
-        return prefer(new ClaimPreference(settings.preference().partitions(), value));
+        return prefer(settings.preference().withWindowMs(value));
+    }
+
+    /**
+     * Opts this worker into a heartbeat pool ({@code ferricstore2} 0.2.18+) that assigns preferred
+     * partitions across live workers via rendezvous hashing. Cannot be combined with explicit
+     * {@link #preferPartitions(List)} or {@link #preferPartitions(Supplier)}.
+     *
+     * <p>Off by default: workers without {@code workerPool} send zero heartbeat commands. When
+     * {@link #partitionKey(String)} is left unset, claims automatically use {@code "ANY"} so
+     * pool-assigned partitions can be preferred.
+     *
+     * <pre>{@code
+     * Workflow page = new WorkflowClient(client).workflow("page", "draw");
+     * page.state("draw", ctx -> Outcomes.complete("drawn"));
+     * WorkflowWorker artist = page.worker("gpu-1", null)
+     *         .partitionKey("ANY")
+     *         .workerPool(WorkerPoolOptions.builder("page", List.of("book-1", "book-2"))
+     *                 .ttlMs(30_000)
+     *                 .build());
+     * }</pre>
+     *
+     * @param options worker pool options, or {@code null} to disable worker heartbeats
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if explicit {@code preferPartitions} is already set
+     */
+    public WorkflowWorker workerPool(WorkerPoolOptions options) {
+        return with(settings.withWorkerPool(options));
     }
 
     /**
@@ -399,18 +471,63 @@ public final class WorkflowWorker {
      * @throws IllegalArgumentException if the executor is {@code null} or runs work in the calling
      *     thread
      */
+    @SuppressWarnings("PMD.UseTryWithResources")
     public CompletableFuture<Integer> runOnceAsync(Executor executor) {
         if (executor == null) {
             throw new IllegalArgumentException("executor cannot be null");
         }
         requireDispatchingExecutor(executor);
-        AtomicBoolean draining = new AtomicBoolean();
-        LoginRenewal loginRenewal =
-                LoginRenewal.start(
-                        client, settings.onLoginExpiring(), reason -> draining.set(true));
-        CompletableFuture<Integer> result = runStatesAsync(0, 0, executor, draining, loginRenewal);
-        result.whenComplete((ignored, failure) -> loginRenewal.close());
-        return result;
+        WorkerPoolHeartbeat heartbeat =
+                settings.workerPool() == null
+                        ? null
+                        : WorkerPoolHeartbeat.start(client, settings.workerPool(), worker, null);
+        LoginRenewal loginRenewal = null;
+        boolean attached = false;
+        try {
+            AtomicBoolean draining = new AtomicBoolean();
+            loginRenewal =
+                    LoginRenewal.start(
+                            client, settings.onLoginExpiring(), reason -> draining.set(true));
+            CompletableFuture<Integer> result;
+            if (settings.preference().explicitStates() && !states.isEmpty()) {
+                String missing = firstUnhandledState();
+                if (missing != null) {
+                    return CompletableFuture.failedFuture(
+                            new FerricStoreException("no workflow handler for state " + missing));
+                }
+                result = runPreferredStatesAsync(0, 0, executor, draining, loginRenewal, heartbeat);
+            } else {
+                result = runStatesAsync(0, 0, executor, draining, loginRenewal, heartbeat);
+            }
+            LoginRenewal activeLoginRenewal = loginRenewal;
+            result.whenComplete(
+                    (ignored, failure) -> {
+                        if (heartbeat != null) {
+                            heartbeat.close();
+                        }
+                        activeLoginRenewal.close();
+                    });
+            attached = true;
+            return result;
+        } finally {
+            if (!attached) {
+                if (heartbeat != null) {
+                    heartbeat.close();
+                }
+                if (loginRenewal != null) {
+                    loginRenewal.close();
+                }
+            }
+        }
+    }
+
+    private String firstUnhandledState() {
+        for (String state : states) {
+            if (!handles(state)) {
+                return state;
+            }
+        }
+        return null;
     }
 
     private static void requireDispatchingExecutor(Executor executor) {
@@ -463,16 +580,55 @@ public final class WorkflowWorker {
         return settings.onLoginExpiring();
     }
 
-    int runOnce(WorkerExecutorLease executorLease, HeldFlows flows) {
+    WorkerPoolOptions workerPoolOptions() {
+        return settings.workerPool();
+    }
+
+    String workerName() {
+        return worker;
+    }
+
+    int runOnce(WorkerExecutorLease executorLease, HeldFlows flows, WorkerPoolHeartbeat heartbeat) {
         Round round = new Round();
+        if (settings.preference().explicitStates() && !states.isEmpty()) {
+            for (String state : states) {
+                requireHandler(state);
+            }
+            runAllStatesPreferred(executorLease, flows, heartbeat, round);
+            return round.applied;
+        }
         for (String state : states) {
             requireHandler(state);
-            runState(state, executorLease, flows, round);
+            runState(state, executorLease, flows, heartbeat, round);
         }
         if (round.claimed == 0 && settings.blockMs() > 0 && !states.isEmpty()) {
-            waitForWork(executorLease, flows, round);
+            waitForWork(executorLease, flows, heartbeat, round);
         }
         return round.applied;
+    }
+
+    private void runAllStatesPreferred(
+            WorkerExecutorLease executorLease,
+            HeldFlows flows,
+            WorkerPoolHeartbeat heartbeat,
+            Round round) {
+        int claimed = 0;
+        long waitMs = settings.blockMs();
+        String asked = states.size() == 1 ? states.get(0) : null;
+        while (claimed < settings.batchSize()) {
+            int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimed);
+            List<HeldFlows.Held> jobs =
+                    flows.claim(waitMs, blockMs -> claim(states, claimLimit, blockMs, heartbeat));
+            waitMs = 0;
+            if (jobs.isEmpty()) {
+                return;
+            }
+            boolean putBack = run(jobs, asked, executorLease, round);
+            claimed += jobs.size();
+            if (jobs.size() < claimLimit || putBack) {
+                return;
+            }
+        }
     }
 
     private void requireHandler(String state) {
@@ -482,11 +638,16 @@ public final class WorkflowWorker {
     }
 
     private void runState(
-            String state, WorkerExecutorLease executorLease, HeldFlows flows, Round round) {
+            String state,
+            WorkerExecutorLease executorLease,
+            HeldFlows flows,
+            WorkerPoolHeartbeat heartbeat,
+            Round round) {
         int claimed = 0;
         while (claimed < settings.batchSize()) {
             int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimed);
-            List<HeldFlows.Held> jobs = flows.claim(() -> claim(List.of(state), claimLimit, null));
+            List<HeldFlows.Held> jobs =
+                    flows.claim(() -> claim(List.of(state), claimLimit, null, heartbeat));
             boolean putBack = run(jobs, state, executorLease, round);
             claimed += jobs.size();
             // A Flow that was put back is ready again: the next claim would bring it at once.
@@ -497,10 +658,16 @@ public final class WorkflowWorker {
     }
 
     /** Nothing was ready in any state, so one claim waits for all of them together. */
-    private void waitForWork(WorkerExecutorLease executorLease, HeldFlows flows, Round round) {
+    private void waitForWork(
+            WorkerExecutorLease executorLease,
+            HeldFlows flows,
+            WorkerPoolHeartbeat heartbeat,
+            Round round) {
         int claimLimit = Math.min(settings.concurrency(), settings.batchSize());
         List<HeldFlows.Held> jobs =
-                flows.claim(settings.blockMs(), blockMs -> claim(states, claimLimit, blockMs));
+                flows.claim(
+                        settings.blockMs(),
+                        blockMs -> claim(states, claimLimit, blockMs, heartbeat));
         run(jobs, states.size() == 1 ? states.get(0) : null, executorLease, round);
     }
 
@@ -548,14 +715,16 @@ public final class WorkflowWorker {
         return new StateHandler(back, context -> Outcomes.transition(back), null, true);
     }
 
-    private List<FlowRecord> claim(List<String> wanted, int limit, Long blockMs) {
-        List<FlowRecord> jobs = client.claimDue(claimOptions(wanted, limit, blockMs));
+    private List<FlowRecord> claim(
+            List<String> wanted, int limit, Long blockMs, WorkerPoolHeartbeat heartbeat) {
+        List<FlowRecord> jobs = client.claimDue(claimOptions(wanted, limit, blockMs, heartbeat));
         requireClaimLimit(jobs, limit);
         return jobs;
     }
 
-    private ClaimDueOptions claimOptions(List<String> wanted, int limit, Long blockMs) {
-        ClaimDueOptions.Builder claim = settings.claim(type, worker, limit);
+    private ClaimDueOptions claimOptions(
+            List<String> wanted, int limit, Long blockMs, WorkerPoolHeartbeat heartbeat) {
+        ClaimDueOptions.Builder claim = settings.claim(type, worker, limit, heartbeat, null);
         if (wanted.size() == 1) {
             claim.state(wanted.get(0));
         } else {
@@ -567,12 +736,70 @@ public final class WorkflowWorker {
         return claim.build();
     }
 
+    private CompletableFuture<Integer> runPreferredStatesAsync(
+            int applied,
+            int claimedSoFar,
+            Executor handlerExecutor,
+            AtomicBoolean draining,
+            LoginRenewal loginRenewal,
+            WorkerPoolHeartbeat heartbeat) {
+        if (draining.get() || claimedSoFar >= settings.batchSize()) {
+            return CompletableFuture.completedFuture(applied);
+        }
+        int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimedSoFar);
+        CompletableFuture<List<FlowRecord>> claimed;
+        try {
+            claimed =
+                    client.claimDueAsyncForWorker(
+                            claimOptions(states, claimLimit, null, heartbeat));
+        } catch (RuntimeException failure) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        String asked = states.size() == 1 ? states.get(0) : null;
+        return AsyncFutures.compose(
+                claimed,
+                jobs -> {
+                    requireClaimLimit(jobs, claimLimit);
+                    if (jobs.isEmpty()) {
+                        return CompletableFuture.completedFuture(applied);
+                    }
+                    for (FlowRecord job : jobs) {
+                        Long leaseDeadlineMs = job.leaseDeadlineMs();
+                        if (leaseDeadlineMs != null) {
+                            loginRenewal.calibrateFromLease(leaseDeadlineMs, settings.leaseMs());
+                            break;
+                        }
+                    }
+                    AtomicBoolean putBack = new AtomicBoolean();
+                    return AsyncFutures.compose(
+                            runJobsAsync(jobs, 0, 0, asked, handlerExecutor, putBack),
+                            handled -> {
+                                int totalClaimed = claimedSoFar + jobs.size();
+                                int totalApplied = applied + handled;
+                                if (draining.get()
+                                        || jobs.size() < claimLimit
+                                        || totalClaimed >= settings.batchSize()
+                                        || putBack.get()) {
+                                    return CompletableFuture.completedFuture(totalApplied);
+                                }
+                                return runPreferredStatesAsync(
+                                        totalApplied,
+                                        totalClaimed,
+                                        handlerExecutor,
+                                        draining,
+                                        loginRenewal,
+                                        heartbeat);
+                            });
+                });
+    }
+
     private CompletableFuture<Integer> runStatesAsync(
             int stateIndex,
             int applied,
             Executor handlerExecutor,
             AtomicBoolean draining,
-            LoginRenewal loginRenewal) {
+            LoginRenewal loginRenewal,
+            WorkerPoolHeartbeat heartbeat) {
         if (draining.get() || stateIndex == states.size()) {
             return CompletableFuture.completedFuture(applied);
         }
@@ -582,7 +809,7 @@ public final class WorkflowWorker {
                     new FerricStoreException("no workflow handler for state " + state));
         }
         return runStateBatchesAsync(
-                stateIndex, applied, 0, state, handlerExecutor, draining, loginRenewal);
+                stateIndex, applied, 0, state, handlerExecutor, draining, loginRenewal, heartbeat);
     }
 
     private CompletableFuture<Integer> runStateBatchesAsync(
@@ -592,17 +819,21 @@ public final class WorkflowWorker {
             String state,
             Executor handlerExecutor,
             AtomicBoolean draining,
-            LoginRenewal loginRenewal) {
+            LoginRenewal loginRenewal,
+            WorkerPoolHeartbeat heartbeat) {
         if (draining.get()) {
             return CompletableFuture.completedFuture(applied);
         }
         if (claimedForState >= settings.batchSize()) {
-            return runStatesAsync(stateIndex + 1, applied, handlerExecutor, draining, loginRenewal);
+            return runStatesAsync(
+                    stateIndex + 1, applied, handlerExecutor, draining, loginRenewal, heartbeat);
         }
         int claimLimit = Math.min(settings.concurrency(), settings.batchSize() - claimedForState);
         CompletableFuture<List<FlowRecord>> claimed;
         try {
-            claimed = client.claimDueAsyncForWorker(claimOptions(List.of(state), claimLimit, null));
+            claimed =
+                    client.claimDueAsyncForWorker(
+                            claimOptions(List.of(state), claimLimit, null, heartbeat));
         } catch (RuntimeException failure) {
             return CompletableFuture.failedFuture(failure);
         }
@@ -618,7 +849,8 @@ public final class WorkflowWorker {
                                 state,
                                 handlerExecutor,
                                 draining,
-                                loginRenewal));
+                                loginRenewal,
+                                heartbeat));
     }
 
     private CompletableFuture<Integer> continueStateBatchAsync(
@@ -630,10 +862,12 @@ public final class WorkflowWorker {
             String state,
             Executor handlerExecutor,
             AtomicBoolean draining,
-            LoginRenewal loginRenewal) {
+            LoginRenewal loginRenewal,
+            WorkerPoolHeartbeat heartbeat) {
         requireClaimLimit(jobs, claimLimit);
         if (jobs.isEmpty()) {
-            return runStatesAsync(stateIndex + 1, applied, handlerExecutor, draining, loginRenewal);
+            return runStatesAsync(
+                    stateIndex + 1, applied, handlerExecutor, draining, loginRenewal, heartbeat);
         }
         for (FlowRecord job : jobs) {
             Long leaseDeadlineMs = job.leaseDeadlineMs();
@@ -659,7 +893,8 @@ public final class WorkflowWorker {
                                 totalApplied,
                                 handlerExecutor,
                                 draining,
-                                loginRenewal);
+                                loginRenewal,
+                                heartbeat);
                     }
                     return runStateBatchesAsync(
                             stateIndex,
@@ -668,7 +903,8 @@ public final class WorkflowWorker {
                             state,
                             handlerExecutor,
                             draining,
-                            loginRenewal);
+                            loginRenewal,
+                            heartbeat);
                 });
     }
 

@@ -25,13 +25,23 @@ import java.util.Map;
  *     command's number in the protocol
  * @param authRequired whether commands need a sign-in first
  * @param claimPreference whether claims can prefer partitions (ferricstore2 0.2.12 or newer)
+ * @param claimStatePreference whether claims can prefer states (ferricstore2 0.2.18 or newer)
+ * @param workerHeartbeat whether workers can send pool heartbeats (ferricstore2 0.2.18 or newer)
+ * @param flowArchive whether the server supports S3 Flow archive commands and policy archive
+ *     classes (ferricstore2 0.2.18 or newer)
  */
 public record NegotiatedCapabilities(
         int maxResponseBytes,
         Map<Integer, String> compactResponseCodecs,
         boolean authRequired,
         /** Whether claims can prefer partitions ({@code ferricstore2} 0.2.12+). */
-        boolean claimPreference) {
+        boolean claimPreference,
+        /** Whether claims can prefer states ({@code ferricstore2} 0.2.18+). */
+        boolean claimStatePreference,
+        /** Whether workers can send pool heartbeats ({@code ferricstore2} 0.2.18+). */
+        boolean workerHeartbeat,
+        /** Whether the server supports S3 Flow archive commands ({@code ferricstore2} 0.2.18+). */
+        boolean flowArchive) {
     /**
      * Checks and copies the values, so a later change to your map has no effect.
      *
@@ -63,7 +73,38 @@ public record NegotiatedCapabilities(
             int maxResponseBytes,
             Map<Integer, String> compactResponseCodecs,
             boolean authRequired) {
-        this(maxResponseBytes, compactResponseCodecs, authRequired, false);
+        this(maxResponseBytes, compactResponseCodecs, authRequired, false, false, false, false);
+    }
+
+    /**
+     * Makes the description of a server before ferricstore2 0.2.18; useful in tests of your own
+     * executor.
+     *
+     * <pre>{@code
+     * NegotiatedCapabilities v0212 =
+     *         new NegotiatedCapabilities(16_777_216, Map.of(), false, true);
+     * }</pre>
+     *
+     * @param maxResponseBytes the largest answer the server sends
+     * @param compactResponseCodecs the compact answer format the server offers for a command, by
+     *     the command's number in the protocol
+     * @param authRequired whether commands need a sign-in first
+     * @param claimPreference whether claims can prefer partitions
+     * @throws IllegalArgumentException if {@code maxResponseBytes} is not positive
+     */
+    public NegotiatedCapabilities(
+            int maxResponseBytes,
+            Map<Integer, String> compactResponseCodecs,
+            boolean authRequired,
+            boolean claimPreference) {
+        this(
+                maxResponseBytes,
+                compactResponseCodecs,
+                authRequired,
+                claimPreference,
+                false,
+                false,
+                false);
     }
 
     /**
