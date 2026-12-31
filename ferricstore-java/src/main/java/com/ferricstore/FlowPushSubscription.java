@@ -86,6 +86,7 @@ public final class FlowPushSubscription implements AutoCloseable {
     private ExecutorService rotationExecutor;
     private List<String> pendingPoolPartitions;
     private boolean poolRotationScheduled;
+    private boolean poolRotationFailureLogged;
     private CountDownLatch asyncEndCleanup;
 
     FlowPushSubscription(
@@ -334,10 +335,17 @@ public final class FlowPushSubscription implements AutoCloseable {
             if (ended) {
                 return;
             }
-            pendingPoolPartitions = List.copyOf(assigned);
+            List<String> snapshot = List.copyOf(assigned);
             if (poolRotationScheduled) {
+                pendingPoolPartitions = snapshot;
                 return;
             }
+            ClaimDueOptions nextClaim = buildNextClaim(currentClaim, snapshot, null, true);
+            if (samePreferences(nextClaim, currentClaim)) {
+                poolRotationFailureLogged = false;
+                return;
+            }
+            pendingPoolPartitions = snapshot;
             poolRotationScheduled = true;
             if (rotationExecutor == null) {
                 rotationExecutor =
@@ -377,21 +385,27 @@ public final class FlowPushSubscription implements AutoCloseable {
             } finally {
                 stateLock.unlock();
             }
+            RotationOutcome outcome;
             try {
-                rotatePreferences(nextAssigned, null, true);
+                outcome = rotatePreferences(nextAssigned, null, true);
             } catch (RuntimeException failure) {
-                if (!isEnded()) {
-                    LOGGER.log(
-                            Level.WARNING,
-                            "worker pool push preference rotation failed; keeping active"
-                                    + " subscription",
-                            failure);
+                logPoolRotationFailureOnce(failureReason(failure), failure);
+                outcome = RotationOutcome.FAILED;
+            }
+            if (outcome == RotationOutcome.FAILED || outcome == RotationOutcome.STOPPED) {
+                stateLock.lock();
+                try {
+                    poolRotationScheduled = false;
+                    pendingPoolPartitions = null;
+                } finally {
+                    stateLock.unlock();
                 }
+                return;
             }
         }
     }
 
-    private void rotatePreferences(
+    private RotationOutcome rotatePreferences(
             List<String> nextPartitions, List<String> nextStates, boolean sliceForPool) {
         synchronized (switchLock) {
             ClaimDueOptions priorClaim;
@@ -400,7 +414,7 @@ public final class FlowPushSubscription implements AutoCloseable {
             try {
                 if (ended) {
                     if (sliceForPool) {
-                        return;
+                        return RotationOutcome.STOPPED;
                     }
                     throw terminalError;
                 }
@@ -413,117 +427,235 @@ public final class FlowPushSubscription implements AutoCloseable {
             ClaimDueOptions nextClaim =
                     buildNextClaim(priorClaim, nextPartitions, nextStates, sliceForPool);
             if (samePreferences(nextClaim, priorClaim)) {
-                return;
+                if (sliceForPool) {
+                    clearPoolRotationFailureLogged();
+                }
+                return RotationOutcome.UNCHANGED;
             }
 
-            if (!awaitDrainingCapacity(waitTimeoutNanos, sliceForPool)) {
-                return;
+            RotationOutcome capacityOutcome = awaitDrainingCapacity(waitTimeoutNanos, sliceForPool);
+            if (capacityOutcome != RotationOutcome.APPLIED) {
+                return capacityOutcome;
             }
 
-            // Recompute against latest pool assignments after any wait.
-            nextClaim = buildNextClaim(priorClaim, nextPartitions, nextStates, sliceForPool);
-            if (samePreferences(nextClaim, priorClaim)) {
-                return;
+            nextClaim =
+                    recomputeClaimAfterWait(priorClaim, nextPartitions, nextStates, sliceForPool);
+            if (nextClaim == null) {
+                return RotationOutcome.STOPPED;
+            }
+            if (samePreferences(nextClaim, currentClaimSnapshot())) {
+                if (sliceForPool) {
+                    clearPoolRotationFailureLogged();
+                }
+                return RotationOutcome.UNCHANGED;
             }
 
             // Subscribe replacement with initialCredits = 0 so the previous subscription can
             // finish draining its remaining credits without double-leasing or dropping Flows.
             NativeExecutor.PushHandle replacement =
                     executor.subscribeReplacementPush(this, nextClaim, 0, maxBatch);
-            SubState unsubscribeOldNow = null;
-            RuntimeException replacementClosedCause = null;
-            boolean closedMeanwhile;
-            stateLock.lock();
-            try {
-                SubState newSub = subscriptions.get(replacement.subscriptionId());
-                closedMeanwhile = ended;
-                if (!closedMeanwhile) {
-                    if (newSub == null || newSub.closedByServer) {
-                        replacementClosedCause =
-                                newSub != null && newSub.closeCause != null
-                                        ? newSub.closeCause
-                                        : new FlowPushClosedException(
-                                                "replacement push subscription was closed by"
-                                                        + " server");
-                    } else {
-                        SubState oldSub = active;
-                        oldSub.active = false;
-                        newSub.active = true;
-                        active = newSub;
-                        currentClaim = nextClaim;
-                        if (!oldSub.closedByServer && !oldSub.unsubscribing) {
-                            if (oldSub.inFlightGrants == 0 && oldSub.credits <= 0L) {
-                                oldSub.unsubscribing = true;
-                                unsubscribeOldNow = oldSub;
-                            } else {
-                                draining.put(oldSub.id, oldSub);
-                            }
-                        }
-                    }
-                }
-            } finally {
-                stateLock.unlock();
-            }
-            if (closedMeanwhile) {
-                unsubscribeAndRemove(
-                        new SubState(replacement.subscriptionId(), replacement.laneId(), false, 0),
-                        false);
-                return;
-            }
-            if (replacementClosedCause != null) {
-                end(replacementClosedCause);
-                if (sliceForPool) {
-                    return;
-                }
-                throw replacementClosedCause;
-            }
-            if (unsubscribeOldNow != null) {
-                unsubscribeAndRemove(unsubscribeOldNow, false);
-            }
+            return installReplacement(replacement, nextClaim, sliceForPool);
         }
     }
 
-    private boolean awaitDrainingCapacity(long waitTimeoutNanos, boolean sliceForPool) {
+    private ClaimDueOptions recomputeClaimAfterWait(
+            ClaimDueOptions priorClaim,
+            List<String> nextPartitions,
+            List<String> nextStates,
+            boolean sliceForPool) {
+        ClaimDueOptions latestPrior = priorClaim;
+        List<String> effectivePartitions = nextPartitions;
+        if (sliceForPool) {
+            stateLock.lock();
+            try {
+                if (ended) {
+                    return null;
+                }
+                if (pendingPoolPartitions != null) {
+                    effectivePartitions = pendingPoolPartitions;
+                    pendingPoolPartitions = null;
+                }
+                latestPrior = currentClaim;
+            } finally {
+                stateLock.unlock();
+            }
+        }
+        return buildNextClaim(latestPrior, effectivePartitions, nextStates, sliceForPool);
+    }
+
+    private ClaimDueOptions currentClaimSnapshot() {
+        stateLock.lock();
+        try {
+            return currentClaim;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private RotationOutcome installReplacement(
+            NativeExecutor.PushHandle replacement,
+            ClaimDueOptions nextClaim,
+            boolean sliceForPool) {
+        SubState unsubscribeOldNow = null;
+        RuntimeException replacementClosedCause = null;
+        boolean closedMeanwhile;
+        stateLock.lock();
+        try {
+            SubState newSub = subscriptions.get(replacement.subscriptionId());
+            closedMeanwhile = ended;
+            if (!closedMeanwhile) {
+                if (newSub == null || newSub.closedByServer) {
+                    replacementClosedCause =
+                            newSub != null && newSub.closeCause != null
+                                    ? newSub.closeCause
+                                    : new FlowPushClosedException(
+                                            "replacement push subscription was closed by server");
+                } else {
+                    unsubscribeOldNow = promoteReplacementLocked(newSub, nextClaim, sliceForPool);
+                }
+            }
+        } finally {
+            stateLock.unlock();
+        }
+        if (closedMeanwhile) {
+            unsubscribeAndRemove(
+                    new SubState(replacement.subscriptionId(), replacement.laneId(), false, 0),
+                    false);
+            return RotationOutcome.STOPPED;
+        }
+        if (replacementClosedCause != null) {
+            end(replacementClosedCause);
+            if (sliceForPool) {
+                return RotationOutcome.STOPPED;
+            }
+            throw replacementClosedCause;
+        }
+        if (unsubscribeOldNow != null) {
+            unsubscribeAndRemove(unsubscribeOldNow, false);
+        }
+        return RotationOutcome.APPLIED;
+    }
+
+    /** Must be called while holding {@link #stateLock}. */
+    private SubState promoteReplacementLocked(
+            SubState newSub, ClaimDueOptions nextClaim, boolean sliceForPool) {
+        SubState oldSub = active;
+        oldSub.active = false;
+        newSub.active = true;
+        active = newSub;
+        currentClaim = nextClaim;
+        if (sliceForPool || poolHeartbeat.get() != null) {
+            poolRotationFailureLogged = false;
+        }
+        if (!oldSub.closedByServer && !oldSub.unsubscribing) {
+            if (oldSub.inFlightGrants == 0 && oldSub.credits <= 0L) {
+                oldSub.unsubscribing = true;
+                return oldSub;
+            }
+            draining.put(oldSub.id, oldSub);
+        }
+        return null;
+    }
+
+    private RotationOutcome awaitDrainingCapacity(long waitTimeoutNanos, boolean sliceForPool) {
         long remainingNanos = waitTimeoutNanos;
+        boolean timedOut = false;
+        InterruptedException interrupted = null;
         stateLock.lock();
         try {
             while (true) {
                 if (ended) {
                     if (sliceForPool) {
-                        return false;
+                        return RotationOutcome.STOPPED;
                     }
                     throw terminalError;
                 }
                 boolean needsDrainingSlot = active.credits > 0L || active.inFlightGrants > 0;
                 if (!needsDrainingSlot || draining.size() < maxDrainingSubscriptions) {
-                    return true;
+                    return RotationOutcome.APPLIED;
                 }
                 if (remainingNanos <= 0L) {
                     if (sliceForPool) {
-                        LOGGER.log(
-                                Level.WARNING,
-                                "timed out waiting for a draining push subscription slot;"
-                                        + " deferring pool preference switch");
-                        return false;
+                        timedOut = true;
+                        break;
                     }
                     throw new NativeProtocolException(
                             "timed out waiting for a draining push subscription slot");
                 }
                 try {
                     remainingNanos = drainingSlotAvailable.awaitNanos(remainingNanos);
-                } catch (InterruptedException interrupted) {
+                } catch (InterruptedException error) {
                     Thread.currentThread().interrupt();
                     if (sliceForPool) {
-                        return false;
+                        interrupted = error;
+                        break;
                     }
                     throw new NativeProtocolException(
-                            "interrupted waiting for a draining push subscription slot",
-                            interrupted);
+                            "interrupted waiting for a draining push subscription slot", error);
                 }
             }
         } finally {
             stateLock.unlock();
         }
+        if (timedOut) {
+            logPoolRotationFailureOnce(
+                    "timed out waiting for a draining push subscription slot", null);
+            return RotationOutcome.FAILED;
+        }
+        logPoolRotationFailureOnce(
+                "interrupted waiting for a draining push subscription slot", interrupted);
+        return RotationOutcome.FAILED;
+    }
+
+    private void clearPoolRotationFailureLogged() {
+        stateLock.lock();
+        try {
+            poolRotationFailureLogged = false;
+        } finally {
+            stateLock.unlock();
+        }
+    }
+
+    private void logPoolRotationFailureOnce(String reason, Throwable cause) {
+        String fallbackWorker;
+        stateLock.lock();
+        try {
+            if (ended || poolRotationFailureLogged) {
+                return;
+            }
+            poolRotationFailureLogged = true;
+            fallbackWorker = currentClaim.worker();
+        } finally {
+            stateLock.unlock();
+        }
+        WorkerPoolHeartbeat heartbeat = poolHeartbeat.get();
+        String poolName = heartbeat != null ? heartbeat.pool() : "unknown";
+        String workerName = heartbeat != null ? heartbeat.worker() : fallbackWorker;
+        String message =
+                "worker pool push preference switch failed; keeping active subscription and will"
+                        + " retry on next heartbeat (pool="
+                        + poolName
+                        + ", worker="
+                        + workerName
+                        + ", reason="
+                        + reason
+                        + ")";
+        if (cause != null) {
+            LOGGER.log(Level.WARNING, message, cause);
+        } else {
+            LOGGER.log(Level.WARNING, message);
+        }
+    }
+
+    private static String failureReason(RuntimeException failure) {
+        if (failure instanceof NativeServerException
+                || failure.getCause() instanceof NativeServerException) {
+            return "server refused replacement push subscription";
+        }
+        if (failure instanceof NativeProtocolException) {
+            return "push subscription transport or timeout failure";
+        }
+        return failure.getClass().getSimpleName();
     }
 
     private ClaimDueOptions buildNextClaim(
@@ -1190,6 +1322,13 @@ public final class FlowPushSubscription implements AutoCloseable {
                     && inFlightGrants == 0
                     && credits <= 0L;
         }
+    }
+
+    private enum RotationOutcome {
+        APPLIED,
+        UNCHANGED,
+        FAILED,
+        STOPPED
     }
 
     private record GrantOutcome(SubState unsubscribeTarget, int nextAmount) {}

@@ -23,6 +23,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -989,8 +990,113 @@ final class LoginRenewalTest {
         }
     }
 
+    @Test
+    void closeDoesNotCancelInFlightRenewRequestAndDiscardsLateOutcomeCleanly() {
+        AtomicInteger cancelCalls = new AtomicInteger();
+        CancelTrackingFuture inFlight = new CancelTrackingFuture(cancelCalls);
+        CommandExecutor asyncExec = new AsyncOnlyExecutor(() -> inFlight);
+        List<LoginExpiringEvent> events = new CopyOnWriteArrayList<>();
+        AtomicInteger drains = new AtomicInteger();
+        FerricStoreClient client =
+                FerricStoreClient.fromExecutorForTesting(asyncExec, new RawCodec(), "worker.http");
+        FakeScheduler scheduler = new FakeScheduler();
+        LoginRenewal renewal =
+                LoginRenewal.startForTesting(
+                        client,
+                        events::add,
+                        reason -> drains.incrementAndGet(),
+                        scheduler,
+                        () -> 0L,
+                        () -> 1_000_000L,
+                        () -> 0.5d);
+        scheduler.runNext();
+
+        // Close while the async ACL RENEW exchange is still in-flight: must NOT cancel it (to
+        // avoid tearing down a shared pooled HTTP/1.1 TLS socket on JDK 17).
+        renewal.close();
+        assertEquals(0, cancelCalls.get(), "close() must not cancel an in-flight ACL RENEW");
+        assertFalse(inFlight.isCancelled());
+
+        // Late completion after close() must be discarded cleanly with zero callbacks or drains.
+        inFlight.complete(
+                Map.of(
+                        "username",
+                        "worker.http",
+                        "expires_at_ms",
+                        2_000_000L,
+                        "max_expires_at_ms",
+                        2_000_000L));
+        assertEquals(0, events.size());
+        assertEquals(0, drains.get());
+        assertEquals(0, scheduler.pendingCount());
+        assertFalse(renewal.isActive());
+
+        // Also verify concurrent close racing inside executeAsync() does not cancel the returned
+        // future either.
+        AtomicInteger raceCancelCalls = new AtomicInteger();
+        CancelTrackingFuture racedFuture = new CancelTrackingFuture(raceCancelCalls);
+        AtomicReference<LoginRenewal> racedRenewalRef = new AtomicReference<>();
+        CommandExecutor racingExec =
+                new AsyncOnlyExecutor(
+                        () -> {
+                            racedRenewalRef.get().close();
+                            return racedFuture;
+                        });
+        FerricStoreClient racingClient =
+                FerricStoreClient.fromExecutorForTesting(racingExec, new RawCodec(), "worker.race");
+        FakeScheduler racingScheduler = new FakeScheduler();
+        LoginRenewal racedRenewal =
+                LoginRenewal.startForTesting(
+                        racingClient,
+                        events::add,
+                        reason -> drains.incrementAndGet(),
+                        racingScheduler,
+                        () -> 0L,
+                        () -> 1_000_000L,
+                        () -> 0.5d);
+        racedRenewalRef.set(racedRenewal);
+        racingScheduler.runNext();
+        assertEquals(
+                0,
+                raceCancelCalls.get(),
+                "concurrent close during executeAsync must not cancel the dispatched future");
+        assertFalse(racedFuture.isCancelled());
+    }
+
     private static void ignoreDrain(String reason) {
         Objects.requireNonNull(reason, "reason");
+    }
+
+    private static final class CancelTrackingFuture extends CompletableFuture<Object> {
+        private final AtomicInteger cancelCalls;
+
+        private CancelTrackingFuture(AtomicInteger cancelCalls) {
+            this.cancelCalls = cancelCalls;
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            cancelCalls.incrementAndGet();
+            return super.cancel(mayInterruptIfRunning);
+        }
+    }
+
+    private static final class AsyncOnlyExecutor implements CommandExecutor {
+        private final java.util.function.Supplier<CompletableFuture<Object>> supplier;
+
+        private AsyncOnlyExecutor(java.util.function.Supplier<CompletableFuture<Object>> supplier) {
+            this.supplier = supplier;
+        }
+
+        @Override
+        public Object execute(List<Object> args) {
+            throw new AssertionError("expected executeAsync");
+        }
+
+        @Override
+        public CompletableFuture<Object> executeAsync(List<Object> args) {
+            return supplier.get();
+        }
     }
 
     private static final class FakeScheduler implements LoginRenewal.Scheduler {

@@ -53,7 +53,6 @@ final class LoginRenewal implements AutoCloseable {
 
     private State state;
     private boolean inFlight;
-    private CompletableFuture<Object> inFlightFuture;
     private Cancellable scheduledTask;
     private Long scheduledTargetNanos;
     private int retryAttempts;
@@ -257,7 +256,6 @@ final class LoginRenewal implements AutoCloseable {
     @Override
     public void close() {
         Cancellable taskToCancel;
-        CompletableFuture<Object> futureToCancel;
         synchronized (lock) {
             if (state == State.CLOSED) {
                 return;
@@ -266,15 +264,13 @@ final class LoginRenewal implements AutoCloseable {
             taskToCancel = scheduledTask;
             scheduledTask = null;
             scheduledTargetNanos = null;
-            futureToCancel = inFlightFuture;
-            inFlightFuture = null;
         }
         if (taskToCancel != null) {
             taskToCancel.cancel();
         }
-        if (futureToCancel != null) {
-            futureToCancel.cancel(false);
-        }
+        // Do not cancel an already-dispatched ACL RENEW future: state == CLOSED discards its
+        // completion cleanly, and cancelling an in-flight JDK 17 HTTP/1.1 exchange can tear down a
+        // pooled keep-alive TLS socket shared with subsequent client requests.
         if (scheduler != null) {
             scheduler.shutdown();
         }
@@ -350,10 +346,8 @@ final class LoginRenewal implements AutoCloseable {
         synchronized (lock) {
             if (state == State.CLOSED) {
                 inFlight = false;
-                future.cancel(false);
                 return;
             }
-            inFlightFuture = future;
         }
 
         if (future.isDone()) {
@@ -368,7 +362,6 @@ final class LoginRenewal implements AutoCloseable {
                         synchronized (lock) {
                             if (state == State.CLOSED) {
                                 inFlight = false;
-                                inFlightFuture = null;
                                 return;
                             }
                         }
@@ -377,7 +370,6 @@ final class LoginRenewal implements AutoCloseable {
                         } catch (RuntimeException rejected) {
                             synchronized (lock) {
                                 inFlight = false;
-                                inFlightFuture = null;
                             }
                         }
                     } else {
@@ -399,7 +391,6 @@ final class LoginRenewal implements AutoCloseable {
         OutcomeDecision decision;
         synchronized (lock) {
             inFlight = false;
-            inFlightFuture = null;
             if (state == State.CLOSED
                     || state == State.DISABLED
                     || state == State.EXPIRED_OR_DRAINED) {
