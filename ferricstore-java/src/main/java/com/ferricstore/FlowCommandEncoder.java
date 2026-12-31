@@ -57,7 +57,15 @@ final class FlowCommandEncoder {
                     FlowCommand.LIMIT_SPEND,
                     FlowCommand.LIMIT_RELEASE,
                     FlowCommand.LIMIT_GET,
-                    FlowCommand.LIMIT_LIST);
+                    FlowCommand.LIMIT_LIST,
+                    FlowCommand.WORKER_HEARTBEAT,
+                    FlowCommand.WORKER_LEAVE,
+                    FlowCommand.WORKERS,
+                    FlowCommand.ARCHIVE_STATUS,
+                    FlowCommand.ARCHIVE_GET,
+                    FlowCommand.ARCHIVE_LIST,
+                    FlowCommand.ARCHIVE_RESTORE,
+                    FlowCommand.ARCHIVE_ERASE);
     private static final Set<FlowCommand> ID_SCOPED =
             Set.of(
                     FlowCommand.SCHEDULE_CREATE,
@@ -97,6 +105,7 @@ final class FlowCommandEncoder {
                     "include_cold",
                     "independent",
                     "local_cache",
+                    "objects",
                     "override",
                     "overwrite",
                     "reclaim_expired",
@@ -138,35 +147,51 @@ final class FlowCommandEncoder {
                                                 command.wireName()
                                                         + " has no native structured opcode"));
         List<Object> args = List.copyOf(arguments);
-        Map<String, Object> payload;
+        Map<String, Object> payload = buildPayload(command, args);
+        return new Prepared(command, opcode, Map.copyOf(payload));
+    }
+
+    private static Map<String, Object> buildPayload(FlowCommand command, List<Object> args) {
         if (command == FlowCommand.VALUE_MGET) {
-            payload = valueMget(args);
-        } else if (command == FlowCommand.CREATE) {
-            payload = positional(command, args, List.of("id"));
-        } else if (command == FlowCommand.VALUE_PUT) {
-            payload = positional(command, args, List.of("value"));
-        } else if (command == FlowCommand.TRANSITION) {
-            payload = positional(command, args, List.of("id", "from_state", "to_state"));
-        } else if (command == FlowCommand.COMPLETE
+            return valueMget(args);
+        }
+        if (command == FlowCommand.CREATE
+                || command == FlowCommand.CANCEL
+                || command == FlowCommand.START_AND_CLAIM
+                || command == FlowCommand.ARCHIVE_GET
+                || command == FlowCommand.ARCHIVE_RESTORE
+                || command == FlowCommand.ARCHIVE_ERASE
+                || ID_SCOPED.contains(command)) {
+            return positional(command, args, List.of("id"));
+        }
+        if (command == FlowCommand.VALUE_PUT) {
+            return positional(command, args, List.of("value"));
+        }
+        if (command == FlowCommand.TRANSITION) {
+            return positional(command, args, List.of("id", "from_state", "to_state"));
+        }
+        if (command == FlowCommand.COMPLETE
                 || command == FlowCommand.FAIL
                 || command == FlowCommand.RELEASE) {
-            payload = positional(command, args, List.of("id", "lease_token"));
-        } else if (command == FlowCommand.CANCEL) {
-            payload = positional(command, args, List.of("id"));
-        } else if (command == FlowCommand.STEP_CONTINUE) {
-            payload =
-                    positional(
-                            command, args, List.of("id", "lease_token", "from_state", "to_state"));
-        } else if (command == FlowCommand.START_AND_CLAIM) {
-            payload = positional(command, args, List.of("id"));
-        } else if (ID_SCOPED.contains(command)) {
-            payload = positional(command, args, List.of("id"));
-        } else if (SCOPE_SCOPED.contains(command)) {
-            payload = positional(command, args, List.of("scope"));
-        } else {
-            payload = options(command, args, 0);
+            return positional(command, args, List.of("id", "lease_token"));
         }
-        return new Prepared(command, opcode, Map.copyOf(payload));
+        if (command == FlowCommand.STEP_CONTINUE) {
+            return positional(
+                    command, args, List.of("id", "lease_token", "from_state", "to_state"));
+        }
+        if (command == FlowCommand.WORKER_HEARTBEAT || command == FlowCommand.WORKER_LEAVE) {
+            return positional(command, args, List.of("pool", "worker"));
+        }
+        if (command == FlowCommand.WORKERS) {
+            return positional(command, args, List.of("pool"));
+        }
+        if (command == FlowCommand.ARCHIVE_LIST) {
+            return positional(command, args, List.of("type"));
+        }
+        if (SCOPE_SCOPED.contains(command)) {
+            return positional(command, args, List.of("scope"));
+        }
+        return options(command, args, 0);
     }
 
     static Map<String, Object> optionPayload(FlowCommand command, List<Object> arguments) {
@@ -247,32 +272,49 @@ final class FlowCommandEncoder {
                 index++;
                 continue;
             }
+            if ("PARTITIONS".equals(token) && command == FlowCommand.WORKER_HEARTBEAT) {
+                requireRemaining(command, args, index, 2, token);
+                int count = countedLength(args.get(index + 1), command, token);
+                if (index + 2 + count > args.size()) {
+                    throw malformed(command, token + " is missing required values");
+                }
+                payload.put(
+                        "partition_keys", List.copyOf(args.subList(index + 2, index + 2 + count)));
+                index += 2 + count;
+                continue;
+            }
             requireRemaining(command, args, index, 2, token);
-            String field = fieldName(token);
-            Object value = args.get(index + 1);
-            if ("RETURN".equals(token)) {
-                value = Resp.string(value).toLowerCase(Locale.ROOT);
-            } else if (BOOLEAN_FIELDS.contains(field)) {
-                value = booleanValue(value, command, token);
-            }
-            if ("STATE".equals(token) && payload.containsKey("state")) {
-                Object previous = payload.remove("state");
-                List<Object> states = mutableList(previous);
-                states.add(value);
-                payload.put("states", states);
-            } else if ("STATE".equals(token) && payload.containsKey("states")) {
-                ((List<Object>) payload.get("states")).add(value);
-            } else if ("IF_STATE".equals(token) && payload.containsKey(field)) {
-                Object previous = payload.get(field);
-                List<Object> states = mutableList(previous);
-                states.add(value);
-                payload.put(field, states);
-            } else {
-                payload.put(field, value);
-            }
+            putOptionField(command, payload, token, args.get(index + 1));
             index += 2;
         }
         return payload;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void putOptionField(
+            FlowCommand command, Map<String, Object> payload, String token, Object rawValue) {
+        String field = fieldName(command, token);
+        Object value = rawValue;
+        if ("RETURN".equals(token)) {
+            value = Resp.string(value).toLowerCase(Locale.ROOT);
+        } else if (BOOLEAN_FIELDS.contains(field)) {
+            value = booleanValue(value, command, token);
+        }
+        if ("STATE".equals(token) && payload.containsKey("state")) {
+            Object previous = payload.remove("state");
+            List<Object> states = mutableList(previous);
+            states.add(value);
+            payload.put("states", states);
+        } else if ("STATE".equals(token) && payload.containsKey("states")) {
+            ((List<Object>) payload.get("states")).add(value);
+        } else if ("IF_STATE".equals(token) && payload.containsKey(field)) {
+            Object previous = payload.get(field);
+            List<Object> states = mutableList(previous);
+            states.add(value);
+            payload.put(field, states);
+        } else {
+            payload.put(field, value);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -292,20 +334,49 @@ final class FlowCommandEncoder {
                 : new ArrayList<>(List.of(existing));
     }
 
-    private static String fieldName(String token) {
+    private static String fieldName(FlowCommand command, String token) {
         return switch (token) {
             case "BLOCK" -> "block_ms";
             case "FENCING", "FENCING_TOKEN" -> "fencing_token";
+            case "FROM" -> "from_ms";
             case "GROUP" -> "group_id";
             case "IDEMPOTENCY" -> "idempotency_key";
-            case "MAXBYTES" -> "payload_max_bytes";
+            case "MAXBYTES" ->
+                    command == FlowCommand.ARCHIVE_GET ? "max_bytes" : "payload_max_bytes";
             case "NOW" -> "now_ms";
             case "PARTITION" -> "partition_key";
             case "RETENTION_TTL" -> "retention_ttl_ms";
             case "RUN_AT" -> "run_at_ms";
+            case "TO" -> "to_ms";
             case "TTL" -> "ttl_ms";
             default -> token.toLowerCase(Locale.ROOT);
         };
+    }
+
+    private static int countedLength(Object value, FlowCommand command, String token) {
+        if (value instanceof Number number) {
+            long raw = number.longValue();
+            if (raw < 0 || raw > Integer.MAX_VALUE) {
+                throw malformed(command, token + " count must be a non-negative integer");
+            }
+            return (int) raw;
+        }
+        String text = Resp.string(value);
+        if (text.isEmpty()) {
+            throw malformed(command, token + " count must be a non-negative integer");
+        }
+        long parsed = 0L;
+        for (int index = 0; index < text.length(); index++) {
+            char ch = text.charAt(index);
+            if (ch < '0' || ch > '9') {
+                throw malformed(command, token + " count must be a non-negative integer");
+            }
+            parsed = parsed * 10L + ch - '0';
+            if (parsed > Integer.MAX_VALUE) {
+                throw malformed(command, token + " count must be a non-negative integer");
+            }
+        }
+        return (int) parsed;
     }
 
     private static Object booleanValue(Object value, FlowCommand command, String token) {

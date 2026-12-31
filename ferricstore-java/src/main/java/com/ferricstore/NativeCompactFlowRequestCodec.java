@@ -17,8 +17,11 @@ final class NativeCompactFlowRequestCodec {
     static final int TAG_PUSH_CREDIT = 0xA2;
     static final int TAG_PUSH_UNSUBSCRIBE = 0xA3;
 
-    /** Set in the partition mode of a claim that ends with its preference. */
+    /** Set in the partition mode of a claim that ends with its preferred partitions. */
     static final int CLAIM_PREFERENCE = 0x80;
+
+    /** Set in the partition mode of a claim that ends with its preferred states (ADR-066). */
+    static final int CLAIM_STATE_PREFERENCE = 0x40;
 
     static final long DEFAULT_RECLAIM_RATIO = 25L;
 
@@ -150,7 +153,10 @@ final class NativeCompactFlowRequestCodec {
         return out;
     }
 
-    /** Bytes of a claim's partition mode, the partitions it takes from and those it prefers. */
+    /**
+     * Bytes of a claim's partition mode, the partitions it takes from, and any preferred partitions
+     * or states.
+     */
     private static long partitionsSize(ClaimDueOptions options) {
         long size = 1L;
         if (options.partitionKey() != null) {
@@ -158,15 +164,26 @@ final class NativeCompactFlowRequestCodec {
         } else if (!options.partitionKeys().isEmpty()) {
             size = add(size, listSize(options.partitionKeys()));
         }
-        if (!options.preferPartitions().isEmpty()) {
-            size = add(size, Long.BYTES + listSize(options.preferPartitions()));
+        boolean hasPrefPartitions = !options.preferPartitions().isEmpty();
+        boolean hasPrefStates = !options.preferStates().isEmpty();
+        if (hasPrefPartitions || hasPrefStates) {
+            size = add(size, Long.BYTES);
+            if (hasPrefPartitions) {
+                size = add(size, listSize(options.preferPartitions()));
+            }
+            if (hasPrefStates) {
+                size = add(size, listSize(options.preferStates()));
+            }
         }
         return size;
     }
 
     private static void writePartitions(byte[] out, int start, ClaimDueOptions options) {
-        List<String> preferred = options.preferPartitions();
-        int preference = preferred.isEmpty() ? 0 : CLAIM_PREFERENCE;
+        List<String> preferredPartitions = options.preferPartitions();
+        List<String> preferredStates = options.preferStates();
+        int preference =
+                (preferredPartitions.isEmpty() ? 0 : CLAIM_PREFERENCE)
+                        | (preferredStates.isEmpty() ? 0 : CLAIM_STATE_PREFERENCE);
         int offset = start + 1;
         if (options.partitionKey() != null) {
             out[start] = (byte) (preference | 1);
@@ -177,10 +194,15 @@ final class NativeCompactFlowRequestCodec {
         } else {
             out[start] = (byte) preference;
         }
-        if (!preferred.isEmpty()) {
+        if (preference != 0) {
             Long windowMs = options.preferWindowMs();
             offset = writeLong(out, offset, windowMs == null ? -1L : windowMs);
-            writeList(out, offset, preferred);
+            if (!preferredPartitions.isEmpty()) {
+                offset = writeList(out, offset, preferredPartitions);
+            }
+            if (!preferredStates.isEmpty()) {
+                writeList(out, offset, preferredStates);
+            }
         }
     }
 

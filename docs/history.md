@@ -102,3 +102,47 @@ if (!events.isEmpty()) {
 ```
 
 `prompt-test` is the experiment, and `friendly` is one arm of it. Only a claim that names both gets the copies, so your ordinary workers never see them. `client.flowForks().get("prompt-test")` shows how each arm does, and `cancel` ends the copies that are still open.
+
+## Keeping finished Flows in S3 (archive)
+
+With `ferricstore2` 0.2.18 or newer configured with `FERRICSTORE_ARCHIVE_URL` and `FERRICSTORE_ARCHIVE_CLASSES`, assign an archive class to a Flow type's policy so finished Flows are packed into S3 when their retention ends instead of being discarded:
+
+```java
+client.installPolicy("invoice", FlowPolicyOptions.builder()
+        .archive("audit")
+        .retentionTtlMs(Duration.ofDays(7).toMillis())
+        .build());
+
+ArchiveStatus status = client.archiveStatus();
+System.out.println("archive configured: " + status.configured());
+
+ArchivedFlow archived = client.archiveGet(ArchiveGetOptions.builder("invoice-7")
+        .partitionKey("acme")
+        .history(10)
+        .build());
+if (archived != null) {
+    System.out.println("in pack " + archived.archive().pack());
+}
+
+for (ArchivedFlowSummary summary : client.iterateArchiveList(
+        ArchiveListOptions.builder("invoice").partitionKey("acme").build())) {
+    System.out.println(summary.id() + " v" + summary.version());
+}
+
+ArchivedFlow restored = client.archiveRestore(ArchiveRestoreOptions.builder("invoice-7")
+        .partitionKey("acme")
+        .retentionTtlMs(Duration.ofDays(1).toMillis())
+        .build());
+System.out.println("restored " + restored.flow().id());
+
+ArchiveEraseResult erased = client.archiveErase(ArchiveEraseOptions.builder("invoice-7")
+        .partitionKey("acme")
+        .build());
+System.out.println("erased " + erased.flows() + " runs across " + erased.packs() + " packs");
+```
+
+- `client.get(...)` never falls back to S3; use `archiveGet(...)` for archived Flows. `archiveGet(...)` returns `null` only when no pack contains the Flow and always throws on bucket, pack, or transport errors.
+- `iterateArchiveList(...)` pages until `cursor == null` (including across empty pages with a non-null cursor) and deduplicates `(partitionKey, id, version)` entries across overlapping packs.
+- `archiveRestore(...)` classifies `FlowAlreadyExistsException`, `FlowNotFoundException`, `ArchiveLaterRunUnavailableException` (when `toMs` is omitted and a newer run is damaged or deleted), and `OverloadedException` (`busy`).
+- `archiveErase(...)` uses a 60-second default timeout (`ArchiveEraseOptions.DEFAULT_TIMEOUT`) and never treats errors or timeouts as completed.
+- Omitting `archive` on later `installPolicy` calls leaves the type's archive class intact; call `.clearArchive()` (`ARCHIVE NONE`) to disable archiving for the type.

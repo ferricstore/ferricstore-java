@@ -155,6 +155,25 @@ QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
 
 Against an older server the client throws a `ClaimPreferenceUnsupportedException` over the native protocol; over HTTP the server refuses the claim.
 
+### Automatic partition assignment with worker pools
+
+With `ferricstore2` 0.2.18 or newer, opt a worker into a **worker pool** (`workerPool`) so the server distributes partitions across live workers via rendezvous hashing and feeds the worker's assigned slice into `preferPartitions` automatically:
+
+```java
+WorkerPoolOptions pool = WorkerPoolOptions
+        .builder("paint", List.of("model-a", "model-b", "model-c", "model-d"))
+        .ttlMs(30_000)
+        .build();
+QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
+        .partitionKey("ANY")
+        .workerPool(pool);
+```
+
+- Worker heartbeats are off by default: workers without `workerPool` send zero heartbeat commands.
+- `workerPool` cannot be combined with explicit `preferPartitions`.
+- On session open, the worker sends an initial `FLOW.WORKER_HEARTBEAT` (failing fast with `WorkerHeartbeatUnsupportedException` on older servers), repeats every `ttlMs / 3`, keeps prior partitions while `settling` is `true`, and sends `FLOW.WORKER_LEAVE` on close or drain after finishing or releasing held Flows.
+- Inspect live pool members directly with `client.listWorkers("paint")`, or call `client.workerHeartbeat(...)` and `client.workerLeave(...)` for custom loops.
+
 ## Automatic temporary-login renewal
 
 When a client connects with a self-renewable [temporary login](production.md#temporary-logins) (`ACL ISSUE ... MAX ...`), `QueueWorker` automatically renews the login in the background with zero extra configuration.

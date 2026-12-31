@@ -65,6 +65,29 @@ A subscription lives on one native connection (`ferric://` or `ferrics://`; over
 
 The options of the claim that make no sense here are refused: `blockMs`, several states, payloads and named values.
 
+## Preferred states and worker pools
+
+With `ferricstore2` 0.2.18 or newer, push subscriptions accept `preferStates` on `ClaimDueOptions`, dynamic make-before-break updates via `subscription.updatePreferences(...)`, and opt-in `workerPool` membership on `PushSubscriptionOptions`:
+
+```java
+ClaimDueOptions wanted = ClaimDueOptions.builder("page", "artist-1")
+        .state(null)
+        .partitionKey("ANY")
+        .preferStates(List.of("draw"))
+        .build();
+WorkerPoolOptions pool = WorkerPoolOptions
+        .builder("page", List.of("book-1", "book-2", "book-3", "book-4"))
+        .ttlMs(30_000)
+        .build();
+try (FlowPushSubscription work = client.openPushSubscription(
+        PushSubscriptionOptions.builder(wanted).initialCredits(8).workerPool(pool).build())) {
+    List<ClaimedItem> batch = work.nextBatch(Duration.ofSeconds(2));
+    System.out.println(batch == null ? "idle" : batch.size() + " pages");
+}
+```
+
+When pool assignments or preferences change, the subscription subscribes the replacement stream first and unsubscribes the old stream afterward so Flows already delivered on the old stream stay leased and are never dropped.
+
 ## Automatic temporary-login renewal
 
 When `openPushSubscription` runs on a client connected with a self-renewable [temporary login](production.md#temporary-logins), the subscription automatically renews the login in the background. Pass `onLoginExpiring` on `PushSubscriptionOptions.Builder` to be notified when the login reaches its maximum lifetime or is revoked; the subscription unsubscribes so no new Flows arrive while you finish the batch already in hand:

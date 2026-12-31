@@ -136,7 +136,25 @@ WorkflowWorker shop = order.worker("shop-1", List.of("created", "packing"))
 - One `runOnce()` goes through the states in their order, takes up to `batchSize` Flows of each (100 by default), and returns how many it handled.
 - **`blockMs`** is how long `runOnce()` waits when no state has anything. Without it `runOnce()` returns 0 at once, so pause then.
 - A handler that returns `null`, a value the codec cannot store, or an outcome whose encoded frame exceeds the server-advertised `limits.max_frame_bytes` (16 MiB by default), ends only that Flow as `failed` without dropping the native connection, since another try would end the same way.
-- A service opens a session with `openSession()`, as with [queue workers](queue-workers.md#run-it). Concurrency, virtual threads, partitions, preferences, and automatic [temporary-login self-renewal](production.md#temporary-logins) (`onLoginExpiring` and `session.isDraining()`) work the same there, including in `runOnceAsync`.
+- A service opens a session with `openSession()`, as with [queue workers](queue-workers.md#run-it). Concurrency, virtual threads, partitions, preferences (`preferPartitions`, `preferStates`, `preferWindowMs`), opt-in [worker pools](queue-workers.md#automatic-partition-assignment-with-worker-pools), and automatic [temporary-login self-renewal](production.md#temporary-logins) (`onLoginExpiring` and `session.isDraining()`) work the same there, including in `runOnceAsync`.
+
+### Prefer states in a multi-state worker
+
+With `ferricstore2` 0.2.18 or newer, a workflow worker that serves several states can prefer the ones it currently has warm resources for (`preferStates`), falling back to its other states when the preferred ones have nothing due:
+
+```java
+Workflow page = new WorkflowClient(client).workflow("page", "letter");
+page.state("letter", ctx -> Outcomes.complete("lettered"));
+page.state("draw", ctx -> Outcomes.complete("drawn"));
+
+WorkflowWorker artist = page.worker("artist-1", List.of("letter", "draw"))
+        .partitionKey("ANY")
+        .preferStates(List.of("draw"))
+        .preferWindowMs(60_000);
+```
+
+- When combined with `preferPartitions` or `workerPool`, the partition ranks first and the state second, and the product of preferred partitions and preferred states is bounded to 64 (assigned pool partitions are sliced to `min(16, 64 / max(1, preferStates.size()))`).
+- `running` and `any` are refused, and `reclaim` / `reclaimJobs` do not accept `preferStates`.
 
 ```java
 AtomicBoolean stopping = new AtomicBoolean();

@@ -1,11 +1,12 @@
 package com.ferricstore;
 
 /**
- * You asked to prefer some partitions in a claim, and this server cannot do that. Nothing was sent.
+ * You asked to prefer some partitions or states in a claim, and this server cannot do that.
  *
- * <p>ferricstore2 0.2.12 and newer can. Leave {@code preferPartitions} out for other servers; the
- * claim then takes work from all partitions alike. Over HTTP the server itself refuses such a
- * claim.
+ * <p>Preferring partitions requires {@code ferricstore2} 0.2.12 or newer; preferring states
+ * requires {@code ferricstore2} 0.2.18 or newer. On the native protocol this is refused locally
+ * before anything is sent; over HTTP an older server's refusal of {@code PREFER_STATES} is mapped
+ * to this exception as well.
  *
  * <pre>{@code
  * ClaimDueOptions near = ClaimDueOptions.builder("ship-order", "worker-1")
@@ -31,5 +32,15 @@ public final class ClaimPreferenceUnsupportedException extends FerricStoreExcept
      */
     public ClaimPreferenceUnsupportedException(String message) {
         super(message);
+    }
+
+    /**
+     * Makes the exception wrapping an older server's refusal.
+     *
+     * @param message what is not supported
+     * @param cause the underlying server refusal
+     */
+    public ClaimPreferenceUnsupportedException(String message, Throwable cause) {
+        super(message, cause);
     }
 }

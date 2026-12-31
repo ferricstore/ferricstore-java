@@ -28,7 +28,9 @@ public final class WorkflowWorkerSession implements AutoCloseable {
                         worker.openExecutorLease(),
                         worker.holdFlows(),
                         worker.client(),
-                        worker.onLoginExpiringCallback());
+                        worker.onLoginExpiringCallback(),
+                        worker.workerPoolOptions(),
+                        worker.workerName());
     }
 
     /**
@@ -64,7 +66,10 @@ public final class WorkflowWorkerSession implements AutoCloseable {
      *     NativeProtocolException}
      */
     public int runOnce() {
-        return runtime.run(() -> worker.runOnce(runtime.executorLease(), runtime.flows()));
+        return runtime.run(
+                () ->
+                        worker.runOnce(
+                                runtime.executorLease(), runtime.flows(), runtime.poolHeartbeat()));
     }
 
     /**

@@ -15,6 +15,13 @@
       <Class name="com.ferricstore.PubSubMessage" />
       <Class name="com.ferricstore.RateLimitResult" />
       <Class name="com.ferricstore.CompleteAndClaimResult" />
+      <Class name="com.ferricstore.WorkerHeartbeatResult" />
+      <Class name="com.ferricstore.WorkerPoolList" />
+      <Class name="com.ferricstore.ArchiveStatus" />
+      <Class name="com.ferricstore.ArchiveLocation" />
+      <Class name="com.ferricstore.ArchivedFlow" />
+      <Class name="com.ferricstore.ArchiveListPage" />
+      <Class name="com.ferricstore.FlowPolicy" />
     </Or>
   </Match>
 

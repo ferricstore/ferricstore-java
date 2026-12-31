@@ -149,6 +149,203 @@ final class ClaimPreferenceIntegrationTest {
         }
     }
 
+    @Test
+    void claimPrefersStatesPartitionBeforeStateAndPriorityFirst() {
+        try (FerricStoreClient client = connect()) {
+            long now = System.currentTimeMillis();
+            String partA = key("part-a");
+            String partB = key("part-b");
+            // Create older "letter" and newer "draw" in partA and partB, plus one higher-priority
+            // "letter" in partA to verify priority > partition > state > due-time.
+            client.create(
+                    CreateOptions.builder(key("a-urgent"), type)
+                            .state("letter")
+                            .partitionKey(partA)
+                            .priority(2)
+                            .runAtMs(now - 50)
+                            .build());
+            client.create(
+                    CreateOptions.builder(key("a-letter"), type)
+                            .state("letter")
+                            .partitionKey(partA)
+                            .runAtMs(now - 400)
+                            .build());
+            client.create(
+                    CreateOptions.builder(key("a-draw"), type)
+                            .state("draw")
+                            .partitionKey(partA)
+                            .runAtMs(now - 300)
+                            .build());
+            client.create(
+                    CreateOptions.builder(key("b-letter"), type)
+                            .state("letter")
+                            .partitionKey(partB)
+                            .runAtMs(now - 200)
+                            .build());
+            client.create(
+                    CreateOptions.builder(key("b-draw"), type)
+                            .state("draw")
+                            .partitionKey(partB)
+                            .runAtMs(now - 100)
+                            .build());
+
+            // Claim one at a time so multi-shard response concatenation order does not mask
+            // selection order: priority first, then partB, then state "draw", then oldest due.
+            ClaimDueOptions both =
+                    ClaimDueOptions.builder(type, "artist-1")
+                            .state(null)
+                            .partitionKey("ANY")
+                            .preferPartitions(List.of(partB))
+                            .preferStates(List.of("draw"))
+                            .includeState(true)
+                            .limit(1)
+                            .build();
+            List<ClaimedItem> claimed = new ArrayList<>();
+            for (int index = 0; index < 5; index++) {
+                claimed.addAll(client.claimJobs(both));
+            }
+            assertEquals(
+                    List.of(
+                            key("a-urgent"),
+                            key("b-draw"),
+                            key("b-letter"),
+                            key("a-draw"),
+                            key("a-letter")),
+                    claimed.stream().map(ClaimedItem::id).toList());
+            assertEquals(
+                    List.of("letter", "draw", "letter", "draw", "letter"),
+                    claimed.stream().map(ClaimedItem::runState).toList());
+        }
+    }
+
+    @Test
+    void completeAndClaimPushAndWorkflowWorkerPreferStates() {
+        try (FerricStoreClient client = connect()) {
+            String stateType = "java-prefer-state-" + suffix();
+            String part = stateType + "-p";
+            long now = System.currentTimeMillis();
+
+            // WorkflowWorker preferring "draw" handles "draw" before older "letter".
+            client.create(
+                    CreateOptions.builder(stateType + "-1", stateType)
+                            .state("letter")
+                            .partitionKey(part)
+                            .runAtMs(now - 200)
+                            .build());
+            client.create(
+                    CreateOptions.builder(stateType + "-2", stateType)
+                            .state("draw")
+                            .partitionKey(part)
+                            .runAtMs(now - 100)
+                            .build());
+
+            List<String> handledOrder = new ArrayList<>();
+            Workflow wf =
+                    new WorkflowClient(client)
+                            .workflow(stateType, "letter")
+                            .state(
+                                    "letter",
+                                    ctx -> {
+                                        handledOrder.add("letter:" + ctx.id());
+                                        return Outcomes.complete("done");
+                                    })
+                            .state(
+                                    "draw",
+                                    ctx -> {
+                                        handledOrder.add("draw:" + ctx.id());
+                                        return Outcomes.complete("done");
+                                    });
+            assertEquals(
+                    2,
+                    wf.worker("artist-1", List.of("letter", "draw"))
+                            .partitionKey(part)
+                            .preferStates(List.of("draw"))
+                            .batchSize(2)
+                            .runOnce());
+            assertEquals(
+                    List.of("draw:" + stateType + "-2", "letter:" + stateType + "-1"),
+                    handledOrder);
+
+            // completeAndClaim with preferStates.
+            String ccType = "java-prefer-state-cc-" + suffix();
+            client.create(
+                    CreateOptions.builder(ccType + "-seed", ccType)
+                            .state("seed")
+                            .partitionKey(part)
+                            .runAtMs(now - 300)
+                            .build());
+            client.create(
+                    CreateOptions.builder(ccType + "-letter", ccType)
+                            .state("letter")
+                            .partitionKey(part)
+                            .runAtMs(now - 200)
+                            .build());
+            client.create(
+                    CreateOptions.builder(ccType + "-draw", ccType)
+                            .state("draw")
+                            .partitionKey(part)
+                            .runAtMs(now - 100)
+                            .build());
+            List<ClaimedItem> seed =
+                    client.claimJobs(
+                            ClaimDueOptions.builder(ccType, "artist-cc")
+                                    .state("seed")
+                                    .partitionKey(part)
+                                    .build());
+            CompleteAndClaimResult fused =
+                    client.completeAndClaim(
+                            CompleteAndClaimOptions.builder(
+                                            ClaimDueOptions.builder(ccType, "artist-cc")
+                                                    .state(null)
+                                                    .partitionKey(part)
+                                                    .preferStates(List.of("draw"))
+                                                    .includeState(true)
+                                                    .limit(2)
+                                                    .build())
+                                    .complete(CompleteManyOptions.builder(seed).build())
+                                    .noFallback(!isHttpIntegration())
+                                    .build());
+            assertNull(fused.completeError());
+            assertNull(fused.claimError());
+            assertEquals(
+                    List.of(ccType + "-draw", ccType + "-letter"),
+                    fused.claimed().stream().map(ClaimedItem::id).toList());
+
+            if (!isHttpIntegration()) {
+                String pushType = "java-prefer-state-push-" + suffix();
+                client.create(
+                        CreateOptions.builder(pushType + "-letter", pushType)
+                                .state("letter")
+                                .partitionKey(part)
+                                .runAtMs(now - 200)
+                                .build());
+                client.create(
+                        CreateOptions.builder(pushType + "-draw", pushType)
+                                .state("draw")
+                                .partitionKey(part)
+                                .runAtMs(now - 100)
+                                .build());
+                try (FlowPushSubscription sub =
+                        client.openPushSubscription(
+                                PushSubscriptionOptions.builder(
+                                                ClaimDueOptions.builder(pushType, "artist-push")
+                                                        .state(null)
+                                                        .partitionKey(part)
+                                                        .preferStates(List.of("draw"))
+                                                        .includeState(true)
+                                                        .build())
+                                        .initialCredits(1)
+                                        .maxBatch(1)
+                                        .build())) {
+                    List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(5));
+                    assertEquals(
+                            List.of(pushType + "-draw"),
+                            batch.stream().map(ClaimedItem::id).toList());
+                }
+            }
+        }
+    }
+
     private static FerricStoreClient connect() {
         assumeIntegration();
         return connectJson();

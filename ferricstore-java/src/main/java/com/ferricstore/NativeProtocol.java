@@ -27,6 +27,14 @@ final class NativeProtocol {
     static final int OP_FLOW_PUSH_CREDIT = 0x025E;
     static final int OP_FLOW_PUSH_UNSUBSCRIBE = 0x025F;
     static final int OP_FLOW_PUSH_BATCH = 0x0260;
+    static final int OP_FLOW_WORKER_HEARTBEAT = 0x0263;
+    static final int OP_FLOW_WORKER_LEAVE = 0x0264;
+    static final int OP_FLOW_WORKERS = 0x0265;
+    static final int OP_FLOW_ARCHIVE_STATUS = 0x0266;
+    static final int OP_FLOW_ARCHIVE_GET = 0x0267;
+    static final int OP_FLOW_ARCHIVE_LIST = 0x0268;
+    static final int OP_FLOW_ARCHIVE_RESTORE = 0x0269;
+    static final int OP_FLOW_ARCHIVE_ERASE = 0x026A;
 
     static final int STATUS_OK = 0;
     static final int STATUS_ERROR = 1;

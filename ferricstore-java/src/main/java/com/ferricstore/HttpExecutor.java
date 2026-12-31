@@ -374,8 +374,23 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
 
     @Override
     public CompletableFuture<Object> executeAsync(List<Object> args) {
+        return executeWithTimeoutAsync(args, null);
+    }
+
+    Object executeWithTimeout(List<Object> args, Duration timeout) {
+        return AsyncFutures.await(
+                executeWithTimeoutAsync(args, timeout),
+                error ->
+                        transportFailure(
+                                "FerricStore HTTP request was interrupted; outcome is unknown",
+                                "transport_interrupted",
+                                error));
+    }
+
+    CompletableFuture<Object> executeWithTimeoutAsync(List<Object> args, Duration timeout) {
         try {
-            return AsyncFutures.map(pipelineAsync(List.of(args)), results -> results.get(0));
+            return AsyncFutures.map(
+                    pipelineAsync(List.of(args), timeout), results -> results.get(0));
         } catch (RuntimeException failure) {
             return AsyncFutures.failed(localFailure(failure));
         }
@@ -394,6 +409,11 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
 
     @Override
     public CompletableFuture<List<Object>> pipelineAsync(List<List<Object>> commands) {
+        return pipelineAsync(commands, null);
+    }
+
+    private CompletableFuture<List<Object>> pipelineAsync(
+            List<List<Object>> commands, Duration timeoutOverride) {
         try {
             Objects.requireNonNull(commands, "commands");
             requireOpen();
@@ -415,7 +435,8 @@ public final class HttpExecutor implements CommandExecutor, AutoCloseable {
                             : flowCreateBatch == null
                                     ? encodeRequest(commands)
                                     : encodeFlowCreateManyRequest(flowCreateBatch);
-            Duration effectiveTimeout = effectiveRequestTimeout(commands);
+            Duration effectiveTimeout =
+                    timeoutOverride != null ? timeoutOverride : effectiveRequestTimeout(commands);
             Long deadlineNanos = deadlineAfter(effectiveTimeout);
             return AsyncFutures.compose(
                     sendAsync(requestBody, deadlineNanos),

@@ -239,7 +239,7 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferPartitions(List<String> partitions) {
-        return prefer(ClaimPreference.of(partitions, settings.preference().windowMs()));
+        return prefer(settings.preference().withPartitions(partitions));
     }
 
     /**
@@ -258,7 +258,42 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferPartitions(Supplier<List<String>> partitions) {
-        return prefer(new ClaimPreference(partitions, settings.preference().windowMs()));
+        return prefer(settings.preference().withPartitions(partitions));
+    }
+
+    /**
+     * Takes jobs waiting in these states first ({@code ferricstore2} 0.2.18+).
+     *
+     * <pre>{@code
+     * QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
+     *         .preferStates(List.of("queued"));
+     * }</pre>
+     *
+     * @param states up to 16 unique non-empty states matching this queue's state; empty for no
+     *     state preference
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if any state is invalid, duplicated, {@code running}, {@code
+     *     any}, or does not match this queue's state
+     */
+    public QueueWorker preferStates(List<String> states) {
+        List<String> validated = ClaimPreference.requireStates(states);
+        ClaimPreference.requireCompatible(List.of(), validated, state, List.of());
+        return prefer(settings.preference().withStates(validated));
+    }
+
+    /**
+     * Takes jobs first from states supplied before each claim ({@code ferricstore2} 0.2.18+).
+     *
+     * <pre>{@code
+     * QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
+     *         .preferStates(() -> List.of("queued"));
+     * }</pre>
+     *
+     * @param states asked before each claim; {@code null} or empty for no state preference
+     * @return a new worker with this setting; the one you called stays as it is
+     */
+    public QueueWorker preferStates(Supplier<List<String>> states) {
+        return prefer(settings.preference().withStates(states));
     }
 
     /**
@@ -278,7 +313,32 @@ public final class QueueWorker {
      * @return a new worker with this setting; the one you called stays as it is
      */
     public QueueWorker preferWindowMs(long value) {
-        return prefer(new ClaimPreference(settings.preference().partitions(), value));
+        return prefer(settings.preference().withWindowMs(value));
+    }
+
+    /**
+     * Opts this worker into a heartbeat pool ({@code ferricstore2} 0.2.18+) that assigns preferred
+     * partitions across live workers via rendezvous hashing. Cannot be combined with explicit
+     * {@link #preferPartitions(List)} or {@link #preferPartitions(Supplier)}.
+     *
+     * <p>Off by default: workers without {@code workerPool} send zero heartbeat commands. When
+     * {@link #partitionKey(String)} is left unset, claims automatically use {@code "ANY"} so
+     * pool-assigned partitions can be preferred.
+     *
+     * <pre>{@code
+     * QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
+     *         .partitionKey("ANY")
+     *         .workerPool(WorkerPoolOptions.builder("paint", List.of("model-a", "model-b"))
+     *                 .ttlMs(30_000)
+     *                 .build());
+     * }</pre>
+     *
+     * @param options worker pool options, or {@code null} to disable worker heartbeats
+     * @return a new worker with this setting; the one you called stays as it is
+     * @throws IllegalArgumentException if explicit {@code preferPartitions} is already set
+     */
+    public QueueWorker workerPool(WorkerPoolOptions options) {
+        return with(settings.withWorkerPool(options));
     }
 
     /**
@@ -371,8 +431,19 @@ public final class QueueWorker {
         return settings.onLoginExpiring();
     }
 
+    WorkerPoolOptions workerPoolOptions() {
+        return settings.workerPool();
+    }
+
+    String workerName() {
+        return worker;
+    }
+
     QueueWorkerResult runOnce(
-            QueueHandler handler, WorkerExecutorLease executorLease, HeldFlows flows) {
+            QueueHandler handler,
+            WorkerExecutorLease executorLease,
+            HeldFlows flows,
+            WorkerPoolHeartbeat heartbeat) {
         int claimed = 0;
         int completed = 0;
         int retried = 0;
@@ -382,7 +453,8 @@ public final class QueueWorker {
         long waitMs = settings.blockMs();
         while (claimed < settings.batchSize()) {
             int claimLimit = Math.min(concurrency, settings.batchSize() - claimed);
-            List<HeldFlows.Held> jobs = flows.claim(waitMs, blockMs -> claim(claimLimit, blockMs));
+            List<HeldFlows.Held> jobs =
+                    flows.claim(waitMs, blockMs -> claim(claimLimit, blockMs, heartbeat));
             waitMs = 0;
             if (jobs.isEmpty()) {
                 break;
@@ -404,8 +476,9 @@ public final class QueueWorker {
         return new QueueWorkerResult(claimed, completed, retried, failed, released);
     }
 
-    private List<FlowRecord> claim(int limit, Long blockMs) {
-        ClaimDueOptions.Builder claim = settings.claim(type, worker, limit).state(state);
+    private List<FlowRecord> claim(int limit, Long blockMs, WorkerPoolHeartbeat heartbeat) {
+        ClaimDueOptions.Builder claim =
+                settings.claim(type, worker, limit, heartbeat, null).state(state);
         if (blockMs != null) {
             claim.blockMs(blockMs);
         }

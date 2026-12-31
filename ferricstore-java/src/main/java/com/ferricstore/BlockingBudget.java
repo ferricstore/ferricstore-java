@@ -119,7 +119,7 @@ record BlockingBudget(Duration extension, boolean disableDefault) {
                         index++;
                     }
                 }
-                case "PARTITIONS", "PREFER_PARTITIONS", "STATES" -> {
+                case "PARTITIONS", "PREFER_PARTITIONS", "PREFER_STATES", "STATES" -> {
                     if (index + 1 >= values.size()) {
                         return null;
                     }

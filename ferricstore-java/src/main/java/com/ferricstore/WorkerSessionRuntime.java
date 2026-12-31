@@ -17,21 +17,47 @@ final class WorkerSessionRuntime implements AutoCloseable {
     private final WorkerExecutorLease executorLease;
     private final HeldFlows flows;
     private final LoginRenewal loginRenewal;
+    private final WorkerPoolHeartbeat poolHeartbeat;
     private final ReentrantLock stateLock = new ReentrantLock();
     private final Condition idle = stateLock.newCondition();
     private State state = State.OPEN;
     private Thread activeCaller;
     private boolean drained = true;
 
+    @SuppressWarnings("PMD.UseTryWithResources")
     WorkerSessionRuntime(
             WorkerExecutorLease executorLease,
             HeldFlows flows,
             FerricStoreClient client,
-            Consumer<LoginExpiringEvent> onLoginExpiring) {
+            Consumer<LoginExpiringEvent> onLoginExpiring,
+            WorkerPoolOptions workerPool,
+            String defaultWorkerPrefix) {
         this.executorLease = executorLease;
         this.flows = flows;
-        this.loginRenewal = LoginRenewal.start(client, onLoginExpiring, this::onLoginExpiryDrain);
-        this.flows.attachLoginRenewal(this.loginRenewal);
+        WorkerPoolHeartbeat startedHeartbeat = null;
+        boolean ready = false;
+        try {
+            if (workerPool != null) {
+                startedHeartbeat =
+                        WorkerPoolHeartbeat.start(client, workerPool, defaultWorkerPrefix, null);
+            }
+            this.poolHeartbeat = startedHeartbeat;
+            this.loginRenewal =
+                    LoginRenewal.start(client, onLoginExpiring, this::onLoginExpiryDrain);
+            this.flows.attachLoginRenewal(this.loginRenewal);
+            ready = true;
+        } finally {
+            if (!ready) {
+                if (startedHeartbeat != null) {
+                    startedHeartbeat.close();
+                }
+                executorLease.close();
+            }
+        }
+    }
+
+    WorkerPoolHeartbeat poolHeartbeat() {
+        return poolHeartbeat;
     }
 
     boolean isDraining() {
@@ -95,6 +121,7 @@ final class WorkerSessionRuntime implements AutoCloseable {
             }
             return flows.drained();
         } finally {
+            closePoolHeartbeat();
             closeLoginRenewal();
             if (interrupted) {
                 Thread.currentThread().interrupt();
@@ -145,7 +172,14 @@ final class WorkerSessionRuntime implements AutoCloseable {
                 stateLock.unlock();
             }
         } finally {
+            closePoolHeartbeat();
             closeLoginRenewal();
+        }
+    }
+
+    private void closePoolHeartbeat() {
+        if (poolHeartbeat != null) {
+            poolHeartbeat.close();
         }
     }
 

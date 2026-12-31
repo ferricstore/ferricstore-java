@@ -264,6 +264,44 @@ public enum FlowCommand {
      * Hands many claimed Flows back; see {@link FerricStoreClient#releaseMany(ReleaseManyOptions)}.
      */
     RELEASE_MANY("FLOW.RELEASE_MANY", 0x0262),
+    /**
+     * Reports that a worker is live and receives its preferred partitions; see {@link
+     * FerricStoreClient#workerHeartbeat(WorkerHeartbeatOptions)}.
+     */
+    WORKER_HEARTBEAT("FLOW.WORKER_HEARTBEAT", 0x0263),
+    /**
+     * Removes a worker from a pool on clean stop; see {@link FerricStoreClient#workerLeave(String,
+     * String)}.
+     */
+    WORKER_LEAVE("FLOW.WORKER_LEAVE", 0x0264),
+    /**
+     * Lists live workers in a pool; see {@link FerricStoreClient#listWorkers(ListWorkersOptions)}.
+     */
+    WORKERS("FLOW.WORKERS", 0x0265),
+    /**
+     * Reads archive pack and waiting counts; see {@link
+     * FerricStoreClient#archiveStatus(ArchiveStatusOptions)}.
+     */
+    ARCHIVE_STATUS("FLOW.ARCHIVE.STATUS", 0x0266),
+    /**
+     * Reads one archived Flow from S3; see {@link FerricStoreClient#archiveGet(ArchiveGetOptions)}.
+     */
+    ARCHIVE_GET("FLOW.ARCHIVE.GET", 0x0267),
+    /**
+     * Lists archived Flows from pack indexes; see {@link
+     * FerricStoreClient#archiveList(ArchiveListOptions)}.
+     */
+    ARCHIVE_LIST("FLOW.ARCHIVE.LIST", 0x0268),
+    /**
+     * Restores an archived Flow back to the node; see {@link
+     * FerricStoreClient#archiveRestore(ArchiveRestoreOptions)}.
+     */
+    ARCHIVE_RESTORE("FLOW.ARCHIVE.RESTORE", 0x0269),
+    /**
+     * Permanently erases a Flow from archive packs; see {@link
+     * FerricStoreClient#archiveErase(ArchiveEraseOptions)}.
+     */
+    ARCHIVE_ERASE("FLOW.ARCHIVE.ERASE", 0x026A),
     /** Lists what queries can search by; see {@link FlowInsights#queryIndexes()}. */
     QUERY_INDEXES("FLOW.QUERY.INDEXES");
 

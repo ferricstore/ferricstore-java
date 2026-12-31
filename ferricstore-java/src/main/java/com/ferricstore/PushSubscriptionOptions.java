@@ -25,21 +25,25 @@ import java.util.function.Consumer;
  * @param maxBatch how many Flows come together at most
  * @param onLoginExpiring optional callback invoked when automatic temporary-login self-renewal
  *     begins draining this subscription; {@code null} for none
+ * @param workerPool optional worker pool heartbeat configuration ({@code ferricstore2} 0.2.18+);
+ *     cannot be combined with explicit {@code claim.preferPartitions()}
  */
 public record PushSubscriptionOptions(
         ClaimDueOptions claim,
         int initialCredits,
         int maxBatch,
-        Consumer<LoginExpiringEvent> onLoginExpiring) {
+        Consumer<LoginExpiringEvent> onLoginExpiring,
+        WorkerPoolOptions workerPool) {
     static final int MAX_BATCH = 10_000;
     static final int MAX_CREDITS = 100_000;
 
     /**
      * Checks the numbers and the claim.
      *
-     * @throws IllegalArgumentException if a number is out of range, or if the claim uses a setting
-     *     that a subscription does not support: {@code blockMs}, {@code nowMs}, several states,
-     *     payloads, named values or an experiment
+     * @throws IllegalArgumentException if a number is out of range, if {@code workerPool} is
+     *     combined with explicit {@code preferPartitions}, or if the claim uses a setting that a
+     *     subscription does not support: {@code blockMs}, {@code nowMs}, several states, payloads,
+     *     named values or an experiment
      */
     public PushSubscriptionOptions {
         Objects.requireNonNull(claim, "claim");
@@ -76,10 +80,14 @@ public record PushSubscriptionOptions(
             throw new IllegalArgumentException(
                     "partitionKey and partitionKeys are mutually exclusive");
         }
+        if (workerPool != null && !claim.preferPartitions().isEmpty()) {
+            throw new IllegalArgumentException(
+                    "workerPool cannot be combined with explicit preferPartitions");
+        }
     }
 
     /**
-     * Creates push subscription options without a login-expiring callback.
+     * Creates push subscription options without a login-expiring callback or worker pool.
      *
      * <pre>{@code
      * PushSubscriptionOptions options = new PushSubscriptionOptions(
@@ -91,7 +99,31 @@ public record PushSubscriptionOptions(
      * @param maxBatch how many Flows come together at most
      */
     public PushSubscriptionOptions(ClaimDueOptions claim, int initialCredits, int maxBatch) {
-        this(claim, initialCredits, maxBatch, null);
+        this(claim, initialCredits, maxBatch, null, null);
+    }
+
+    /**
+     * Creates push subscription options without a worker pool.
+     *
+     * <pre>{@code
+     * PushSubscriptionOptions options = new PushSubscriptionOptions(
+     *         ClaimDueOptions.builder("resize-photo", "worker-1").build(),
+     *         16,
+     *         16,
+     *         event -> System.out.println("draining: " + event.reason()));
+     * }</pre>
+     *
+     * @param claim the work you want, and how long you hold it
+     * @param initialCredits how many Flows the server may send before you grant more
+     * @param maxBatch how many Flows come together at most
+     * @param onLoginExpiring optional callback invoked on login expiry drain
+     */
+    public PushSubscriptionOptions(
+            ClaimDueOptions claim,
+            int initialCredits,
+            int maxBatch,
+            Consumer<LoginExpiringEvent> onLoginExpiring) {
+        this(claim, initialCredits, maxBatch, onLoginExpiring, null);
     }
 
     /**
@@ -125,6 +157,7 @@ public record PushSubscriptionOptions(
         private int initialCredits = 16;
         private int maxBatch = 16;
         private Consumer<LoginExpiringEvent> onLoginExpiring;
+        private WorkerPoolOptions workerPool;
 
         private Builder(ClaimDueOptions claim) {
             this.claim = Objects.requireNonNull(claim, "claim");
@@ -177,6 +210,20 @@ public record PushSubscriptionOptions(
         }
 
         /**
+         * Opts this push subscription into a worker heartbeat pool ({@code ferricstore2} 0.2.18+).
+         * When assigned partitions change, the subscription subscribes a replacement push stream
+         * first and unsubscribes the old one afterward so already-delivered Flows are never
+         * dropped.
+         *
+         * @param value worker pool options, or {@code null} for none
+         * @return this builder
+         */
+        public Builder workerPool(WorkerPoolOptions value) {
+            this.workerPool = value;
+            return this;
+        }
+
+        /**
          * Makes the options.
          *
          * @return the options, ready for {@link
@@ -185,7 +232,8 @@ public record PushSubscriptionOptions(
          *     setting that a subscription does not support
          */
         public PushSubscriptionOptions build() {
-            return new PushSubscriptionOptions(claim, initialCredits, maxBatch, onLoginExpiring);
+            return new PushSubscriptionOptions(
+                    claim, initialCredits, maxBatch, onLoginExpiring, workerPool);
         }
     }
 }

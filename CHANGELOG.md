@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- Added `ferricstore2` `0.2.18` support across native TCP/TLS and HTTP/HTTPS (JSON and MessagePack),
+  and updated `scripts/ensure-ferricstore2.sh` to pin `ferricstore2` `v0.2.18`:
+  - **Preferred States (ADR-066):**
+    - Negotiates `claim_state_preference` in `NegotiatedCapabilities`; refuses `preferStates`
+      locally on older native servers (and maps older HTTP refusals) with
+      `ClaimPreferenceUnsupportedException` (`requires ferricstore2 0.2.18 or newer`).
+    - Added `preferStates` to `ClaimDueOptions` (also covering `CompleteAndClaimOptions` and
+      `PushSubscriptionOptions`), `QueueWorker`, and `WorkflowWorker` (static lists and dynamic
+      `Supplier<List<String>>`), sharing `preferWindowMs`, validating 1..16 unique non-empty
+      states, refusing `"running"` and `"any"`, checking state scope and the 64-combination
+      partition-by-state bound, and refusing `preferStates` on `reclaim` / `reclaimJobs`.
+    - Encodes bit `0x40` in compact binary claim bodies (`0x0203`, `0x025C`, `0x025D`) and
+      `PREFER_STATES <n> ...` in text form.
+  - **Worker Heartbeat (ADR-067):**
+    - Negotiates `worker_heartbeat` in `NegotiatedCapabilities`; refuses locally on older servers
+      with `WorkerHeartbeatUnsupportedException`.
+    - Added typed client methods `workerHeartbeat(WorkerHeartbeatOptions)` (`0x0263`),
+      `workerLeave(String, String)` (`0x0264`), and `listWorkers(...)` (`0x0265`) with
+      `WorkerHeartbeatOptions`, `WorkerHeartbeatResult`, `ListWorkersOptions`, `PoolWorkerInfo`,
+      and `WorkerPoolList`.
+    - Added opt-in `WorkerPoolOptions` (`workerPool(...)`, off by default) to `QueueWorker`,
+      `WorkflowWorker`, and `PushSubscriptionOptions`, with fail-fast startup heartbeat, periodic
+      `ttlMs / 3` heartbeats, `settling`-aware adoption, automatic partition slicing to
+      `min(16, 64 / max(1, preferStates.size()))`, make-before-break push subscription rotation
+      (`FlowPushSubscription.updatePreferences(...)` and pool-driven rotation) that never drops
+      already-delivered Flows, and clean best-effort `FLOW.WORKER_LEAVE` after finishing/releasing
+      held Flows on close or drain.
+  - **S3 Flow Archive (ADR-068):**
+    - Negotiates `flow_archive` in `NegotiatedCapabilities`; refuses all archive commands and
+      policy `ARCHIVE` updates locally on older servers with `FlowArchiveUnsupportedException`.
+    - Added type-level `archive(String)` and `clearArchive()` to `FlowPolicyOptions`, decoded
+      `archive` on `policyGet` / `installPolicy` responses, and added `FlowPolicy.from(...)`.
+    - Added typed client methods `archiveStatus(...)` (`0x0266`), `archiveGet(...)` (`0x0267`),
+      `archiveList(...)` (`0x0268`), deduplicating `iterateArchiveList(...)`, `archiveRestore(...)`
+      (`0x0269`, including `ArchiveLaterRunUnavailableException`), and `archiveErase(...)`
+      (`0x026A`, 60-second default timeout) with `ArchiveStatusOptions`, `ArchiveStatus`,
+      `ArchiveClassStatus`, `ArchiveGetOptions`, `ArchivedFlow`, `ArchiveLocation`,
+      `UnreadableArchivePack`, `ArchiveListOptions`, `ArchiveListPage`, `ArchivedFlowSummary`,
+      `ArchiveRestoreOptions`, `ArchiveEraseOptions`, and `ArchiveEraseResult`.
+
 ## 0.12.0 - 2026-12-31
 
 - Added the temporary logins API on `FerricStoreClient` for `ferricstore2` `0.2.17`+:
