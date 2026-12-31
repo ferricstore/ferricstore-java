@@ -792,7 +792,12 @@ final class WorkerHeartbeatIntegrationTest {
                 for (String line : Files.readAllLines(serverLog, StandardCharsets.UTF_8)) {
                     Matcher matcher = READY_PORT_PATTERN.matcher(line);
                     if (matcher.find()) {
-                        return Integer.parseInt(matcher.group(1));
+                        try {
+                            return Integer.parseInt(matcher.group(1));
+                        } catch (NumberFormatException error) {
+                            throw new AssertionError(
+                                    "invalid READY port in server log line: " + line, error);
+                        }
                     }
                 }
             }
