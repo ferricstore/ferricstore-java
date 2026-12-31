@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-31
+
+- Added the temporary logins API on `FerricStoreClient` for `ferricstore2` `0.2.17`+:
+  `issueTemporaryLogin(IssueTemporaryLoginOptions)`, `renewTemporaryLogin(String, long)`,
+  `revokeTemporaryLogins(RevokeTemporaryLoginsOptions)`, and `listTemporaryLogins(...)` (with
+  `TemporaryLogin`, `IssuedTemporaryLogin`, `TemporaryLoginRenewal`, `IssueTemporaryLoginOptions`,
+  `ListTemporaryLoginsOptions`, `RevokeTemporaryLoginsOptions`, and `LoginExpiringEvent`).
+  `TemporaryLogin.toString()` always redacts passwords as `[REDACTED]`.
+- Added automatic zero-config temporary-login self-renewal to `QueueWorker`, `WorkflowWorker`
+  (including `runOnceAsync`), and `FlowPushSubscription`:
+  - Sends zero extra commands for unauthenticated or `default` clients, and disables renewal
+    silently after one probe for static users or fixed-lifetime logins issued without `MAX`.
+  - Uses monotonic (`System.nanoTime()`) scheduling calibrated from HTTP `Date` headers or claimed
+    Flow lease deadlines so host clock skew cannot delay renewal, with randomized 40%–60% TTL
+    delays and exponential backoff on transient errors.
+  - Enters graceful drain when `expiresAtMs >= maxExpiresAtMs` (`max_lifetime_reached`) or when
+    credentials are revoked/expired (`revoked_or_expired`), stopping new claims, releasing
+    unstarted Flows when credentials remain valid, letting in-flight handlers finish cleanly,
+    setting `session.isDraining()`, and invoking `onLoginExpiring` once.
+  - Hardened `NativeExecutor` reconnect `AUTH` to stop immediately on `WRONGPASS`/`NOAUTH`
+    without spinning.
+- Migrated CI workflows, native and authenticated TLS HTTP integration test runners, benchmarks,
+  and documentation exclusively to the pinned single-binary Rust `ferricstore2` server (now pinned
+  to `v0.2.17` with SHA-256 verification via `scripts/ensure-ferricstore2.sh`), removing the legacy
+  Docker Compose setup and obsolete key-value-only docs and integration tests.
+
 ## 0.11.0 - 2026-12-27
 
 - Added a checker that finds mistakes in workflow code before it runs: a state without a handler, a

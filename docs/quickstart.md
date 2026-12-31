@@ -24,7 +24,7 @@ It is ready when it prints `READY port=6388` (listening on `127.0.0.1:6388`). Yo
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-java</artifactId>
-  <version>0.11.0</version>
+  <version>0.12.0</version>
 </dependency>
 ```
 
