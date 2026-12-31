@@ -479,12 +479,13 @@ final class WorkerHeartbeatIntegrationTest {
     void threeWorkersWithDefaultNamesSharePoolDisjointly() {
         String pool = "three-pool-" + runId;
         String queueType = "three-q-" + runId;
-        List<String> partitions = IntStream.range(0, 12).mapToObj(i -> pool + ":p" + i).toList();
+        // 48 partitions makes the rendezvous-hashing chance of an empty share ~3.5e-9.
+        List<String> partitions = IntStream.range(0, 48).mapToObj(i -> pool + ":p" + i).toList();
         WorkerPoolOptions sharedPool =
                 WorkerPoolOptions.builder(pool, partitions).ttlMs(10_000L).build();
 
         try (FerricStoreClient client = connectJson()) {
-            seedQueuedFlows(client, queueType, partitions, 12);
+            seedQueuedFlows(client, queueType, partitions.subList(0, 12), 12);
             try (QueueWorkerSession s1 =
                             new QueueClient(client)
                                     .queue(queueType)
@@ -542,7 +543,8 @@ final class WorkerHeartbeatIntegrationTest {
         assumeFalse(isHttpIntegration(), "push subscriptions require native TCP");
         String type = "refused-pool-" + runId;
         String pool = "refused-pool-hb-" + runId;
-        List<String> partitions = List.of("p-0", "p-1", "p-2", "p-3");
+        // 24 partitions ensures rendezvous hashing deterministically reassigns work to "other".
+        List<String> partitions = IntStream.range(0, 24).mapToObj(i -> "p-" + i).toList();
         WarningCaptureHandler capture = new WarningCaptureHandler();
         PUSH_LOGGER.addHandler(capture);
         try (FerricStoreClient subClient = connectJson();
