@@ -1524,6 +1524,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         NativeCompactClaimLayout layout =
                 NativeCompactClaimLayout.fromOptions(
                         claim.includeState(), claim.includeAttributes());
+        subscription.registerPendingSubscription(subscriptionId, laneId);
         pushSubscriptions.put(subscriptionId, subscription);
         byte[] body =
                 NativeCompactFlowRequestCodec.encodePushSubscribe(
@@ -1551,6 +1552,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         } finally {
             if (!subscribed) {
                 pushSubscriptions.remove(subscriptionId, subscription);
+                subscription.unregisterPendingSubscription(subscriptionId);
             }
         }
     }
@@ -1608,13 +1610,30 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
         }
     }
 
+    boolean isTransportUnavailable() {
+        return isClosed() || draining.get() || transportRetired.get();
+    }
+
     void sendPushCredit(long subscriptionId, long laneId, int grantCredits) {
+        if (isTransportUnavailable()) {
+            throw NativeProtocolException.notSent("native connection is closed");
+        }
         byte[] body = NativeCompactFlowRequestCodec.encodePushCredit(subscriptionId, grantCredits);
-        sendNoReply(
-                NativeProtocol.OP_FLOW_PUSH_CREDIT,
-                laneId,
-                body,
-                NativeProtocol.FLAG_CUSTOM_PAYLOAD | NativeProtocol.FLAG_NO_REPLY);
+        NativeResponseCodec.Response response =
+                AsyncFutures.await(
+                        requestEncodedAsync(
+                                NativeProtocol.OP_FLOW_PUSH_CREDIT,
+                                laneId,
+                                body,
+                                NativeProtocol.FLAG_CUSTOM_PAYLOAD,
+                                deadlineAfter(requestTimeout),
+                                false,
+                                NativeCompactClaimLayout.JOBS,
+                                false),
+                        error ->
+                                new NativeProtocolException(
+                                        "native push credit was interrupted after sending", error));
+        NativeResponseCodec.requireOk(response);
     }
 
     void removePushSubscription(long subscriptionId, FlowPushSubscription subscription) {
@@ -1622,7 +1641,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
     }
 
     void sendPushUnsubscribeBestEffort(long subscriptionId, long laneId) {
-        if (isClosed() || draining.get() || transportRetired.get()) {
+        if (isTransportUnavailable()) {
             return;
         }
         byte[] body = NativeCompactFlowRequestCodec.encodePushUnsubscribe(subscriptionId);
@@ -1644,33 +1663,6 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                                     "native push unsubscribe interrupted", error));
         } catch (RuntimeException ignored) {
             // Best-effort cleanup on close: connection teardown already cancels server-side subs.
-        }
-    }
-
-    private void sendNoReply(int opcode, long laneId, byte[] body, int flags) {
-        if (isClosed() || draining.get() || transportRetired.get()) {
-            throw NativeProtocolException.notSent("native connection is closed");
-        }
-        validateRequestBody(body);
-        long requestId = nextRequestId();
-        try {
-            writeExecutor.execute(
-                    () -> {
-                        try {
-                            synchronized (writeLock) {
-                                if (isClosed() || draining.get() || transportRetired.get()) {
-                                    return;
-                                }
-                                NativeFrame.writeRequest(
-                                        output, laneId, opcode, requestId, flags, body);
-                                output.flush();
-                            }
-                        } catch (IOException error) {
-                            failTransport(uncertainOutcome(error));
-                        }
-                    });
-        } catch (RejectedExecutionException error) {
-            throw NativeProtocolException.notSent("native connection is closed", error);
         }
     }
 
@@ -1697,7 +1689,7 @@ public final class NativeExecutor implements SessionCommandExecutor, SessionExec
                             new NativeServerException(batch.terminated().status(), errorMap)));
             return;
         }
-        subscription.deliver(batch.jobs());
+        subscription.deliver(subscriptionId, batch.jobs());
     }
 
     private void endPushSubscriptions(RuntimeException cause) {

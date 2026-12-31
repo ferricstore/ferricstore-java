@@ -26,12 +26,19 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 @Timeout(30)
 final class WorkerHeartbeatTest {
+    private static final Logger HEARTBEAT_LOGGER =
+            Logger.getLogger(WorkerPoolHeartbeat.class.getName());
+
     @Test
     void validatesHeartbeatListAndPoolOptions() {
         String bytes256 = "a".repeat(256);
@@ -560,12 +567,19 @@ final class WorkerHeartbeatTest {
     @Test
     void pushSubscriptionMakeBeforeBreakRotationPreservesInFlightFlows() throws Exception {
         List<String> sequence = new CopyOnWriteArrayList<>();
-        CountDownLatch rotated = new CountDownLatch(1);
+        CountDownLatch replacementSubscribed = new CountDownLatch(1);
+        CountDownLatch oldUnsubscribed = new CountDownLatch(1);
         ExecutorService tasks = Executors.newSingleThreadExecutor();
 
         try (ServerSocket server = new ServerSocket(0)) {
             Future<Void> served =
-                    tasks.submit(() -> servePushRotationServer(server, sequence, rotated));
+                    tasks.submit(
+                            () ->
+                                    servePushRotationServer(
+                                            server,
+                                            sequence,
+                                            replacementSubscribed,
+                                            oldUnsubscribed));
 
             try (FerricStoreClient client =
                     FerricStoreClient.connect("ferric://127.0.0.1:" + server.getLocalPort())) {
@@ -580,17 +594,36 @@ final class WorkerHeartbeatTest {
                 try (FlowPushSubscription sub =
                         client.openPushSubscription(
                                 PushSubscriptionOptions.builder(claim)
-                                        .initialCredits(4)
-                                        .maxBatch(4)
+                                        .initialCredits(2)
+                                        .maxBatch(2)
                                         .workerPool(pool)
                                         .build())) {
-                    assertTrue(rotated.await(5, TimeUnit.SECONDS), "expected rotation");
+                    assertTrue(
+                            replacementSubscribed.await(5, TimeUnit.SECONDS),
+                            "expected replacement subscribe");
+                    // Wait briefly until active id swaps to 2; old sub 1 still has 1 credit left so
+                    // it must stay open (NOT unsubscribed yet!).
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (sub.id() != 2L && System.nanoTime() < deadline) {
+                        Thread.sleep(10L);
+                    }
+                    assertEquals(2L, sub.id());
+                    assertFalse(
+                            sequence.contains("UNSUBSCRIBE:1"),
+                            "old sub must not unsubscribe while remaining credits > 0: "
+                                    + sequence);
+
+                    // Granting 1 credit goes to active sub 2; server delivers on sub 2 AND delivers
+                    // the final remaining credit on draining sub 1, triggering async UNSUBSCRIBE:1.
+                    sub.grantCredits(1);
+                    assertTrue(
+                            oldUnsubscribed.await(5, TimeUnit.SECONDS),
+                            "expected old sub 1 to unsubscribe once drained: " + sequence);
                     while (receivedIds.size() < 3) {
                         List<ClaimedItem> batch = sub.nextBatch(Duration.ofSeconds(3));
                         assertNotNull(batch, "missing delivered batches; got " + receivedIds);
                         batch.forEach(item -> receivedIds.add(item.id()));
                     }
-                    assertEquals(2L, sub.id());
                 }
                 assertTrue(receivedIds.contains("flow-old-1"), receivedIds.toString());
                 assertTrue(receivedIds.contains("flow-inflight-old"), receivedIds.toString());
@@ -598,12 +631,13 @@ final class WorkerHeartbeatTest {
             }
             served.get(5, TimeUnit.SECONDS);
 
-            // Verify strict make-before-break ordering:
-            // SUBSCRIBE:1 -> SUBSCRIBE:2 -> UNSUBSCRIBE:1 -> UNSUBSCRIBE:2 -> LEAVE
+            // Replacement subscribed with 0 credits, grants went to sub 2, old sub 1 unsubscribed
+            // only after draining its remaining credit, then sub 2 unsubscribed before LEAVE.
             assertEquals(
                     List.of(
-                            "SUBSCRIBE:1",
-                            "SUBSCRIBE:2",
+                            "SUBSCRIBE:1:2",
+                            "SUBSCRIBE:2:0",
+                            "CREDIT:2:1",
                             "UNSUBSCRIBE:1",
                             "UNSUBSCRIBE:2",
                             "LEAVE"),
@@ -614,7 +648,11 @@ final class WorkerHeartbeatTest {
     }
 
     private static Void servePushRotationServer(
-            ServerSocket server, List<String> sequence, CountDownLatch rotated) throws IOException {
+            ServerSocket server,
+            List<String> sequence,
+            CountDownLatch replacementSubscribed,
+            CountDownLatch oldUnsubscribed)
+            throws IOException {
         try (Socket socket = server.accept()) {
             MockNativeServerSupport.writeResponse(
                     socket,
@@ -647,7 +685,8 @@ final class WorkerHeartbeatTest {
                                         2L));
                     } else if (op == NativeProtocol.OP_FLOW_PUSH_SUBSCRIBE) {
                         long subId = MockNativeServerSupport.readLong(req.body(), 1);
-                        sequence.add("SUBSCRIBE:" + subId);
+                        int initialCredits = MockNativeServerSupport.readInt(req.body(), 9);
+                        sequence.add("SUBSCRIBE:" + subId + ":" + initialCredits);
                         MockNativeServerSupport.writeResponse(
                                 socket, req.identity(), 0, NativeProtocol.STATUS_OK, "OK");
                         if (firstSubId < 0) {
@@ -657,31 +696,30 @@ final class WorkerHeartbeatTest {
                                     firstSubId,
                                     List.of(new ClaimedItem("flow-old-1", "tok-1", 1L, "p1")));
                         } else {
-                            MockNativeServerSupport.writePushJobsBatch(
-                                    socket,
-                                    subId,
-                                    List.of(new ClaimedItem("flow-new-2", "tok-2", 1L, "p2")));
+                            replacementSubscribed.countDown();
                         }
+                    } else if (op == NativeProtocol.OP_FLOW_PUSH_CREDIT) {
+                        long subId = MockNativeServerSupport.readLong(req.body(), 1);
+                        int grant = MockNativeServerSupport.readInt(req.body(), 9);
+                        sequence.add("CREDIT:" + subId + ":" + grant);
+                        MockNativeServerSupport.writeResponse(
+                                socket, req.identity(), 0, NativeProtocol.STATUS_OK, "OK");
+                        MockNativeServerSupport.writePushJobsBatch(
+                                socket,
+                                subId,
+                                List.of(new ClaimedItem("flow-new-2", "tok-2", 1L, "p2")));
+                        // Deliver the final remaining credit on draining sub 1.
+                        MockNativeServerSupport.writePushJobsBatch(
+                                socket,
+                                firstSubId,
+                                List.of(new ClaimedItem("flow-inflight-old", "tok-3", 1L, "p1")));
                     } else if (op == NativeProtocol.OP_FLOW_PUSH_UNSUBSCRIBE) {
                         long subId = MockNativeServerSupport.readLong(req.body(), 1);
                         sequence.add("UNSUBSCRIBE:" + subId);
-                        if (subId == firstSubId) {
-                            MockNativeServerSupport.writePushJobsBatch(
-                                    socket,
-                                    firstSubId,
-                                    List.of(
-                                            new ClaimedItem(
-                                                    "flow-inflight-old", "tok-3", 1L, "p1")));
-                            MockNativeServerSupport.writePushTerminated(
-                                    socket,
-                                    firstSubId,
-                                    NativeProtocol.STATUS_ERROR,
-                                    "old sub ended");
-                        }
                         MockNativeServerSupport.writeResponse(
                                 socket, req.identity(), 0, NativeProtocol.STATUS_OK, "OK");
                         if (subId == firstSubId) {
-                            rotated.countDown();
+                            oldUnsubscribed.countDown();
                         }
                     } else if (op == NativeProtocol.OP_FLOW_WORKER_LEAVE) {
                         sequence.add("LEAVE");
@@ -699,8 +737,165 @@ final class WorkerHeartbeatTest {
         return null;
     }
 
+    @Test
+    void periodicBeatAndListenerSurviveNonFerricStoreRuntimeExceptions() throws Exception {
+        AtomicInteger beatCount = new AtomicInteger();
+        CountDownLatch thirdBeatFired = new CountDownLatch(1);
+        CountDownLatch fourthBeatFired = new CountDownLatch(1);
+        AtomicBoolean threwFromListener = new AtomicBoolean();
+        WarningCaptureHandler capture = new WarningCaptureHandler();
+        HEARTBEAT_LOGGER.addHandler(capture);
+        try {
+            FerricStoreClient client =
+                    FerricStoreClient.fromExecutor(
+                            command -> {
+                                String name = String.valueOf(command.get(0));
+                                if ("FLOW.WORKER_HEARTBEAT".equals(name)) {
+                                    int n = beatCount.incrementAndGet();
+                                    if (n == 1) {
+                                        return Map.of(
+                                                "assigned_partitions",
+                                                List.of("p1"),
+                                                "epoch",
+                                                1L,
+                                                "settling",
+                                                false,
+                                                "workers",
+                                                1L);
+                                    }
+                                    if (n == 2) {
+                                        throw new IllegalStateException(
+                                                "unexpected non-FerricStore runtime failure");
+                                    }
+                                    if (n == 3) {
+                                        thirdBeatFired.countDown();
+                                        return Map.of(
+                                                "assigned_partitions",
+                                                List.of("p2"),
+                                                "epoch",
+                                                2L,
+                                                "settling",
+                                                false,
+                                                "workers",
+                                                1L);
+                                    }
+                                    return Map.of(
+                                            "assigned_partitions",
+                                            List.of("p3"),
+                                            "epoch",
+                                            3L,
+                                            "settling",
+                                            false,
+                                            "workers",
+                                            1L);
+                                }
+                                return "OK";
+                            });
+
+            WorkerPoolOptions pool =
+                    WorkerPoolOptions.builder("render", List.of("p1", "p2", "p3"))
+                            .ttlMs(1_000) // periodic every 333ms
+                            .build();
+            try (WorkerPoolHeartbeat heartbeat =
+                    WorkerPoolHeartbeat.start(
+                            client,
+                            pool,
+                            "gpu",
+                            assigned -> {
+                                if (threwFromListener.compareAndSet(false, true)) {
+                                    throw new IllegalArgumentException(
+                                            "unexpected listener runtime failure");
+                                }
+                                if (List.of("p3").equals(assigned)) {
+                                    fourthBeatFired.countDown();
+                                }
+                            })) {
+                assertTrue(
+                        thirdBeatFired.await(3, TimeUnit.SECONDS),
+                        "heartbeat #3 must still fire after non-FerricStore RuntimeException on beat #2");
+                assertTrue(
+                        fourthBeatFired.await(3, TimeUnit.SECONDS),
+                        "heartbeat #4 must still fire after non-FerricStore RuntimeException in listener");
+                assertEquals(List.of("p3"), heartbeat.assignedPartitions(List.of()));
+            }
+
+            assertTrue(
+                    capture.warnings.stream()
+                            .anyMatch(
+                                    record ->
+                                            record.getMessage().contains("pool=render")
+                                                    && record.getThrown()
+                                                            instanceof IllegalStateException),
+                    "expected WARNING log for periodicBeat failure, got: " + capture.warnings);
+            assertTrue(
+                    capture.warnings.stream()
+                            .anyMatch(
+                                    record ->
+                                            record.getMessage().contains("pool=render")
+                                                    && record.getThrown()
+                                                            instanceof IllegalArgumentException),
+                    "expected WARNING log for listener failure, got: " + capture.warnings);
+        } finally {
+            HEARTBEAT_LOGGER.removeHandler(capture);
+        }
+    }
+
+    @Test
+    void resolveWorkerNameHandlesExplicitBlankAndMultibyteUtf8Prefix() {
+        assertEquals("explicit-name", WorkerPoolHeartbeat.resolveWorkerName("explicit-name", "w"));
+        String fromNull = WorkerPoolHeartbeat.resolveWorkerName(null, null);
+        assertTrue(fromNull.startsWith("worker-"), fromNull);
+        String fromBlank = WorkerPoolHeartbeat.resolveWorkerName(null, "   ");
+        assertTrue(fromBlank.startsWith("worker-"), fromBlank);
+        assertNotEquals(fromNull, fromBlank);
+
+        // 100 4-byte emoji (400 UTF-8 bytes) must truncate cleanly on a code-point boundary.
+        String emojiPrefix = "\uD83D\uDE80".repeat(100);
+        String resolved = WorkerPoolHeartbeat.resolveWorkerName(null, emojiPrefix);
+        byte[] utf8 = resolved.getBytes(StandardCharsets.UTF_8);
+        assertTrue(
+                utf8.length <= WorkerHeartbeatOptions.MAX_NAME_BYTES,
+                "expected <= 256 UTF-8 bytes, got " + utf8.length);
+        assertEquals(resolved, new String(utf8, StandardCharsets.UTF_8));
+        // Must not leave an unpaired high surrogate before the UUID suffix.
+        int index = 0;
+        while (index < resolved.length()) {
+            char ch = resolved.charAt(index);
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue(
+                        index + 1 < resolved.length()
+                                && Character.isLowSurrogate(resolved.charAt(index + 1)));
+                index += 2;
+            } else {
+                assertFalse(Character.isLowSurrogate(ch));
+                index++;
+            }
+        }
+    }
+
     private static List<Object> tailFrom(List<Object> command, String token) {
         int start = command.indexOf(token);
         return start < 0 ? List.of() : command.subList(start, command.size());
+    }
+
+    private static final class WarningCaptureHandler extends Handler {
+        private final List<LogRecord> warnings = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void publish(LogRecord record) {
+            if (record.getLevel().intValue() >= Level.WARNING.intValue()) {
+                warnings.add(record);
+            }
+        }
+
+        @Override
+        public void flush() {
+            // Nothing to flush.
+        }
+
+        @Override
+        public void close() {
+            // Nothing to close.
+        }
     }
 }

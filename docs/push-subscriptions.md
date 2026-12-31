@@ -86,7 +86,7 @@ try (FlowPushSubscription work = client.openPushSubscription(
 }
 ```
 
-When pool assignments or preferences change, the subscription subscribes the replacement stream first and unsubscribes the old stream afterward so Flows already delivered on the old stream stay leased and are never dropped.
+When pool assignments or preferences change, the subscription opens the replacement stream with zero initial credits, routes all subsequent `grantCredits` calls to the new stream, and keeps the previous stream open until its remaining credits are consumed before unsubscribing it (if the server closes a draining stream early, any unused credits are automatically transferred to the active stream). Because preferences are advisory and draining avoids leaking leased Flows, until the previous subscription's remaining credits are consumed, up to that many Flows may still arrive under the previous preference.
 
 ## Automatic temporary-login renewal
 

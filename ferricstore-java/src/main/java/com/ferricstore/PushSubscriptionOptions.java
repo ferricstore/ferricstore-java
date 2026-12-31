@@ -211,9 +211,12 @@ public record PushSubscriptionOptions(
 
         /**
          * Opts this push subscription into a worker heartbeat pool ({@code ferricstore2} 0.2.18+).
-         * When assigned partitions change, the subscription subscribes a replacement push stream
-         * first and unsubscribes the old one afterward so already-delivered Flows are never
-         * dropped.
+         * When assigned partitions change, the subscription opens a replacement stream with zero
+         * initial credits, directs subsequent {@link FlowPushSubscription#grantCredits(int)} calls
+         * to the replacement stream, and keeps the previous stream open until its remaining credits
+         * are consumed before unsubscribing it so leased Flows are never leaked. Because
+         * preferences are advisory, up to that many Flows may still arrive under the previous
+         * preference while the previous stream drains.
          *
          * @param value worker pool options, or {@code null} for none
          * @return this builder

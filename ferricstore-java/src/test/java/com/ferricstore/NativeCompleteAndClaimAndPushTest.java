@@ -242,21 +242,25 @@ final class NativeCompleteAndClaimAndPushTest {
                                             NativeProtocol.STATUS_OK,
                                             "OK");
 
-                                    // Expect credit refill with FLAG_NO_REPLY.
+                                    // Expect request-reply credit refill with FLAG_CUSTOM_PAYLOAD.
                                     NativeFrame credit = readRequest(socket);
                                     assertEquals(
                                             NativeProtocol.OP_FLOW_PUSH_CREDIT,
                                             credit.identity().opcode());
                                     assertEquals(
-                                            NativeProtocol.FLAG_CUSTOM_PAYLOAD
-                                                    | NativeProtocol.FLAG_NO_REPLY,
-                                            credit.flags());
+                                            NativeProtocol.FLAG_CUSTOM_PAYLOAD, credit.flags());
                                     ByteBuffer credBody =
                                             ByteBuffer.wrap(credit.body())
                                                     .order(ByteOrder.BIG_ENDIAN);
                                     assertEquals(0xA2, Byte.toUnsignedInt(credBody.get()));
                                     assertEquals(subId, credBody.getLong());
                                     assertEquals(2, credBody.getInt());
+                                    writeResponse(
+                                            socket,
+                                            credit.identity(),
+                                            0,
+                                            NativeProtocol.STATUS_OK,
+                                            "OK");
 
                                     // Send second batch followed immediately by server termination.
                                     writeRawResponse(

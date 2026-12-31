@@ -11,6 +11,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Manages the opt-in {@code FLOW.WORKER_HEARTBEAT} / {@code FLOW.WORKER_LEAVE} lifecycle for a
@@ -20,6 +22,7 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
     static final Duration LEAVE_TIMEOUT = Duration.ofSeconds(2);
     private static final long CLOSE_JOIN_TIMEOUT_MS = 250L;
     private static final AtomicInteger THREAD_IDS = new AtomicInteger();
+    private static final Logger LOGGER = Logger.getLogger(WorkerPoolHeartbeat.class.getName());
 
     private final FerricStoreClient client;
     private final String pool;
@@ -118,9 +121,19 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
         try {
             WorkerHeartbeatResult result = sendHeartbeat();
             applyResult(result, true);
-        } catch (FerricStoreException ignored) {
-            // Keep the last known partition assignment so claiming never stops on transient
-            // heartbeat errors.
+        } catch (RuntimeException failure) {
+            // Keep the last known partition assignment so claiming never stops and
+            // scheduleWithFixedDelay never terminates silently on unexpected runtime failures.
+            if (!closed.get()) {
+                LOGGER.log(
+                        Level.WARNING,
+                        "worker pool heartbeat failed; keeping last assigned partitions (pool="
+                                + pool
+                                + ", worker="
+                                + worker
+                                + ")",
+                        failure);
+            }
         }
     }
 
@@ -149,8 +162,18 @@ final class WorkerPoolHeartbeat implements AutoCloseable {
         if (notify && updated != null && onPartitionsChanged != null && !closed.get()) {
             try {
                 onPartitionsChanged.accept(updated);
-            } catch (FerricStoreException ignored) {
+            } catch (RuntimeException failure) {
                 // Listener failures must never kill the heartbeat scheduler.
+                if (!closed.get()) {
+                    LOGGER.log(
+                            Level.WARNING,
+                            "worker pool partition-change listener failed (pool="
+                                    + pool
+                                    + ", worker="
+                                    + worker
+                                    + ")",
+                            failure);
+                }
             }
         }
     }

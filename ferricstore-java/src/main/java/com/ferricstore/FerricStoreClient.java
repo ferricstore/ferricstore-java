@@ -2655,7 +2655,7 @@ public final class FerricStoreClient implements AutoCloseable {
                         assigned -> {
                             FlowPushSubscription active = subRef.get();
                             if (active != null) {
-                                active.rotatePoolPartitions(assigned);
+                                active.schedulePoolPartitionRotation(assigned);
                             }
                         });
         boolean opened = false;
@@ -2679,7 +2679,7 @@ public final class FerricStoreClient implements AutoCloseable {
             List<String> latestPartitions =
                     heartbeat.assignedPartitions(options.claim().preferStates());
             if (!latestPartitions.equals(initialPartitions)) {
-                subscription.rotatePoolPartitions(latestPartitions);
+                subscription.schedulePoolPartitionRotation(latestPartitions);
             }
             subscription.attachLoginRenewal(this, options.onLoginExpiring());
             opened = true;
