@@ -994,12 +994,15 @@ public final class FlowPushSubscription implements AutoCloseable {
         }
         CountDownLatch latch = plan.cleanupLatch();
         ExecutorService maint = plan.maintenanceExecutor();
-        if (latch == null) {
+        if (latch == null || maint == null) {
             for (SubState sub : plan.subscriptions()) {
                 executor.removePushSubscription(sub.id, this);
             }
             if (maint != null) {
                 maint.shutdownNow();
+            }
+            if (latch != null) {
+                latch.countDown();
             }
             return;
         }
