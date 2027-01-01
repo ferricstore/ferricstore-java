@@ -187,7 +187,7 @@ final class HttpIntegrationReleaseContractTest {
         assertTrue(guard < deploy, "release tag guard must run before Maven Central deploy");
 
         String apiIndex = repositoryFile("docs/api/index.html");
-        assertTrue(apiIndex.contains("0.12.0 API"));
+        assertTrue(apiIndex.contains("0.13.0 API"));
         assertTrue(
                 Files.exists(
                         REPOSITORY.resolve("docs/api/com/ferricstore/DurableStepResult.html")));
@@ -195,6 +195,10 @@ final class HttpIntegrationReleaseContractTest {
         assertTrue(
                 Files.exists(
                         REPOSITORY.resolve("docs/api/com/ferricstore/AsyncWorkflowHandler.html")));
+        assertTrue(
+                Files.exists(
+                        REPOSITORY.resolve("docs/api/com/ferricstore/WorkerPoolOptions.html")));
+        assertTrue(Files.exists(REPOSITORY.resolve("docs/api/com/ferricstore/ArchivedFlow.html")));
     }
 
     private static void assertNoLegacyContainerImages(String contents) {

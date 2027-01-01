@@ -68,7 +68,7 @@ Legend:
 | Worker `run`, start/stop/join/stats | Partial | Java exposes reusable synchronous sessions; scheduling loops and service lifecycle remain application-owned. |
 | Worker `drain` | Done | `QueueWorkerSession.drain`, `WorkflowWorkerSession.drain`. |
 | Exception policy retry/fail/raise | Partial | Java retries handler exceptions by default. |
-| Partition preference | Done | `preferPartitions` and `preferWindowMs` on `QueueWorker`, `WorkflowWorker`, and `ClaimDueOptions`. |
+| Partition & state preference | Done | `preferPartitions` (`ferricstore2` 0.2.12+), `preferStates` (`ferricstore2` 0.2.18+), and `preferWindowMs` on `QueueWorker`, `WorkflowWorker`, `ClaimDueOptions`, `CompleteAndClaimOptions`, and `PushSubscriptionOptions`. |
 
 ## Workflow API
 

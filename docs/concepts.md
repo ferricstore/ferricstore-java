@@ -146,4 +146,4 @@ How your objects become the bytes the server stores. `JsonCodec` turns maps, lis
 
 ## Server
 
-This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.17`), a single-binary Rust server for Flows (queues, workflows, schedules, governance, push subscriptions, claim release/drain, partition preferences, and temporary logins). Run it as a standalone service or [next to your program](embedded-node.md) as a child process; switching between the two changes only the address.
+This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.18`), a single-binary Rust server for Flows (queues, workflows, schedules, governance, push subscriptions, claim release/drain, partition and state preferences, worker pools, temporary logins, and S3 archive). Run it as a standalone service or [next to your program](embedded-node.md) as a child process; switching between the two changes only the address.
