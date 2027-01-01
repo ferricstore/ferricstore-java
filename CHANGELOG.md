@@ -2,9 +2,11 @@
 
 ## Unreleased
 
+## 0.13.0 - 2027-01-01
+
 - Added `ferricstore2` `0.2.18` support across native TCP/TLS and HTTP/HTTPS (JSON and MessagePack),
   and updated `scripts/ensure-ferricstore2.sh` to pin `ferricstore2` `v0.2.18`:
-  - **Preferred States (ADR-066):**
+  - **Preferred States (ADR-066, requires `ferricstore2` `0.2.18+`):**
     - Negotiates `claim_state_preference` in `NegotiatedCapabilities`; refuses `preferStates`
       locally on older native servers (and maps older HTTP refusals) with
       `ClaimPreferenceUnsupportedException` (`requires ferricstore2 0.2.18 or newer`).
@@ -15,25 +17,35 @@
       partition-by-state bound, and refusing `preferStates` on `reclaim` / `reclaimJobs`.
     - Encodes bit `0x40` in compact binary claim bodies (`0x0203`, `0x025C`, `0x025D`) and
       `PREFER_STATES <n> ...` in text form.
-  - **Worker Heartbeat (ADR-067):**
+  - **Worker Heartbeat & Opt-In Worker Pool (ADR-067, requires `ferricstore2` `0.2.18+`):**
     - Negotiates `worker_heartbeat` in `NegotiatedCapabilities`; refuses locally on older servers
       with `WorkerHeartbeatUnsupportedException`.
-    - Added typed client methods `workerHeartbeat(WorkerHeartbeatOptions)` (`0x0263`),
-      `workerLeave(String, String)` (`0x0264`), and `listWorkers(...)` (`0x0265`) with
-      `WorkerHeartbeatOptions`, `WorkerHeartbeatResult`, `ListWorkersOptions`, `PoolWorkerInfo`,
-      and `WorkerPoolList`.
+    - Added typed client methods `workerHeartbeat(WorkerHeartbeatOptions)` (`FLOW.WORKER_HEARTBEAT`,
+      `0x0263`), `workerLeave(String, String)` (`FLOW.WORKER_LEAVE`, `0x0264`), and
+      `listWorkers(...)` (`FLOW.WORKERS`, `0x0265`) with `WorkerHeartbeatOptions`,
+      `WorkerHeartbeatResult`, `ListWorkersOptions`, `PoolWorkerInfo`, and `WorkerPoolList`.
     - Added opt-in `WorkerPoolOptions` (`workerPool(...)`, off by default) to `QueueWorker`,
-      `WorkflowWorker`, and `PushSubscriptionOptions`, with fail-fast startup heartbeat, periodic
-      `ttlMs / 3` heartbeats, `settling`-aware adoption, automatic partition slicing to
-      `min(16, 64 / max(1, preferStates.size()))`, make-before-break push subscription rotation
-      (`FlowPushSubscription.updatePreferences(...)` and pool-driven rotation) that never drops
-      already-delivered Flows, and clean best-effort `FLOW.WORKER_LEAVE` after finishing/releasing
-      held Flows on close or drain.
-  - **S3 Flow Archive (ADR-068):**
+      `WorkflowWorker`, and `PushSubscriptionOptions`, with fail-fast startup heartbeat, unique
+      per-instance pool member names when `worker` is omitted, periodic `ttlMs / 3` heartbeats,
+      `settling`-aware adoption, automatic partition slicing to
+      `min(16, 64 / max(1, preferStates.size()))`, and clean best-effort `FLOW.WORKER_LEAVE` after
+      finishing/releasing held Flows on close or drain.
+    - Hardened push subscription preference switches (`FlowPushSubscription.updatePreferences(...)`
+      and pool-driven rotation) with zero-leak draining: opens the replacement stream with zero
+      initial credits, routes all subsequent `grantCredits` calls to the replacement stream, keeps
+      the previous stream open until its remaining credits are consumed before unsubscribing
+      (automatically transferring unused credits if a draining stream closes early; up to the
+      previous stream's remaining credits may still arrive under the prior preference while
+      draining), retries refused or failed pool switches on every subsequent heartbeat without
+      killing the heartbeat scheduler, and sends best-effort `FLOW.PUSH.UNSUBSCRIBE` in
+      `NativeExecutor` when a subscribe fails with unknown delivery outcome
+      (`RequestDelivery.UNKNOWN`, e.g. timeout or cancellation).
+  - **Finished Flow S3 Archive (ADR-068, requires `ferricstore2` `0.2.18+`):**
     - Negotiates `flow_archive` in `NegotiatedCapabilities`; refuses all archive commands and
       policy `ARCHIVE` updates locally on older servers with `FlowArchiveUnsupportedException`.
-    - Added type-level `archive(String)` and `clearArchive()` to `FlowPolicyOptions`, decoded
-      `archive` on `policyGet` / `installPolicy` responses, and added `FlowPolicy.from(...)`.
+    - Added type-level `archive(String)` and `clearArchive()` (`ARCHIVE NONE`) to
+      `FlowPolicyOptions`, decoded `archive` on `policyGet` / `installPolicy` responses, and added
+      `FlowPolicy.from(...)`.
     - Added typed client methods `archiveStatus(...)` (`0x0266`), `archiveGet(...)` (`0x0267`),
       `archiveList(...)` (`0x0268`), deduplicating `iterateArchiveList(...)`, `archiveRestore(...)`
       (`0x0269`, including `ArchiveLaterRunUnavailableException`), and `archiveErase(...)`
@@ -41,6 +53,11 @@
       `ArchiveClassStatus`, `ArchiveGetOptions`, `ArchivedFlow`, `ArchiveLocation`,
       `UnreadableArchivePack`, `ArchiveListOptions`, `ArchiveListPage`, `ArchivedFlowSummary`,
       `ArchiveRestoreOptions`, `ArchiveEraseOptions`, and `ArchiveEraseResult`.
+- Fixed a JDK 17 TLS HTTP/1.1 keep-alive close race: `HttpExecutor` now marks completed exchanges
+  before completion callbacks run and skips cancelling already-done futures, and
+  `LoginRenewal.close()` lets already-dispatched `ACL RENEW` futures complete and be discarded
+  instead of cancelling in-flight HTTP/1.1 exchanges and tearing down pooled keep-alive TLS
+  sockets shared with subsequent client requests.
 
 ## 0.12.0 - 2026-12-31
 

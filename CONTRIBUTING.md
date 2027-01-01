@@ -22,7 +22,7 @@ The Maven reactor builds:
 
 ## Local ferricstore2
 
-For examples and integration testing (downloads and SHA-256 verifies `ferricstore2 v0.2.17`, or uses `FERRICSTORE_BINARY` if set):
+For examples and integration testing (downloads and SHA-256 verifies `ferricstore2 v0.2.18`, or uses `FERRICSTORE_BINARY` if set):
 
 ```bash
 scripts/run-native-integration.sh

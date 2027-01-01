@@ -84,7 +84,7 @@ client.installPolicy("ship-order", FlowPolicyOptions.builder()
         .build());
 ```
 
-Rules that you do not name stay as they are. A policy can also say how long a Flow may take in all (`maxActiveMs`), which attributes can be [counted](queries.md#counts-for-a-dashboard), and how often it may be released (`maxReleases`, 100 unless set).
+Rules that you do not name stay as they are. A policy can also say how long a Flow may take in all (`maxActiveMs`), which attributes can be [counted](queries.md#counts-for-a-dashboard), how often it may be released (`maxReleases`, 100 unless set), and which [S3 archive class](history.md#keeping-finished-flows-in-s3-archive) keeps finished Flows after retention ends (`archive` / `clearArchive`, `ferricstore2` 0.2.18+).
 
 ### One at a time, in order
 

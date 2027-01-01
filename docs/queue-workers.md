@@ -171,6 +171,7 @@ QueueWorker painter = new QueueClient(client).queue("paint").worker("gpu-1")
 
 - Worker heartbeats are off by default: workers without `workerPool` send zero heartbeat commands.
 - `workerPool` cannot be combined with explicit `preferPartitions`.
+- Omit `.worker(...)` on `WorkerPoolOptions` to assign each worker instance a unique pool member name automatically, so multiple workers sharing the same `WorkerPoolOptions` divide partitions cleanly.
 - On session open, the worker sends an initial `FLOW.WORKER_HEARTBEAT` (failing fast with `WorkerHeartbeatUnsupportedException` on older servers), repeats every `ttlMs / 3`, keeps prior partitions while `settling` is `true`, and sends `FLOW.WORKER_LEAVE` on close or drain after finishing or releasing held Flows.
 - Inspect live pool members directly with `client.listWorkers("paint")`, or call `client.workerHeartbeat(...)` and `client.workerLeave(...)` for custom loops.
 

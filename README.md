@@ -38,7 +38,7 @@ Java 17 or newer. Virtual threads for workers need Java 21.
 <dependency>
   <groupId>io.github.ferricstore</groupId>
   <artifactId>ferricstore-java</artifactId>
-  <version>0.12.0</version>
+  <version>0.13.0</version>
 </dependency>
 ```
 
@@ -50,15 +50,15 @@ Java 17 or newer. Virtual threads for workers need Java 21.
 
 ## Server
 
-This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.17`), a single-binary Rust server for durable Flows (queues, workflows, schedules, governance, temporary logins, and push subscriptions). Run it standalone or [inside your program](docs/embedded-node.md), and connect over TCP, TLS, or [HTTP/1.1](docs/configuration.md#http).
+This SDK targets [ferricstore2](https://github.com/ferricstore/ferricstore2) (`v0.2.18`), a single-binary Rust server for durable Flows (queues, workflows, schedules, governance, temporary logins, push subscriptions, partition/state preferences, worker pools, and S3 archive). Run it standalone or [inside your program](docs/embedded-node.md), and connect over TCP, TLS, or [HTTP/1.1](docs/configuration.md#http).
 
 ## What is in the guides
 
-- **Queues** for work with one step: [Queue workers](docs/queue-workers.md)
-- **Workflows** for work with several: [Workflows and states](docs/workflows.md), [children](docs/children.md), [signals](docs/signals.md), [schedules](docs/schedules.md)
+- **Queues** for work with one step: [Queue workers](docs/queue-workers.md) (including [worker pools](docs/queue-workers.md#automatic-partition-assignment-with-worker-pools)), [Push subscriptions](docs/push-subscriptions.md)
+- **Workflows** for work with several: [Workflows and states](docs/workflows.md) (including [preferred states](docs/workflows.md#prefer-states-in-a-multi-state-worker)), [children](docs/children.md), [signals](docs/signals.md), [schedules](docs/schedules.md)
 - **When things fail**: [Retries and errors](docs/retries-and-errors.md), [Troubleshooting](docs/troubleshooting.md)
 - **Find mistakes** in a workflow before it runs: [Check a workflow](docs/check.md)
-- **Look into it**: [Queries](docs/queries.md), [History](docs/history.md)
+- **Look into it**: [Queries](docs/queries.md), [History and S3 archive](docs/history.md)
 - **Costs and permissions**: [Limits, budgets, circuits, approvals and effects](docs/governance.md)
 - **Going live**: [Configuration](docs/configuration.md), [Production](docs/production.md) (including [temporary logins and automatic worker self-renewal](docs/production.md#temporary-logins))
 
